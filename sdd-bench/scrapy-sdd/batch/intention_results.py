@@ -16,6 +16,10 @@ METHODS = ('openspec', 'speckit', 'cc-sdd')
 STATES = {'PENDING': '待运行', 'DETECT_RUNNING': '运行中',
           'DETECT_SEALED': '已封存', 'FAILED': '失败', 'BLOCKED': '阻塞'}
 STAGES = {
+    'COPYING_B_RUNTIME_NO_MODELS': 'B0/B1 准备中：复制冻结 B 运行环境',
+    'COPYING_B_MATERIALS_NO_MODELS': 'B0/B1 准备中：发布原版与校准权重材料',
+    'B01_READY_FOR_AUTHORIZED_RUN': 'B0/B1 离线验收完成，准备正式执行',
+    'RUNNING_AUTHORIZED_B01': 'B0/B1 同期权重实验运行中',
     'PREPARING_NO_MODELS': '准备中：逐 PR 检查',
     'PREPARED_NO_MODELS': '准备完成，等待离线验收',
     'CONTAINER_PROBES_NO_MODELS': '离线验收：容器入口检查',
@@ -50,6 +54,38 @@ def snapshot(bench, entry):
         raise ValueError('TI 实验进度记录无效或暂不可读') from error
 
 
+def preparing_rounds(root, runs, plan, group):
+    """Identify an unfinished preparation by its pinned material, without running it."""
+    phase=read(root/'execution-status.json',{})
+    if phase.get('stage')!='PREPARING_NO_MODELS' or phase.get('group')!=group:
+        return []
+    relative=plan.get('configs',{}).get(group)
+    if not relative:
+        return []
+    execution=root/'execution-root'
+    config_path=execution/relative
+    if not config_path.resolve().is_relative_to(execution.resolve()) or config_path.is_symlink():
+        raise ValueError('准备配置路径无效')
+    expected=read(root/'execution-lock.json',{}).get('files',{}).get(relative)
+    if not expected or hashlib.sha256(config_path.read_bytes()).hexdigest()!=expected:
+        raise ValueError('准备配置与冻结哈希不一致')
+    artifacts=read(config_path)['test_intention']['artifacts']
+    result=[]
+    group_rows={r['task_id']:r for r in plan['targets'] if r['group']==group}
+    for directory in runs.glob('round-*'):
+        if directory.is_symlink():
+            raise ValueError('准备目录不能是符号链接')
+        for identity,row in group_rows.items():
+            material=read(directory/'tasks'/identity/'test-intention.json')
+            if material is None:
+                continue
+            if (material.get('base_sha')==row['base_sha'] and
+                    material.get('manifest_sha256')==artifacts[row['base_sha']]['sha256']):
+                result.append(directory)
+            break
+    return result
+
+
 def _snapshot(entry):
     root = Path(entry['run_root'])
     if not root.is_absolute() or root.resolve() != root or not root.is_dir():
@@ -62,12 +98,24 @@ def _snapshot(entry):
         raise ValueError('TI 实验计划与登记哈希不一致')
     plan = json.loads(raw)
     rows = plan['targets']
+    all_rows = rows
+    paired = plan['version'] == 'b-field-weights-paired-run-v1'
+    if paired:
+        if (plan['groups'] != ['B0','B1'] or entry.get('experiment_group') not in plan['groups']
+                or len(rows) != len(plan['prs'])*len(METHODS)*2
+                or len({(r['group'],r['task_id'],r['method']) for r in rows}) != len(rows)
+                or any(r['group'] not in plan['groups'] for r in rows)):
+            raise ValueError('B0/B1 展示组别无效')
+        group = entry['experiment_group']
+        rows = [r for r in rows if r['group']==group]
+    else:
+        group = 'D'
     expected = {(r['group'], r['task_id'], r['method']) for r in rows}
     prs = plan['prs']
-    if (plan['version'] != 'dynamic-d-run-v1' or plan['groups'] != ['D']
+    if (not paired and (plan['version'] != 'dynamic-d-run-v1' or plan['groups'] != ['D'])
             or len(rows) != len(expected) or len(rows) != len(prs)*len(METHODS)
             or {r['pr'] for r in rows} != set(prs)
-            or any(r['group'] != 'D' or r['method'] not in METHODS
+            or any(r['group'] != group or r['method'] not in METHODS
                    or not re.fullmatch(r'[a-zA-Z0-9_.-]+', r['task_id']) for r in rows)
             or any({r['method'] for r in rows if r['pr'] == pr} != set(METHODS) for pr in prs)):
         raise ValueError('TI 实验目标范围不完整')
@@ -78,12 +126,19 @@ def _snapshot(entry):
     if ledger.exists():
         with sqlite3.connect(ledger.as_uri()+'?mode=ro', uri=True, timeout=2) as db:
             journal = {k: (s, n) for k, s, n in db.execute('SELECT key,state,starts FROM targets')}
-    keys = {':'.join((r['group'], r['task_id'], r['method'])) for r in rows}
+    keys = {':'.join((r['group'], r['task_id'], r['method'])) for r in all_rows}
     if (set(journal)-keys or any(s not in STATES or type(n) is not int or n not in (0, 1)
                                 for s, n in journal.values())):
         raise ValueError('TI journal 与计划范围不一致')
     runs = root / 'execution-root/sdd-bench/scrapy-sdd/batch/runs'
     rounds = list(runs.glob('round-*'))
+    if paired:
+        journal = {k:v for k,v in journal.items() if k.startswith(group+':')}
+        references = read(root/'prepared-groups.json',{})
+        path = Path(references[group]['manifest']) if group in references else None
+        if path and not path.resolve().is_relative_to(runs.resolve()):
+            raise ValueError('B0/B1 准备路径无效')
+        rounds = [path.parent] if path else preparing_rounds(root,runs,plan,group)
     if len(rounds) > 1:
         raise ValueError('TI 准备目录不唯一，无法确认进度')
     tasks = rounds[0]/'tasks' if rounds else None
@@ -99,7 +154,7 @@ def _snapshot(entry):
     stage = read(root/'execution-status.json', {}).get('stage', 'UNKNOWN')
     complete = read(root/'completion.json')
     completed = bool(complete and complete.get('status') == 'COMPLETE')
-    if completed and (complete.get('targets') != len(rows)
+    if completed and (complete.get('targets') != len(all_rows)
                       or sum(counts[s] for s in ('DETECT_SEALED', 'FAILED', 'BLOCKED')) != len(rows)):
         raise ValueError('完成记录与目标终态数量不一致')
     process_alive = alive(read(root/'workflow-process.json', {}))
@@ -107,13 +162,15 @@ def _snapshot(entry):
         label = STAGES[stage]
     elif completed:
         label = '实验完成'
+    elif stage == 'B01_READY_FOR_AUTHORIZED_RUN':
+        label = STAGES[stage]
     elif not process_alive:
         label = '控制进程已退出，需核查'
     else:
         label = STAGES.get(stage, '准备中')
     sealed = counts['DETECT_SEALED']
     failed = counts['FAILED']+counts['BLOCKED']
-    return {'experiment_id': entry['id'], 'at': datetime.now(timezone.utc).isoformat(),
+    return {'experiment_id': entry['id'], 'group':group, 'at': datetime.now(timezone.utc).isoformat(),
             'stage': stage, 'label': label, 'workflow_alive': process_alive,
             'complete': completed,
             'expected': len(rows), 'prs': prs, 'methods': list(METHODS),
@@ -208,5 +265,8 @@ def round_page(viewer, ui, bench, entry):
     content += '<h2>PR 与方法进度</h2>'+ui.search()+ui.table(['PR', '准备检查', *METHODS], rows)
     protocol = (f'{doc["model"]} / {doc["effort"]}；每目标 rollout {doc["rollout_per_target"]:,}；'
                 f'超时 {doc["timeout_seconds"]} 秒；并发 {doc["max_parallel"]}；零自动重试。')
-    content += '<details class="panel"><summary>实验范围与运行条件</summary><p>'+esc(protocol)+'</p><p>D = C 的 TI 加入动态调用图与两层共享信息。C 为历史结果，本轮只运行 D，不能据此认定为同期受控比较。</p></details></section>'
-    return ui.page(viewer, entry['name'], [('overview', 'D 组实时进度', content)]).replace('</body>', live_script(entry)+'</body>', 1)
+    description = ('B0/B1 都使用冻结 B 的完整流程和静态 TI；B0 保留原评分权重，B1 使用四仓库校准权重。'
+                   '每组 30 PR × 三 SDD，全部重新执行；其余材料、prompt、预算和交付规则相同。' if doc['group'] in ('B0','B1') else
+                   'D = C 的 TI 加入动态调用图与两层共享信息。C 为历史结果，本轮只运行 D，不能据此认定为同期受控比较。')
+    content += '<details class="panel"><summary>实验范围与运行条件</summary><p>'+esc(protocol)+'</p><p>'+esc(description)+'</p></details></section>'
+    return ui.page(viewer, entry['name'], [('overview', doc['group']+' 组实时进度', content)]).replace('</body>', live_script(entry)+'</body>', 1)

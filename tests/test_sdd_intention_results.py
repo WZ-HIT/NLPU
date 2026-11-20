@@ -163,5 +163,31 @@ SCRIPT
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+
+    def test_b0_b1_weights_experiment_has_separate_readonly_progress(self):
+        plan=dict(self.plan,version='b-field-weights-paired-run-v1',groups=['B0','B1'],
+                  targets=[dict(r,group=g) for r in self.plan['targets'] for g in ('B0','B1')])
+        write_json(self.run/'plan.json',plan)
+        self.entry.update(experiment_group='B0',plan_sha256=hashlib.sha256((self.run/'plan.json').read_bytes()).hexdigest())
+        write_json(self.bench/'batch/viewer/rounds.json',{'version':1,'rounds':[self.entry]})
+        write_json(self.run/'execution-status.json',{'stage':'RUNNING_AUTHORIZED_B01'})
+        with sqlite3.connect(self.run/'ledger.sqlite3') as db:
+            db.execute('CREATE TABLE targets(key TEXT PRIMARY KEY,state TEXT,starts INT,detail TEXT)')
+            for row in plan['targets']:
+                state='FAILED' if row['group']=='B1' and row['method']=='speckit' else 'DETECT_SEALED'
+                db.execute('INSERT INTO targets VALUES(?,?,?,?)',
+                           (':'.join((row['group'],row['task_id'],row['method'])),state,1,'{}'))
+        write_json(self.run/'completion.json',{'status':'COMPLETE','targets':12})
+        before=self.files()
+        b0=provider.snapshot(self.bench,self.entry)
+        self.assertEqual((b0['group'],b0['expected'],b0['formal_starts'],b0['failed']),('B0',6,6,0))
+        self.assertIn('四仓库校准权重',ui.round_page(viewer,self.bench,[],'ti-d'))
+        self.entry['experiment_group']='B1';b1=provider.snapshot(self.bench,self.entry)
+        self.assertEqual((b1['group'],b1['terminal'],b1['failed']),('B1',6,2))
+        self.assertTrue(b1['complete'])
+        self.assertEqual(before,self.files())
+        self.entry['experiment_group']='B'
+        with self.assertRaisesRegex(ValueError,'组别'):provider.snapshot(self.bench,self.entry)
+
 if __name__ == '__main__':
     unittest.main()
