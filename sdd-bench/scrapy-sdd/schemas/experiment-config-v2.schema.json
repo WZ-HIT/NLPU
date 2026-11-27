@@ -118,6 +118,35 @@
           }
         }
       }
+    },
+    "openspec_routed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "inline_issues",
+        "routed_spec"
+      ],
+      "properties": {
+        "version": {
+          "const": "openspec-routed-v1"
+        },
+        "inline_issues": {
+          "type": "boolean"
+        },
+        "routed_spec": {
+          "type": "boolean"
+        },
+        "issue_cache": {
+          "$ref": "#/$defs/artifact"
+        },
+        "config_overlay": {
+          "$ref": "#/$defs/artifact"
+        },
+        "prompt_overlay": {
+          "$ref": "#/$defs/artifact"
+        }
+      }
     }
   },
   "$defs": {

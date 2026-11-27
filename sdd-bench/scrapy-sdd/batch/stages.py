@@ -627,7 +627,11 @@ def detect_targets(
     else:
         execution.mkdir(parents=True)
     detect_workspace = task_root / "runs" / method / "detect" / "workspace"
-    if (task_root / 'test-intention.json').exists() or (task_root / 'dynamic-trace.json').exists():
+    if (
+        (task_root / 'test-intention.json').exists()
+        or (task_root / 'dynamic-trace.json').exists()
+        or (task_root / 'openspec-routed.json').exists()
+    ):
         _verify_initial_detect_workspace(task_root, method, detect_workspace)
     if (task_root / 'dynamic-trace.json').exists():
         from .dynamic_trace import verify_workspace as verify_trace_workspace
@@ -724,6 +728,9 @@ def detect_targets(
                     'required updates. All existing tests remain searchable; do not restrict the '
                     'search to selected files or graph neighbors. Do not add a production-localization stage.'
                 )
+        if (task_root / 'openspec-routed.json').exists():
+            from .openspec_routed import verify_workspace_and_prompt
+            prompt += verify_workspace_and_prompt(task_root, detect_workspace, method, repository_root)
         session_sha, rendered_sha = _run_compose_agent(
             task_root=task_root, bench=bench, method=method, stage="detect", run_id=run_id, mode=None,
             env=env, prompt=prompt, output=execution, override=None,

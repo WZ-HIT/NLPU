@@ -199,7 +199,7 @@ def _validate_approval(plan: dict[str, Any], plan_path: Path, report: dict[str, 
         raise BatchError("PROVISION_PLAN_HASH_MISMATCH", "Provision report references a different plan")
 
 
-def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_plan_id: str, bench_root: Path, repository_root: Path, tasks_root: Path | None = None, task_ids: set[str] | None = None, test_intentions: dict[str, Path] | None = None, dynamic_traces: dict[str, Path] | None = None) -> list[dict[str, Any]]:
+def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_plan_id: str, bench_root: Path, repository_root: Path, tasks_root: Path | None = None, task_ids: set[str] | None = None, test_intentions: dict[str, Path] | None = None, dynamic_traces: dict[str, Path] | None = None, openspec_routed: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     provision = json.loads(provision_report_path.read_text(encoding="utf-8"))
     _validate_approval(plan, plan_path, provision, provision_report_path, approved_plan_id, repository_root)
@@ -312,7 +312,23 @@ def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_pla
             }
             _validate_task_schema(public_task, bench_root / "schemas/task-v1.schema.json")
             write_json(temporary / "task.json", public_task)
-            task_md = f"# Pull request task\n\nRepository: `{planned['repository']}`\n\nPull request: `{planned['pr_id']}`\n\nBase commit: `{base_sha}`\n\n## Title\n\n{title}\n\n## Body\n\n{body}\n"
+            approved_public_nl = (title + "\n" + body).encode()
+            routed_render = None
+            if openspec_routed:
+                from .openspec_routed import make_task_binding, render_for_task
+                routed_render = render_for_task(
+                    openspec_routed,
+                    repository=planned["repository"],
+                    pr_id=planned["pr_id"],
+                    base_sha=base_sha,
+                    title=title,
+                    body=body,
+                    repository_root=repository_root,
+                )
+                task_md = routed_render["task_md"]
+                approved_public_nl = routed_render["approved_public_text"].encode()
+            else:
+                task_md = f"# Pull request task\n\nRepository: `{planned['repository']}`\n\nPull request: `{planned['pr_id']}`\n\nBase commit: `{base_sha}`\n\n## Title\n\n{title}\n\n## Body\n\n{body}\n"
             (temporary / "experiment-inputs").mkdir()
             (temporary / "experiment-inputs/task.md").write_text(task_md, encoding="utf-8")
 
@@ -342,6 +358,12 @@ def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_pla
                 for entry in frozen_entries[method]:
                     _copy_entry(source_root, init_files, entry)
                     _copy_entry(source_root, workspace, entry)
+                if openspec_routed and openspec_routed.get("routed_spec") and method == "openspec":
+                    overlay_bytes = openspec_routed["config_overlay_bytes"]
+                    for target_cfg in (init_files / "openspec/config.yaml", workspace / "openspec/config.yaml"):
+                        target_cfg.parent.mkdir(parents=True, exist_ok=True)
+                        target_cfg.write_bytes(overlay_bytes)
+                        target_cfg.chmod(0o644)
                 if test_intentions:
                     from .test_intention import verify_bundle
                     bundle = verify_bundle(test_intentions[base_sha] / 'manifest.json', base_sha)
@@ -424,6 +446,16 @@ def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_pla
             if dynamic_traces:
                 from .dynamic_trace import binding
                 write_json(temporary / 'dynamic-trace.json', binding(dynamic_traces[base_sha], base_sha))
+            if openspec_routed and routed_render is not None:
+                write_json(
+                    temporary / "openspec-routed.json",
+                    make_task_binding(
+                        openspec_routed,
+                        task_md_sha256=sha256_file(temporary / "experiment-inputs/task.md"),
+                        inlined_issue_numbers=routed_render["inlined_issue_numbers"],
+                        readiness_score=routed_render["readiness_score"],
+                    ),
+                )
 
             stage_policy = {
                 "schema_version": 1, "policy_type": "DETECT_UPDATE_STAGE_POLICY", "task_id": task_id,
@@ -468,6 +500,8 @@ def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_pla
             metadata_paths = [temporary / "task.json", temporary / "experiment-inputs/task.md", temporary / "stage-policy.json", temporary / "initial-workspaces.json", temporary / "provision-report.json"]
             if dynamic_traces:
                 metadata_paths.append(temporary / 'dynamic-trace.json')
+            if openspec_routed:
+                metadata_paths.append(temporary / 'openspec-routed.json')
             metadata_paths += [temporary / value["path"] for value in initialization_records.values()]
             text = b"\n".join(path.read_bytes() for path in metadata_paths)
             forbidden = [b"TEST_ONLY_PR", b"MIXED_CODE_AND_TEST_PR", b'"changed_files"', b'"gold_test"', b'"head_sha"', b'"merge_commit_sha"']
@@ -475,7 +509,7 @@ def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_pla
                 value = raw.get(key)
                 if isinstance(value, str) and value:
                     forbidden.append(value.encode())
-            public_nl = (title + "\n" + body).encode()
+            public_nl = approved_public_nl
             target_paths = {change.get("file") for change in raw.get("test_changes", []) if isinstance(change, dict)}
             target_paths.update(change.get("filename") for change in raw.get("changed_files", []) if isinstance(change, dict))
             forbidden.extend(path.encode() for path in target_paths if isinstance(path, str) and path and path.encode() not in public_nl)

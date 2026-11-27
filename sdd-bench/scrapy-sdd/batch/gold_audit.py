@@ -105,13 +105,20 @@ def signatures(raw,classification,approved):
  return out
 def run_audit(*,task,plan_path,bench,repository_root):
  public=json.loads((task/'task.json').read_text());task_id=public['task_id'];pr_id=public['pr_id'];repository=f"{public['repository']['owner']}/{public['repository']['name']}";base=public['baseline']['base_sha'];plan=json.loads(plan_path.read_text());planned=next(x for x in plan['tasks'] if x['task_id']==task_id);raw=find_raw(repository_root/plan['inputs']['raw']['path'],repository,pr_id);title,body=raw['title'],raw['body'];rendered=f"# Pull request task\n\nRepository: `{repository}`\n\nPull request: `{pr_id}`\n\nBase commit: `{base}`\n\n## Title\n\n{title}\n\n## Body\n\n{body}\n"
- if (task/'experiment-inputs/task.md').read_bytes()!=rendered.encode() or public['title']!=title or public['body']!=body:raise BatchError('PROMPT_PROVENANCE_FAILED','Task input is not title/body-only render')
+ routed_binding=None
+ approved_public=(title+'\n'+body).encode()
+ if (task/'openspec-routed.json').exists():
+  from .openspec_routed import verify_task_binding
+  if public['title']!=title or public['body']!=body:raise BatchError('PROMPT_PROVENANCE_FAILED','Task manifest title/body mismatch')
+  routed_binding,approved_text=verify_task_binding(task,repository=repository,pr_id=pr_id,base_sha=base,title=title,body=body,repository_root=repository_root)
+  approved_public=approved_text.encode()
+ elif (task/'experiment-inputs/task.md').read_bytes()!=rendered.encode() or public['title']!=title or public['body']!=body:raise BatchError('PROMPT_PROVENANCE_FAILED','Task input is not title/body-only render')
  input_sha=sha256_file(task/'experiment-inputs/task.md');deployment=json.loads((bench/'batch/images'/base/'deployment-lock.json').read_text());image=deployment['images']['agent']['tag'];image_audit=bench/'batch/audits/images'/f'{base}-image-audit.json'
  if json.loads(image_audit.read_text())['status']!='PASS':raise BatchError('IMAGE_AUDIT_INVALID','Image audit not PASS')
  gold_dir=bench/'batch/gold'/task_id;gold_dir.mkdir(parents=True,exist_ok=True);gold_path=gold_dir/'gold-store.json'
  if not gold_path.exists():
   changed=raw.get('changed_files',[]);store={'schema_version':1,'store_type':'HOST_ONLY_GOLD','task_id':task_id,'classification':planned['classification'],'future_revisions':{'head':raw.get('head_sha'),'merge':raw.get('merge_commit_sha')},'production_patches':[{'path':x.get('filename'),'patch':x.get('patch')} for x in changed if isinstance(x,dict) and not str(x.get('filename','')).startswith(('test/','tests/'))],'test_patches':[{'path':x.get('filename'),'patch':x.get('patch')} for x in changed if isinstance(x,dict) and str(x.get('filename','')).startswith(('test/','tests/'))],'gold_target_files':sorted({x.get('file') for x in raw.get('test_changes',[]) if isinstance(x,dict) and isinstance(x.get('file'),str)}),'gold_target_symbols':sorted({str(x.get('qualified_name') or x.get('name')) for x in raw.get('test_changes',[]) if isinstance(x,dict) and (x.get('qualified_name') or x.get('name'))}),'gold_tests':[x.get('gold_test') for x in raw.get('test_changes',[]) if isinstance(x,dict) and isinstance(x.get('gold_test'),str)]};write_json(gold_path,store,refuse_overwrite=True);gold_path.chmod(0o600)
- forbidden=signatures(raw,planned['classification'],(title+'\n'+body).encode());task_input=Path(tempfile.mkdtemp(prefix='sdd-task-input-'));shutil.copy2(task/'task.json',task_input/'task.json');shutil.copy2(task/'experiment-inputs/task.md',task_input/'task.md');results=[];object_ids=[];aggregate=[]
+ forbidden=signatures(raw,planned['classification'],approved_public);task_input=Path(tempfile.mkdtemp(prefix='sdd-task-input-'));shutil.copy2(task/'task.json',task_input/'task.json');shutil.copy2(task/'experiment-inputs/task.md',task_input/'task.md');results=[];object_ids=[];aggregate=[]
  try:
   for method in METHODS:
    detect_workspace=task/'runs'/method/'detect/workspace';detect_planning=task/'runs'/method/'detect/planning-artifacts'

@@ -90,6 +90,8 @@ def compile_round(config_path: Path, round_label: str, *, root: Path = ROOT) -> 
     test_intentions = bundles(config, root, {image['base_sha'] for image in images})
     from .dynamic_trace import bundles as trace_bundles
     dynamic_traces = trace_bundles(config, root, {image['base_sha'] for image in images})
+    from .openspec_routed import load_config as load_openspec_routed
+    openspec_routed = load_openspec_routed(config, root)
     targets = []
     for pr in config['prs']:
         task_id = f'scrapy__scrapy__pr{pr}'
@@ -111,7 +113,7 @@ def compile_round(config_path: Path, round_label: str, *, root: Path = ROOT) -> 
     return {'config': config, 'config_ref': config_ref, 'origin_ref': origin_ref, 'prepared_id': prepared_id,
             'round_label': round_label, 'sources': config['sources'], 'source_records': source_records,
             'owners': owners, 'images': images, 'targets': targets, 'test_intentions': test_intentions,
-            'dynamic_traces': dynamic_traces}
+            'dynamic_traces': dynamic_traces, 'openspec_routed': openspec_routed}
 
 
 def round_path(config_path: Path, round_label: str, *, root: Path = ROOT) -> Path:
@@ -125,6 +127,8 @@ def _verify_task(task_root: Path, source_task: dict[str, Any], root: Path) -> li
         evidence.append(_ref(task_root / 'test-intention.json', root))
     if (task_root / 'dynamic-trace.json').exists():
         evidence.append(_ref(task_root / 'dynamic-trace.json', root))
+    if (task_root / 'openspec-routed.json').exists():
+        evidence.append(_ref(task_root / 'openspec-routed.json', root))
     expected = source_task['task_manifest']['sha256']
     task_path = task_root / 'task.json'
     if not task_path.is_file() or sha256_file(task_path) != expected:
@@ -209,12 +213,17 @@ def prepare_round(config_path: Path, round_label: str, *, root: Path = ROOT) -> 
                            **({'test_intentions': compiled['test_intentions']}
                               if compiled.get('test_intentions') else {}),
                            **({'dynamic_traces': compiled['dynamic_traces']}
-                              if compiled.get('dynamic_traces') else {}))
+                              if compiled.get('dynamic_traces') else {}),
+                           **({'openspec_routed': compiled['openspec_routed']}
+                              if compiled.get('openspec_routed') else {}))
     evidence = [compiled['config_ref'], *compiled['sources']]
     if compiled['config'].get('test_intention'):
         evidence.extend(compiled['config']['test_intention']['artifacts'].values())
     if compiled['config'].get('dynamic_trace'):
         evidence.extend(compiled['config']['dynamic_trace']['artifacts'].values())
+    if compiled['config'].get('openspec_routed'):
+        from .openspec_routed import config_artifacts as openspec_routed_artifacts
+        evidence.extend(openspec_routed_artifacts(compiled['config']))
     for record in compiled['source_records']:
         evidence.extend((_ref(record['plan_path'], root), _ref(record['report_path'], root)))
     for image in compiled['images']:
