@@ -45,7 +45,7 @@ RUNTIME_REL = BENCH_REL / "environments/agent-runtime/codex-0.153.4_node-24.20.0
 
 B2_EXPERIMENT = Path("/data2/wangzuohit/NLPU-experiments/test-intention/b2-experiment-20261120-v1")
 B2_MATERIALS = Path("/data2/wangzuohit/NLPU-experiments/test-intention/b2-materials-20261120-v1")
-PURE_HISTORICAL_BENCH = Path("/home/wangzuohit/NLPU/sdd-bench/scrapy-sdd")
+PURE_HISTORICAL_METRICS = Path("/data2/wangzuohit/NLPU-experiments/test-intention/first30-v1/host-comparison/existing-baseline-metrics.json")
 PURE_HISTORICAL_ROUND = "round-65f66ff1426e4c7d1f8da662"
 DEFAULT_OUTPUT = Path("/data2/wangzuohit/NLPU-experiments/test-intention/openspec-routed-v1-20261127")
 
@@ -325,7 +325,7 @@ def setup(
         "rollout_per_target": 100000,
         "timeout_seconds": 2700,
         "formal_attempts": 1,
-        "max_parallel": 3,
+        "max_parallel": 1,
         "budget_policy": "existing_balance_no_topup",
         "topup_allowed": False,
         "issue_cache": {"source": str(issue_cache_source), **cache_ref},
@@ -661,6 +661,11 @@ def run(output: Path, *, authorize_live_models: bool = False) -> None:
 
     with (output / "controller.lock").open("a") as controller, ExitStack() as stack:
         fcntl.flock(controller, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fields = Path(f"/proc/{os.getpid()}/stat").read_text(encoding="utf-8").split(") ", 1)[1].split()
+        write_json(
+            output / "workflow-process.json",
+            {"pid": os.getpid(), "start_ticks": fields[19], "mode": "RUNNING_AUTHORIZED_OPENSPEC_ROUTED", "at": now()},
+        )
         journal = Journal(output / "ledger.sqlite3")
         initial = journal.rows()
         if any(r["state"] == "DETECT_RUNNING" for r in initial.values()):
@@ -675,7 +680,8 @@ def run(output: Path, *, authorize_live_models: bool = False) -> None:
         work_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         for row in pending_rows:
             work_queue.put(row)
-        workers = min(int(plan.get("max_parallel", 3)), max(1, len(pending_rows)))
+        # openspec-detect binds fixed Docker subnet 172.29.11.0/24; run strictly 1 openspec worker at a time.
+        workers = 1 if plan.get("methods") == ["openspec"] else min(int(plan.get("max_parallel", 1)), max(1, len(pending_rows)))
         for _ in range(workers):
             work_queue.put(None)
 
@@ -829,8 +835,8 @@ def compare(output: Path) -> None:
             "by_completeness_subtype": {k: _summarize_rows(v) for k, v in sorted(by_route.items())},
         }
 
-        if group == "R1_pure" and (PURE_HISTORICAL_BENCH / "batch/runs" / PURE_HISTORICAL_ROUND / "prepared-round.json").exists():
-            hist = compute(PURE_HISTORICAL_BENCH, PURE_HISTORICAL_ROUND)
+        if group == "R1_pure" and PURE_HISTORICAL_METRICS.is_file():
+            hist = read_json(PURE_HISTORICAL_METRICS)
             hist_os = [r for r in hist["rows"] if r["method"] == "openspec"]
             hist_sum = _summarize_rows(hist_os)
             report["comparisons"]["R1_pure_vs_historical_pure_openspec"] = {
@@ -851,6 +857,7 @@ def compare(output: Path) -> None:
     write_json(output / "host-comparison/results-openspec-routed-v1.json", report)
     write_json(output / "completion.json", {
         "status": "COMPLETE", "at": now(), "groups": plan["groups"],
+        "targets": plan["total_target_count"],
         "results_sha256": sha(output / "host-comparison/results-openspec-routed-v1.json"),
     })
     progress(output, "COMPLETE", **status(output))
