@@ -32,7 +32,7 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v2"
+FV_VERSION = "public-fv-v2.2"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -201,12 +201,20 @@ def collect_test_defs(repo_root: Path, rel_path: str) -> list[dict[str, Any]]:
                         )
                     )
                     calls: set[str] = set()
+                    has_unconstrained_mock = False
                     for sub in ast.walk(node):
                         if isinstance(sub, ast.Call):
+                            fn_name = None
                             if isinstance(sub.func, ast.Name):
-                                calls.add(sub.func.id)
+                                fn_name = sub.func.id
                             elif isinstance(sub.func, ast.Attribute):
-                                calls.add(sub.func.attr)
+                                fn_name = sub.func.attr
+                            if fn_name:
+                                calls.add(fn_name)
+                                if fn_name in {"Mock", "MagicMock", "AsyncMock"}:
+                                    kw_names = {kw.arg for kw in sub.keywords if kw.arg}
+                                    if not (kw_names & {"spec", "spec_set"}):
+                                        has_unconstrained_mock = True
                     found.append(
                         {
                             "id": f"{rel_path}::{symbol}",
@@ -215,6 +223,7 @@ def collect_test_defs(repo_root: Path, rel_path: str) -> list[dict[str, Any]]:
                             "lineno": node.lineno,
                             "end_lineno": node.end_lineno or node.lineno,
                             "is_typed": is_typed,
+                            "has_unconstrained_mock": has_unconstrained_mock,
                             "owner_bases": list(bases),
                             "decorators": decorators,
                             "calls": sorted(calls),
@@ -451,6 +460,8 @@ def cmd_ast_scope(args: argparse.Namespace) -> int:
     for item in all_defs:
         if args.only_untyped and item["is_typed"]:
             continue
+        if args.only_unconstrained_mocks and not item["has_unconstrained_mock"]:
+            continue
         if call_filter and not (call_filter & set(item["calls"])):
             continue
         if dec_filter and not (dec_filter & set(item["decorators"])):
@@ -462,6 +473,8 @@ def cmd_ast_scope(args: argparse.Namespace) -> int:
             "lines": f"{item['lineno']}-{item['end_lineno']}",
             "is_typed": item["is_typed"],
         }
+        if item["has_unconstrained_mock"]:
+            entry["unconstrained_mock"] = True
         if item["owner_bases"]:
             entry["owner_bases"] = item["owner_bases"]
         matched.append(entry)
@@ -1244,6 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ast.add_argument("--module-prefix", default="tests.")
     p_ast.add_argument("--summarize-by-file", action="store_true", help="Return per-file AST structural & typing profile")
     p_ast.add_argument("--only-untyped", action="store_true")
+    p_ast.add_argument("--only-unconstrained-mocks", action="store_true", help="Filter tests using Mock/MagicMock/AsyncMock without spec/spec_set")
     p_ast.add_argument("--calls", default=None, help="Comma-separated called symbol names")
     p_ast.add_argument("--decorator", default=None, help="Comma-separated decorator names")
     p_ast.add_argument("--name-regex", default=None)

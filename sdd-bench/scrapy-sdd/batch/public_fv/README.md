@@ -26,15 +26,15 @@ either before or after the subcommand.
    python3 /run/fv-tools/fv.py ast-scope --repository /workspace \
      --paths "tests/*spider*" --summarize-by-file [--offset N]
 
-   # Exact test method enumeration & filtering:
+   # Exact test method enumeration & filtering (including unconstrained Mock() detection):
    python3 /run/fv-tools/fv.py ast-scope --repository /workspace \
-     --paths "tests/test_foo.py" [--only-untyped] [--calls sym] [--decorator name] [--offset N]
+     --paths "tests/test_foo.py" [--only-untyped] [--only-unconstrained-mocks] [--calls sym] [--offset N]
    ```
 
-3. **Read-Only `mypy` Static Type-Diff (Native Config + Standard Overrides + Section Pagination)**
+3. **Read-Only `mypy` Static Type-Diff (ALWAYS BATCH FILES in comma-separated `--paths`)**
    ```sh
    python3 /run/fv-tools/fv.py mypy-diff --repository /workspace \
-     --paths "tests/test_foo.py" \
+     --paths "tests/test_a.py,tests/test_b.py" \
      [--override-module-setting check_untyped_defs=true] \
      [--mypy-arg=--disallow-untyped-defs] \
      [--section all|direct|helper|non_test] [--offset N]
