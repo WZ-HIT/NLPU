@@ -377,13 +377,28 @@ def _checkpoint(
     return value
 
 
-def _codex_catalog_override(method: str, stage: str, runtime: Path, public_runtime: Path | None = None) -> str:
+def _codex_catalog_override(
+    method: str,
+    stage: str,
+    runtime: Path,
+    public_runtime: Path | None = None,
+    fv_tools_snapshot: Path | None = None,
+    fv_runtime_dir: Path | None = None,
+) -> str:
     """Render the per-attempt Codex mountpoint and audited model catalog."""
     public = (
         f"      - type: bind\n        source: {public_runtime}\n"
         "        target: /run/sdd-public\n        read_only: true\n"
         "        bind:\n          create_host_path: false\n"
     ) if public_runtime is not None else ""
+    fv_mounts = (
+        f"      - type: bind\n        source: {fv_tools_snapshot}\n"
+        "        target: /run/fv-tools\n        read_only: true\n"
+        "        bind:\n          create_host_path: false\n"
+        f"      - type: bind\n        source: {fv_runtime_dir}\n"
+        "        target: /run/fv-runtime\n        read_only: true\n"
+        "        bind:\n          create_host_path: false\n"
+    ) if (fv_tools_snapshot is not None and fv_runtime_dir is not None) else ""
     environment = (
         "    environment:\n"
         "      BASH_ENV: /run/sdd-public/shell-env.sh\n"
@@ -400,6 +415,7 @@ def _codex_catalog_override(method: str, stage: str, runtime: Path, public_runti
         "        target: /home/bench/.codex/model-catalogs/deepseek-flash/models.json\n"
         "        read_only: true\n        bind:\n          create_host_path: false\n"
         + public
+        + fv_mounts
     )
 
 
@@ -439,6 +455,8 @@ def _run_compose_agent(
     if catalog.is_symlink() or not catalog.is_file():
         raise BatchError("MODEL_CATALOG_MISSING", "Pinned model catalog is missing", path=str(catalog))
     public_snapshot = None
+    fv_tools_snapshot = None
+    fv_runtime_dir = None
     if stage == "detect":
         # A private host snapshot prevents later edits from changing an active run.
         public_source = bench / 'batch/public_detect'
@@ -456,10 +474,29 @@ def _run_compose_agent(
             'contract': contract_version(), 'files': public_files, 'manifest_sha256': public_sha,
             'mount': '/run/sdd-public', 'read_only': True,
         })
+        if (task_root / 'openspec-routed.json').exists():
+            from .openspec_routed import verify_fv_runtime
+            fv_runtime_dir = verify_fv_runtime(task_root, bench.parents[1])
+            if fv_runtime_dir is not None:
+                fv_source = bench / 'batch/public_fv'
+                fv_tools_snapshot = task_root / 'runtime-inputs' / f'{method}-{stage}-{run_id}-fv'
+                if not fv_source.is_dir() or any(p.is_symlink() for p in fv_source.rglob('*')):
+                    raise BatchError('PUBLIC_FV_INVALID', 'Public FV runtime must be a regular source directory')
+                if fv_tools_snapshot.exists():
+                    raise BatchError('PUBLIC_FV_EXISTS', 'Refusing to replace an FV runtime snapshot')
+                shutil.copytree(fv_source, fv_tools_snapshot, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+                _make_read_only(fv_tools_snapshot)
+                fv_files, fv_sha = _file_manifest(fv_tools_snapshot)
+                from .public_fv.fv import version as fv_version
+                write_json(output / 'public-fv-manifest.json', {
+                    'fv': fv_version(), 'files': fv_files, 'manifest_sha256': fv_sha,
+                    'mounts': ['/run/fv-tools', '/run/fv-runtime'], 'read_only': True,
+                    'runtime_dir': str(fv_runtime_dir),
+                })
         env = dict(env, SDD_DETECT_DEADLINE_EPOCH=str(int(time.time()) + 2700))
     catalog_override = output / "codex-catalog.override.yaml"
     catalog_override.write_text(
-        _codex_catalog_override(method, stage, runtime, public_snapshot),
+        _codex_catalog_override(method, stage, runtime, public_snapshot, fv_tools_snapshot, fv_runtime_dir),
         encoding="utf-8",
     )
     compose_files += ["-f", str(catalog_override)]

@@ -129,13 +129,22 @@
       ],
       "properties": {
         "version": {
-          "const": "openspec-routed-v1"
+          "enum": [
+            "openspec-routed-v1",
+            "openspec-routed-v2-fv"
+          ]
         },
         "inline_issues": {
           "type": "boolean"
         },
         "routed_spec": {
           "type": "boolean"
+        },
+        "fv_tools": {
+          "type": "boolean"
+        },
+        "fv_runtime_manifest": {
+          "$ref": "#/$defs/artifact"
         },
         "issue_cache": {
           "$ref": "#/$defs/artifact"

@@ -14,6 +14,8 @@ from typing import Any
 from .core import BatchError, sha256_file
 
 VERSION = "openspec-routed-v1"
+VERSION_V2_FV = "openspec-routed-v2-fv"
+SUPPORTED_VERSIONS = {VERSION, VERSION_V2_FV}
 
 
 def _ensure_repo_on_path(root: Path) -> None:
@@ -41,10 +43,32 @@ def config_artifacts(config: dict[str, Any]) -> list[dict[str, str]]:
     if not section:
         return []
     artifacts = []
-    for key in ("issue_cache", "config_overlay", "prompt_overlay"):
+    for key in ("issue_cache", "config_overlay", "prompt_overlay", "fv_runtime_manifest"):
         if section.get(key):
             artifacts.append(section[key])
     return artifacts
+
+
+def _verify_fv_runtime_manifest(manifest_path: Path) -> Path:
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    runtime_dir_raw = data.get("runtime_dir")
+    if not isinstance(runtime_dir_raw, str) or not runtime_dir_raw:
+        raise BatchError("FV_RUNTIME_MANIFEST_INVALID", "Missing runtime_dir in fv_runtime_manifest")
+    runtime_dir = Path(runtime_dir_raw)
+    if not runtime_dir.is_absolute() or runtime_dir.is_symlink() or not runtime_dir.is_dir():
+        raise BatchError("FV_RUNTIME_DIR_INVALID", "fv runtime_dir must be an existing non-symlink directory", path=runtime_dir_raw)
+    pinned_files = data.get("pinned_files")
+    if not isinstance(pinned_files, dict) or not pinned_files:
+        raise BatchError("FV_RUNTIME_MANIFEST_INVALID", "fv_runtime_manifest must pin key runtime files")
+    for rel, expected_sha in pinned_files.items():
+        candidate = (runtime_dir / rel).resolve()
+        try:
+            candidate.relative_to(runtime_dir.resolve())
+        except ValueError as exc:
+            raise BatchError("FV_RUNTIME_FILE_ESCAPE", "Pinned runtime file escapes runtime_dir", file=rel) from exc
+        if candidate.is_symlink() or not candidate.is_file() or sha256_file(candidate) != expected_sha:
+            raise BatchError("FV_RUNTIME_FILE_MISMATCH", "Pinned fv runtime file missing or changed", file=rel)
+    return runtime_dir
 
 
 def load_config(config: dict[str, Any], root: Path) -> dict[str, Any] | None:
@@ -52,14 +76,16 @@ def load_config(config: dict[str, Any], root: Path) -> dict[str, Any] | None:
     section = config.get("openspec_routed")
     if not section:
         return None
-    if section.get("version") != VERSION:
-        raise BatchError("OPENSPEC_ROUTED_VERSION_INVALID", "Unsupported openspec_routed version", version=section.get("version"))
+    version = section.get("version")
+    if version not in SUPPORTED_VERSIONS:
+        raise BatchError("OPENSPEC_ROUTED_VERSION_INVALID", "Unsupported openspec_routed version", version=version)
     inline_issues = bool(section.get("inline_issues"))
     routed_spec = bool(section.get("routed_spec"))
+    fv_tools = bool(section.get("fv_tools", False))
     if routed_spec and set(config.get("methods", [])) != {"openspec"}:
         raise BatchError(
             "OPENSPEC_ROUTED_METHOD_SCOPE",
-            "OpenSpec-Routed v1 with routed_spec=true supports methods=['openspec'] only",
+            "OpenSpec-Routed with routed_spec=true supports methods=['openspec'] only",
             methods=config.get("methods"),
         )
     _ensure_repo_on_path(root)
@@ -91,10 +117,21 @@ def load_config(config: dict[str, Any], root: Path) -> dict[str, Any] | None:
         config_overlay_bytes = config_overlay_path.read_bytes()
         prompt_overlay_text = prompt_overlay_path.read_text(encoding="utf-8")
 
+    fv_runtime_manifest_ref = section.get("fv_runtime_manifest")
+    fv_runtime_dir: Path | None = None
+    if fv_tools:
+        if fv_runtime_manifest_ref is None:
+            raise BatchError("FV_RUNTIME_MANIFEST_MISSING", "fv_runtime_manifest is required when fv_tools=true")
+        manifest_path = _pinned(root, fv_runtime_manifest_ref, "fv_runtime_manifest")
+        fv_runtime_dir = _verify_fv_runtime_manifest(manifest_path)
+
     return {
-        "version": VERSION,
+        "version": version,
         "inline_issues": inline_issues,
         "routed_spec": routed_spec,
+        "fv_tools": fv_tools,
+        "fv_runtime_manifest_ref": fv_runtime_manifest_ref,
+        "fv_runtime_dir": str(fv_runtime_dir) if fv_runtime_dir is not None else None,
         "issue_cache_ref": issue_cache_ref,
         "issue_cache_records": issue_cache_records,
         "config_overlay_ref": config_overlay_ref,
@@ -163,6 +200,10 @@ def make_task_binding(
         binding["config_overlay"] = bundle["config_overlay_ref"]
     if bundle.get("prompt_overlay_ref") is not None:
         binding["prompt_overlay"] = bundle["prompt_overlay_ref"]
+    if bundle.get("fv_tools"):
+        binding["fv_tools"] = True
+        if bundle.get("fv_runtime_manifest_ref") is not None:
+            binding["fv_runtime_manifest"] = bundle["fv_runtime_manifest_ref"]
     return binding
 
 
@@ -181,7 +222,7 @@ def verify_task_binding(
     if not binding_path.is_file():
         raise BatchError("OPENSPEC_ROUTED_BINDING_MISSING", "openspec-routed.json is missing")
     binding = json.loads(binding_path.read_text(encoding="utf-8"))
-    if binding.get("version") != VERSION:
+    if binding.get("version") not in SUPPORTED_VERSIONS:
         raise BatchError("OPENSPEC_ROUTED_VERSION_INVALID", "Unexpected openspec-routed binding version")
 
     pseudo_config: dict[str, Any] = {
@@ -190,9 +231,10 @@ def verify_task_binding(
             "version": binding["version"],
             "inline_issues": binding["inline_issues"],
             "routed_spec": binding["routed_spec"],
+            **({"fv_tools": True} if binding.get("fv_tools") else {}),
         },
     }
-    for key in ("issue_cache", "config_overlay", "prompt_overlay"):
+    for key in ("issue_cache", "config_overlay", "prompt_overlay", "fv_runtime_manifest"):
         if key in binding:
             pseudo_config["openspec_routed"][key] = binding[key]
     bundle = load_config(pseudo_config, repository_root)
@@ -224,6 +266,21 @@ def verify_task_binding(
     return binding, rendered["approved_public_text"]
 
 
+def verify_fv_runtime(task_root: Path, repository_root: Path) -> Path | None:
+    """Return verified host fv_runtime_dir if task_root enables fv_tools, else None."""
+    binding_path = task_root / "openspec-routed.json"
+    if not binding_path.is_file():
+        return None
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    if not binding.get("fv_tools"):
+        return None
+    manifest_ref = binding.get("fv_runtime_manifest")
+    if not manifest_ref:
+        raise BatchError("FV_RUNTIME_MANIFEST_MISSING", "fv_runtime_manifest missing from openspec-routed.json")
+    manifest_path = _pinned(repository_root, manifest_ref, "fv_runtime_manifest")
+    return _verify_fv_runtime_manifest(manifest_path)
+
+
 def verify_workspace_and_prompt(
     task_root: Path,
     detect_workspace: Path,
@@ -235,7 +292,7 @@ def verify_workspace_and_prompt(
     if not binding_path.is_file():
         return ""
     binding = json.loads(binding_path.read_text(encoding="utf-8"))
-    if binding.get("version") != VERSION:
+    if binding.get("version") not in SUPPORTED_VERSIONS:
         raise BatchError("OPENSPEC_ROUTED_VERSION_INVALID", "Unexpected openspec-routed binding version")
     if sha256_file(task_root / "experiment-inputs/task.md") != binding.get("task_md_sha256"):
         raise BatchError("OPENSPEC_ROUTED_TASK_DRIFT", "experiment-inputs/task.md changed since scaffolding")

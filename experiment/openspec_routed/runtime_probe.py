@@ -66,7 +66,56 @@ def _verify_openspec_config_live(planning: Path, routed_spec: bool) -> dict[str,
             shutil.rmtree(change_dir, ignore_errors=True)
 
 
-def inside(group: str, planning: str, routed_spec: bool) -> None:
+def _verify_fv_tools_live() -> dict[str, object]:
+    fv_tools = Path("/run/fv-tools")
+    fv_runtime = Path("/run/fv-runtime")
+    assert fv_tools.is_dir() and (fv_tools / "fv.py").is_file(), "/run/fv-tools/fv.py missing"
+    assert fv_runtime.is_dir(), "/run/fv-runtime missing"
+    for ro_dir in (fv_tools, fv_runtime):
+        try:
+            (ro_dir / "forbidden-write").write_text("bad")
+        except OSError:
+            pass
+        else:
+            raise AssertionError(f"{ro_dir} is writable")
+
+    self_res = subprocess.run(
+        ["/usr/local/bin/python3", "/run/fv-tools/fv.py", "selftest"],
+        cwd="/workspace",
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert self_res.returncode == 0, f"fv selftest failed: {self_res.stdout} {self_res.stderr}"
+    self_json = json.loads(self_res.stdout)
+    assert self_json.get("ok") is True, self_json
+    assert self_json["checks"]["z3"]["ok"] is True
+    assert self_json["checks"]["mypy"]["ok"] is True
+    assert self_json["checks"]["no_tests_policy"]["ok"] is True
+
+    ast_res = subprocess.run(
+        ["/usr/local/bin/python3", "/run/fv-tools/fv.py", "ast-scope", "--repository", "/workspace", "--max-bytes", "2048"],
+        cwd="/workspace",
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ast_res.returncode == 0, f"fv ast-scope failed: {ast_res.stdout} {ast_res.stderr}"
+    assert len(ast_res.stdout.strip().encode("utf-8")) <= 2048
+    ast_json = json.loads(ast_res.stdout)
+    assert ast_json.get("ok") is True and ast_json["summary"]["scoped_tests"] > 0
+
+    return {
+        "checked": True,
+        "readonly": True,
+        "fv_version": self_json.get("version"),
+        "z3_version": self_json["checks"]["z3"].get("version"),
+        "mypy_version": self_json["checks"]["mypy"].get("version"),
+        "scoped_tests": ast_json["summary"]["scoped_tests"],
+    }
+
+
+def inside(group: str, planning: str, routed_spec: bool, fv_tools: bool = False) -> None:
     assert group in ("R1_pure", "R2_b2_ti"), f"Unexpected group: {group}"
     sys.dont_write_bytecode = True
     sys.path.insert(0, "/run/sdd-public")
@@ -80,6 +129,12 @@ def inside(group: str, planning: str, routed_spec: bool) -> None:
 
     openspec_check = _verify_openspec_config_live(Path(planning), routed_spec)
     result["openspec_config_probe"] = openspec_check
+
+    if fv_tools:
+        result["fv_tools_probe"] = _verify_fv_tools_live()
+    else:
+        assert not Path("/run/fv-tools").exists(), "fv-tools must not be mounted when disabled"
+        result["fv_tools_probe"] = {"checked": False, "absent": True}
 
     ti_root = Path("/workspace/test-intentions")
     if group == "R1_pure":
@@ -134,8 +189,9 @@ def main() -> None:
     parser.add_argument("--group", required=True, choices=["R1_pure", "R2_b2_ti"])
     parser.add_argument("--planning", required=True)
     parser.add_argument("--routed-spec", action="store_true")
+    parser.add_argument("--fv-tools", action="store_true")
     args = parser.parse_args()
-    inside(args.group, args.planning, args.routed_spec)
+    inside(args.group, args.planning, args.routed_spec, fv_tools=args.fv_tools)
 
 
 if __name__ == "__main__":

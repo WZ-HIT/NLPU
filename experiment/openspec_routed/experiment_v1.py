@@ -35,7 +35,14 @@ import threading
 import tomllib
 from typing import Any
 
-from . import DEFAULT_ISSUE_CACHE, EXPECTED_ISSUE_CACHE_SHA256, VERSION
+from . import (
+    DEFAULT_FV_RUNTIME_DIR,
+    DEFAULT_ISSUE_CACHE,
+    EXPECTED_ISSUE_CACHE_SHA256,
+    PILOT8_PRS,
+    VERSION,
+    VERSION_V2_FV,
+)
 from .issue_enrichment import load_verified_issue_cache, render_task_markdown
 from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
 
@@ -45,6 +52,7 @@ RUNTIME_REL = BENCH_REL / "environments/agent-runtime/codex-0.153.4_node-24.20.0
 
 B2_EXPERIMENT = Path("/data2/wangzuohit/NLPU-experiments/test-intention/b2-experiment-20261120-v1")
 B2_MATERIALS = Path("/data2/wangzuohit/NLPU-experiments/test-intention/b2-materials-20261120-v1")
+V1_EXPERIMENT = Path("/data2/wangzuohit/NLPU-experiments/test-intention/openspec-routed-v1-20261127")
 PURE_HISTORICAL_METRICS = Path("/data2/wangzuohit/NLPU-experiments/test-intention/first30-v1/host-comparison/existing-baseline-metrics.json")
 PURE_HISTORICAL_ROUND = "round-65f66ff1426e4c7d1f8da662"
 DEFAULT_OUTPUT = Path("/data2/wangzuohit/NLPU-experiments/test-intention/openspec-routed-v1-20261127")
@@ -135,12 +143,33 @@ def target_key(row: dict[str, Any]) -> str:
     return f"{row['group']}:{row['task_id']}:{row['method']}"
 
 
+def _build_fv_runtime_manifest(runtime_dir: Path) -> dict[str, Any]:
+    resolved = runtime_dir.resolve()
+    if resolved.is_symlink() or not resolved.is_dir():
+        raise ValueError(f"FV runtime directory missing or invalid: {runtime_dir}")
+    key_files = ("z3/__init__.py", "z3/lib/libz3.so", "mypy/version.py")
+    pinned: dict[str, str] = {}
+    for rel in key_files:
+        p = resolved / rel
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"Required FV runtime file missing: {p}")
+        pinned[rel] = sha(p)
+    return {
+        "schema_version": 1,
+        "runtime_dir": str(resolved),
+        "pinned_files": pinned,
+    }
+
+
 def setup(
     output: Path,
     *,
     groups: tuple[str, ...] = ALL_GROUPS,
     inline_issues: bool = True,
     routed_spec: bool = True,
+    fv_tools: bool = False,
+    fv_runtime_dir: Path = Path(DEFAULT_FV_RUNTIME_DIR),
+    selected_prs: list[int] | None = None,
     issue_cache_source: Path = Path(DEFAULT_ISSUE_CACHE),
 ) -> None:
     if output.exists():
@@ -152,14 +181,32 @@ def setup(
     # Verify issue cache before copying
     expected_sha = EXPECTED_ISSUE_CACHE_SHA256 if issue_cache_source == Path(DEFAULT_ISSUE_CACHE) else None
     cache_records = load_verified_issue_cache(issue_cache_source, expected_sha256=expected_sha)
-    prs = list(b2_plan["prs"])
-    assert len(prs) == 30
+    all_b2_prs = list(b2_plan["prs"])
+    assert len(all_b2_prs) == 30
+    if selected_prs is not None:
+        unknown = [pr for pr in selected_prs if pr not in set(all_b2_prs)]
+        if unknown:
+            raise ValueError(f"Selected PRs not in frozen B2 30-PR set: {unknown}")
+        selected_set = set(selected_prs)
+        prs = [pr for pr in all_b2_prs if pr in selected_set]
+    else:
+        prs = all_b2_prs
     missing_prs = [pr for pr in prs if ("scrapy/scrapy", pr) not in cache_records]
     if missing_prs:
         raise ValueError(f"Missing Scrapy PRs in verified issue cache: {missing_prs}")
+    version_tag = VERSION_V2_FV if fv_tools else VERSION
 
     output.mkdir(parents=True)
-    progress(output, "SETUP_COPYING_FROZEN_RUNTIME_NO_MODELS", groups=list(groups), inline_issues=inline_issues, routed_spec=routed_spec)
+    progress(
+        output,
+        "SETUP_COPYING_FROZEN_RUNTIME_NO_MODELS",
+        version=version_tag,
+        groups=list(groups),
+        prs=len(prs),
+        inline_issues=inline_issues,
+        routed_spec=routed_spec,
+        fv_tools=fv_tools,
+    )
     oldroot = B2_EXPERIMENT / "execution-root"
     root = output / "execution-root"
 
@@ -182,6 +229,7 @@ def setup(
         Path("experiment/openspec_routed/openspec_overlay.py"),
         Path("experiment/openspec_routed/runtime_probe.py"),
         Path("experiment/openspec_routed/experiment_v1.py"),
+        Path("experiment/openspec_routed/experiment_v2_fv.py"),
         BENCH_REL / "batch/openspec_routed.py",
         BENCH_REL / "batch/dynamic_trace.py",
         BENCH_REL / "batch/scaffold.py",
@@ -190,6 +238,12 @@ def setup(
         BENCH_REL / "batch/stages.py",
         BENCH_REL / "schemas/experiment-config-v2.schema.json",
     ]
+    if fv_tools:
+        files_to_overlay.extend([
+            BENCH_REL / "batch/public_fv/__init__.py",
+            BENCH_REL / "batch/public_fv/fv.py",
+            BENCH_REL / "batch/public_fv/README.md",
+        ])
     files: dict[str, str] = {}
     for rel in files_to_overlay:
         src = PROJECT / rel
@@ -217,17 +271,17 @@ def setup(
     files[cache_ref["path"]] = cache_ref["sha256"]
 
     cfg_overlay_dst = art_dir / "openspec-config.yaml"
-    cfg_overlay_dst.write_text(render_openspec_config_yaml(), encoding="utf-8")
+    cfg_overlay_dst.write_text(render_openspec_config_yaml(fv_tools=fv_tools), encoding="utf-8")
     cfg_overlay_ref = {"path": cfg_overlay_dst.relative_to(root).as_posix(), "sha256": sha(cfg_overlay_dst)}
     files[cfg_overlay_ref["path"]] = cfg_overlay_ref["sha256"]
 
     prompt_overlay_dst = art_dir / "prompt-overlay.txt"
-    prompt_overlay_dst.write_text(render_routed_prompt_overlay(), encoding="utf-8")
+    prompt_overlay_dst.write_text(render_routed_prompt_overlay(fv_tools=fv_tools), encoding="utf-8")
     prompt_overlay_ref = {"path": prompt_overlay_dst.relative_to(root).as_posix(), "sha256": sha(prompt_overlay_dst)}
     files[prompt_overlay_ref["path"]] = prompt_overlay_ref["sha256"]
 
     openspec_routed_cfg: dict[str, Any] = {
-        "version": VERSION,
+        "version": version_tag,
         "inline_issues": inline_issues,
         "routed_spec": routed_spec,
         "issue_cache": cache_ref,
@@ -236,10 +290,28 @@ def setup(
         openspec_routed_cfg["config_overlay"] = cfg_overlay_ref
         openspec_routed_cfg["prompt_overlay"] = prompt_overlay_ref
 
-    # Copy frozen B2 materials if R2_b2_ti is enabled
+    fv_manifest_ref: dict[str, str] | None = None
+    if fv_tools:
+        fv_manifest = _build_fv_runtime_manifest(fv_runtime_dir)
+        fv_manifest_dst = art_dir / "fv-runtime-manifest.json"
+        write_json(fv_manifest_dst, fv_manifest)
+        fv_manifest_ref = {"path": fv_manifest_dst.relative_to(root).as_posix(), "sha256": sha(fv_manifest_dst)}
+        files[fv_manifest_ref["path"]] = fv_manifest_ref["sha256"]
+        openspec_routed_cfg["fv_tools"] = True
+        openspec_routed_cfg["fv_runtime_manifest"] = fv_manifest_ref
+
+    # Filter frozen B2 schedule rows first so we copy exact matching bases for R2_b2_ti
+    prs_set = set(prs)
+    b2_openspec_rows = [r for r in b2_plan["targets"] if r["method"] == "openspec" and r["pr"] in prs_set]
+    assert len(b2_openspec_rows) == len(prs)
+    selected_bases = {r["base_sha"] for r in b2_openspec_rows}
+
+    # Copy frozen B2 materials if R2_b2_ti is enabled (exact selected bases only)
     b2_ti_artifacts: dict[str, dict[str, str]] = {}
     if "R2_b2_ti" in groups:
         for base, reference in b2_acceptance["artifacts"].items():
+            if base not in selected_bases:
+                continue
             src = B2_MATERIALS / "materials/B2" / base
             assert sha(src / "manifest.json") == reference["sha256"]
             dst = root / "experiment-artifacts/b2/B2" / base
@@ -260,7 +332,7 @@ def setup(
     from batch import stages
 
     for group in groups:
-        exp_id = f"openspec-routed-v1-{group.lower().replace('_', '-')}"
+        exp_id = f"{version_tag}-{group.lower().replace('_', '-')}"
         cfg = {
             "schema_version": 2,
             "experiment_id": exp_id,
@@ -284,16 +356,14 @@ def setup(
         if group == "R2_b2_ti":
             prompt_text += stages.matched_material_prompt("B")
         if routed_spec:
-            prompt_text += render_routed_prompt_overlay()
+            prompt_text += render_routed_prompt_overlay(fv_tools=fv_tools)
         prompt_path = art_dir / f"effective-prompt-{group}.txt"
         prompt_path.write_text(prompt_text, encoding="utf-8")
         p_rel = prompt_path.relative_to(root).as_posix()
         files[p_rel] = sha(prompt_path)
         prompts[group] = {"path": p_rel, "sha256": sha(prompt_path)}
 
-    # Build deterministic schedule (OpenSpec only, exact 30 PRs from frozen B2 order)
-    b2_openspec_rows = [r for r in b2_plan["targets"] if r["method"] == "openspec"]
-    assert len(b2_openspec_rows) == 30
+    # Build deterministic schedule (OpenSpec only, preserving frozen B2 order)
     targets_schedule = []
     order = 0
     for group in groups:
@@ -309,12 +379,14 @@ def setup(
             })
 
     plan = {
-        "version": VERSION,
+        "version": version_tag,
         "created_at": now(),
         "groups": list(groups),
         "methods": ["openspec"],
         "inline_issues": inline_issues,
         "routed_spec": routed_spec,
+        "fv_tools": fv_tools,
+        "fv_runtime_manifest": fv_manifest_ref,
         "prs": prs,
         "targets": targets_schedule,
         "configs": configs,
@@ -368,7 +440,7 @@ def _parallel_preflights(output: Path, plan: dict[str, Any]):
 
     compiled = {}
     for group in plan["groups"]:
-        label = f"openspec-routed-v1-{group.lower().replace('_', '-')}-001"
+        label = f"{plan['version']}-{group.lower().replace('_', '-')}-001"
         val = rounds.compile_round(root / plan["configs"][group], label, root=root)
         compiled[val["prepared_id"]] = (group, val)
     original_preflight = rounds.run_preflight
@@ -419,7 +491,7 @@ def _parallel_preflights(output: Path, plan: dict[str, Any]):
                     print({"preflight_completed": len(done), "expected": plan["total_target_count"], "group": group, "task_id": task.name}, flush=True)
                 return summary
 
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 list(pool.map(one, sorted(directory.iterdir())))
             finished.add(directory)
         return read_json(kwargs["task"] / "preflight-summary.json")
@@ -440,9 +512,9 @@ def prepare(output: Path) -> None:
             if group in refs:
                 continue
             progress(output, "PREPARING_NO_MODELS", group=group)
-            label = f"openspec-routed-v1-{group.lower().replace('_', '-')}-001"
+            label = f"{plan['version']}-{group.lower().replace('_', '-')}-001"
             manifest = prepare_round(root / plan["configs"][group], label, root=root)
-            assert manifest["target_count"] == 30
+            assert manifest["target_count"] == len(plan["prs"])
             path = bench / "batch/runs" / manifest["prepared_id"] / "prepared-round.json"
             refs[group] = {"prepared_id": manifest["prepared_id"], "manifest": str(path), "sha256": sha(path)}
             write_json(output / "prepared-groups.json", refs)
@@ -479,7 +551,15 @@ def prepared(output: Path) -> tuple[dict[str, Any], dict[str, Any], dict[tuple[s
     return plan, refs, targets
 
 
-def _container_probe(output: Path, row: dict[str, Any], target: dict[str, Any], routed_spec: bool) -> dict[str, Any]:
+def _container_probe(
+    output: Path,
+    row: dict[str, Any],
+    target: dict[str, Any],
+    routed_spec: bool,
+    *,
+    fv_tools: bool = False,
+    fv_runtime_dir: Path | None = None,
+) -> dict[str, Any]:
     root = output / "execution-root"
     bench = root / BENCH_REL
     group, base = row["group"], row["base_sha"]
@@ -493,6 +573,14 @@ def _container_probe(output: Path, row: dict[str, Any], target: dict[str, Any], 
     actual = subprocess.check_output(["docker", "image", "inspect", image["tag"], "--format", "{{.Id}}"], text=True).strip()
     if actual != image["image_id"]:
         raise ValueError(f"Agent image drift for base {base}")
+    fv_mounts: list[str] = []
+    if fv_tools:
+        if fv_runtime_dir is None or not fv_runtime_dir.is_dir():
+            raise ValueError(f"Missing verified fv_runtime_dir for container probe: {fv_runtime_dir}")
+        fv_mounts = [
+            "--mount", f"type=bind,source={bench / 'batch/public_fv'},target=/run/fv-tools,readonly",
+            "--mount", f"type=bind,source={fv_runtime_dir},target=/run/fv-runtime,readonly",
+        ]
     cmd = [
         "docker", "run", "--rm", "--network", "none", "--read-only", "--user", "1007:1007", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true",
@@ -501,6 +589,7 @@ def _container_probe(output: Path, row: dict[str, Any], target: dict[str, Any], 
         "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=256m",
         "--tmpfs", "/run/sdd-home:rw,nosuid,nodev,mode=0700,uid=1007,gid=1007,size=64m",
         "--mount", f"type=bind,source={bench / 'batch/public_detect'},target=/run/sdd-public,readonly",
+        *fv_mounts,
         "--mount", f"type=bind,source={script},target=/run/routed-probe.py,readonly",
         "--mount", f"type=bind,source={workspace},target=/workspace,readonly",
         "--mount", f"type=bind,source={planning_source},target={planning}",
@@ -512,6 +601,7 @@ def _container_probe(output: Path, row: dict[str, Any], target: dict[str, Any], 
         "/usr/local/bin/python3", "/run/routed-probe.py",
         "--inside", "--group", group, "--planning", planning,
         *(["--routed-spec"] if routed_spec else []),
+        *(["--fv-tools"] if fv_tools else []),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     try:
@@ -600,10 +690,35 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
             by_group.setdefault(item[0]["group"], []).append(item)
         probe_items = [pair for g in plan["groups"] for pair in by_group.get(g, [])[:max_probe_bases]]
 
-    progress(output, "CONTAINER_PROBES_NO_MODELS", combinations=len(probe_items))
+    fv_tools = bool(plan.get("fv_tools", False))
+    fv_runtime_dir: Path | None = None
+    if fv_tools:
+        from batch.openspec_routed import _verify_fv_runtime_manifest
+        fv_ref = plan["fv_runtime_manifest"]
+        fv_runtime_dir = _verify_fv_runtime_manifest(root / fv_ref["path"])
+
+    progress(output, "CONTAINER_PROBES_NO_MODELS", combinations=len(probe_items), fv_tools=fv_tools)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        probes = list(pool.map(lambda pair: _container_probe(output, pair[0], pair[1], plan["routed_spec"]), probe_items))
-    if not all(r["returncode"] == 0 and r["probe"].get("pass") and r["probe"].get("weights_verified") for r in probes):
+        probes = list(
+            pool.map(
+                lambda pair: _container_probe(
+                    output,
+                    pair[0],
+                    pair[1],
+                    plan["routed_spec"],
+                    fv_tools=fv_tools,
+                    fv_runtime_dir=fv_runtime_dir,
+                ),
+                probe_items,
+            )
+        )
+    if not all(
+        r["returncode"] == 0
+        and r["probe"].get("pass")
+        and r["probe"].get("weights_verified")
+        and (not fv_tools or r["probe"].get("fv_tools_probe", {}).get("checked"))
+        for r in probes
+    ):
         failed = [r for r in probes if not (r["returncode"] == 0 and r["probe"].get("pass"))]
         raise ValueError(f"Container probe failed: {failed[:2]}")
 
@@ -815,7 +930,7 @@ def compare(output: Path) -> None:
     root, bench = execution_environment(output)
     from batch.testcase_metrics import compute, validate
 
-    report: dict[str, Any] = {"at": now(), "version": VERSION, "groups": {}, "comparisons": {}}
+    report: dict[str, Any] = {"at": now(), "version": plan["version"], "groups": {}, "comparisons": {}}
     for group, ref in refs.items():
         assert sha(Path(ref["manifest"]).parent / "ledger.jsonl") == terminal["ledgers"][group]
         doc = compute(bench, ref["prepared_id"])
@@ -824,6 +939,7 @@ def compare(output: Path) -> None:
 
         # Attach readiness route metadata for stratified reporting
         by_route: dict[str, list[dict[str, Any]]] = {}
+        task_ids = {r["task_id"] for r in doc["rows"]}
         for r in doc["rows"]:
             _, target = targets[(group, r["task_id"], r["method"])]
             binding = read_json(target["task_manifest"].parent / "openspec-routed.json")
@@ -837,7 +953,7 @@ def compare(output: Path) -> None:
 
         if group == "R1_pure" and PURE_HISTORICAL_METRICS.is_file():
             hist = read_json(PURE_HISTORICAL_METRICS)
-            hist_os = [r for r in hist["rows"] if r["method"] == "openspec"]
+            hist_os = [r for r in hist["rows"] if r["method"] == "openspec" and r["task_id"] in task_ids]
             hist_sum = _summarize_rows(hist_os)
             report["comparisons"]["R1_pure_vs_historical_pure_openspec"] = {
                 "baseline": hist_sum["macro"],
@@ -846,30 +962,57 @@ def compare(output: Path) -> None:
             }
         if group == "R2_b2_ti" and (B2_EXPERIMENT / "host-comparison/metrics-B2.json").exists():
             b2_doc = read_json(B2_EXPERIMENT / "host-comparison/metrics-B2.json")
-            b2_os = [r for r in b2_doc["rows"] if r["method"] == "openspec"]
+            b2_os = [r for r in b2_doc["rows"] if r["method"] == "openspec" and r["task_id"] in task_ids]
             b2_sum = _summarize_rows(b2_os)
             report["comparisons"]["R2_b2_ti_vs_frozen_b2_openspec"] = {
                 "baseline": b2_sum["macro"],
                 "routed": report["groups"][group]["overall"]["macro"],
                 "delta": {k: report["groups"][group]["overall"]["macro"][k] - b2_sum["macro"][k] for k in ("precision", "recall", "f1")},
             }
+        v1_metrics = V1_EXPERIMENT / f"host-comparison/metrics-{group}.json"
+        if plan["version"] != VERSION and v1_metrics.is_file():
+            v1_doc = read_json(v1_metrics)
+            v1_rows = [r for r in v1_doc["rows"] if r["task_id"] in task_ids]
+            v1_sum = _summarize_rows(v1_rows)
+            report["comparisons"][f"{group}_vs_openspec_routed_v1"] = {
+                "baseline_v1": v1_sum["macro"],
+                "current": report["groups"][group]["overall"]["macro"],
+                "delta": {k: report["groups"][group]["overall"]["macro"][k] - v1_sum["macro"][k] for k in ("precision", "recall", "f1")},
+            }
 
-    write_json(output / "host-comparison/results-openspec-routed-v1.json", report)
+    results_name = f"results-{plan['version']}.json"
+    write_json(output / "host-comparison" / results_name, report)
     write_json(output / "completion.json", {
         "status": "COMPLETE", "at": now(), "groups": plan["groups"],
         "targets": plan["total_target_count"],
-        "results_sha256": sha(output / "host-comparison/results-openspec-routed-v1.json"),
+        "results_sha256": sha(output / "host-comparison" / results_name),
     })
     progress(output, "COMPLETE", **status(output))
 
 
-def main() -> None:
+def parse_prs_arg(raw: str | None) -> list[int] | None:
+    if not raw or raw == "all30":
+        return None
+    if raw == "pilot8":
+        return list(PILOT8_PRS)
+    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
+def main(
+    *,
+    default_output: Path = DEFAULT_OUTPUT,
+    default_fv_tools: bool = False,
+    default_prs: str = "all30",
+) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["setup", "prepare", "acceptance", "run", "compare", "status"])
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path, default=default_output)
     parser.add_argument("--groups", default="R1_pure,R2_b2_ti")
     parser.add_argument("--inline-issues", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--routed-spec", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--fv-tools", action=argparse.BooleanOptionalAction, default=default_fv_tools)
+    parser.add_argument("--fv-runtime-dir", type=Path, default=Path(DEFAULT_FV_RUNTIME_DIR))
+    parser.add_argument("--prs", default=default_prs, help="all30 | pilot8 | comma-separated PR IDs")
     parser.add_argument("--max-probe-bases", type=int, default=None)
     parser.add_argument("--authorize-live-models", action="store_true")
     args = parser.parse_args()
@@ -879,7 +1022,15 @@ def main() -> None:
         for g in groups:
             if g not in ALL_GROUPS:
                 raise ValueError(f"Unknown group: {g}")
-        setup(args.output, groups=groups, inline_issues=args.inline_issues, routed_spec=args.routed_spec)
+        setup(
+            args.output,
+            groups=groups,
+            inline_issues=args.inline_issues,
+            routed_spec=args.routed_spec,
+            fv_tools=args.fv_tools,
+            fv_runtime_dir=args.fv_runtime_dir,
+            selected_prs=parse_prs_arg(args.prs),
+        )
     elif args.action == "prepare":
         prepare(args.output)
     elif args.action == "acceptance":

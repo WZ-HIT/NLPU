@@ -293,6 +293,133 @@ class TestOpenSpecRoutedV1(unittest.TestCase):
                     title="Warnings -> errors", body="Closes #7262", repository_root=tmp_path,
                 )
 
+    def test_v2_fv_overlay_schema_and_v1_invariance(self) -> None:
+        from experiment.openspec_routed import VERSION_V2_FV
+
+        v1_yaml = render_openspec_config_yaml()
+        v1_yaml_explicit = render_openspec_config_yaml(fv_tools=False)
+        self.assertEqual(v1_yaml, v1_yaml_explicit)
+        self.assertNotIn("/run/fv-tools/fv.py", v1_yaml)
+
+        v2_yaml = render_openspec_config_yaml(fv_tools=True)
+        parsed = yaml.safe_load(v2_yaml)
+        self.assertEqual(parsed["schema"], "spec-driven")
+        self.assertIn("Formal Verification Tools (/run/fv-tools/fv.py", parsed["context"])
+        self.assertIn("mypy-diff", parsed["context"])
+        self.assertIn("z3-verify", parsed["context"])
+        self.assertIn("/tmp/fv_spec.py", parsed["context"])
+        self.assertTrue(any("/run/fv-tools/fv.py" in r for r in parsed["rules"]["tasks"]))
+
+        v1_prompt = render_routed_prompt_overlay(fv_tools=False)
+        v2_prompt = render_routed_prompt_overlay(fv_tools=True)
+        self.assertNotIn("/run/fv-tools/fv.py", v1_prompt)
+        self.assertTrue(v2_prompt.startswith(v1_prompt))
+        self.assertIn("/run/fv-tools/fv.py", v2_prompt)
+
+        schema = json.loads((BENCH / "schemas/experiment-config-v2.schema.json").read_text(encoding="utf-8"))
+        validator = Draft202012Validator(schema)
+        sample_v2_cfg = {
+            "schema_version": 2,
+            "experiment_id": "openspec-routed-v2-fv-r2-b2-ti",
+            "sources": [{"path": "sdd-bench/scrapy-sdd/batch/sources/s.json", "sha256": "a" * 64}],
+            "prs": [7918, 8017],
+            "methods": ["openspec"],
+            "stages": ["detect"],
+            "update_modes": [],
+            "evaluation": {"kind": "detect-host", "localization_protocol": "testcase-v1"},
+            "openspec_routed": {
+                "version": VERSION_V2_FV,
+                "inline_issues": True,
+                "routed_spec": True,
+                "fv_tools": True,
+                "issue_cache": {"path": "experiment-artifacts/a.jsonl", "sha256": "b" * 64},
+                "config_overlay": {"path": "experiment-artifacts/c.yaml", "sha256": "c" * 64},
+                "prompt_overlay": {"path": "experiment-artifacts/p.txt", "sha256": "d" * 64},
+                "fv_runtime_manifest": {"path": "experiment-artifacts/fv.json", "sha256": "e" * 64},
+            },
+        }
+        errors = list(validator.iter_errors(sample_v2_cfg))
+        self.assertEqual(errors, [])
+
+    def test_v2_fv_runtime_manifest_tamper_and_compose_override(self) -> None:
+        from batch.core import BatchError
+        from batch.openspec_routed import VERSION_V2_FV, load_config, make_task_binding, verify_fv_runtime
+        from batch.stages import _codex_catalog_override
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            art = tmp_path / "experiment-artifacts/openspec-routed"
+            art.mkdir(parents=True)
+            fake_rt = tmp_path / "fake-fv-runtime"
+            (fake_rt / "z3").mkdir(parents=True)
+            key_file = fake_rt / "z3/__init__.py"
+            key_file.write_text("# z3 stub\n", encoding="utf-8")
+
+            fv_manifest = art / "fv-runtime-manifest.json"
+            fv_manifest.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "runtime_dir": str(fake_rt.resolve()),
+                        "pinned_files": {"z3/__init__.py": hashlib.sha256(key_file.read_bytes()).hexdigest()},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache = art / "enriched_prs.jsonl"
+            cache.write_text(
+                json.dumps(
+                    {
+                        "repo": "scrapy/scrapy", "pr_id": 7918, "base_sha": "c" * 40,
+                        "pr_created_at": "2026-03-10T00:00:00Z", "inlined_issues": [],
+                        "skipped_pr_refs": [], "skipped_external_refs": [],
+                    }
+                ) + "\n",
+                encoding="utf-8",
+            )
+            cfg_file = art / "openspec-config.yaml"
+            cfg_file.write_text(render_openspec_config_yaml(fv_tools=True), encoding="utf-8")
+            prm_file = art / "prompt-overlay.txt"
+            prm_file.write_text(render_routed_prompt_overlay(fv_tools=True), encoding="utf-8")
+
+            def ref(p: Path) -> dict[str, str]:
+                return {"path": p.relative_to(tmp_path).as_posix(), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+
+            cfg = {
+                "methods": ["openspec"],
+                "openspec_routed": {
+                    "version": VERSION_V2_FV,
+                    "inline_issues": True,
+                    "routed_spec": True,
+                    "fv_tools": True,
+                    "issue_cache": ref(cache),
+                    "config_overlay": ref(cfg_file),
+                    "prompt_overlay": ref(prm_file),
+                    "fv_runtime_manifest": ref(fv_manifest),
+                },
+            }
+            bundle = load_config(cfg, tmp_path)
+            assert bundle is not None and bundle["fv_tools"] is True
+            task_root = tmp_path / "task"
+            task_root.mkdir()
+            binding = make_task_binding(bundle, task_md_sha256="f" * 64, inlined_issue_numbers=[], readiness_score=None)
+            (task_root / "openspec-routed.json").write_text(json.dumps(binding), encoding="utf-8")
+
+            resolved_rt = verify_fv_runtime(task_root, tmp_path)
+            self.assertEqual(resolved_rt, fake_rt.resolve())
+
+            # Tamper a pinned runtime file -> must fail closed
+            key_file.write_text("# tampered\n", encoding="utf-8")
+            with self.assertRaises(BatchError):
+                verify_fv_runtime(task_root, tmp_path)
+
+            # Compose override: absent when None, both read-only binds when provided
+            yaml_no_fv = _codex_catalog_override("openspec", "detect", tmp_path, tmp_path / "pub")
+            self.assertNotIn("/run/fv-tools", yaml_no_fv)
+            yaml_with_fv = _codex_catalog_override("openspec", "detect", tmp_path, tmp_path / "pub", tmp_path / "fv", fake_rt)
+            self.assertIn("target: /run/fv-tools", yaml_with_fv)
+            self.assertIn("target: /run/fv-runtime", yaml_with_fv)
+
 
 if __name__ == "__main__":
     unittest.main()
