@@ -1,6 +1,6 @@
-# Public Formal Verification Helper (`public-fv-phase0-v2`)
+# Public Formal Verification Helper (`public-fv-v2`)
 
-Read-only, offline, byte-bounded CLI helper for NLPU test-case update localization.
+Repository-agnostic, read-only, offline, byte-bounded CLI helper for NLPU test-case update localization.
 Designed to mount alongside `/run/sdd-public` without modifying base repositories,
 running project tests, installing packages, or accessing host labels/diffs/context.
 
@@ -8,7 +8,7 @@ running project tests, installing packages, or accessing host labels/diffs/conte
 
 - `/run/fv-runtime` (`ro`): offline `cp311-manylinux_x86_64` `site-packages` (`z3-solver`, `mypy`)
 - `/run/fv-tools` (`ro`): this directory (`fv.py`, `README.md`)
-- `/tmp` (`rw` tmpfs): temporary `mypy` config & persistent `/tmp/fv-mypy-cache/`
+- `/tmp` (`rw` tmpfs): temporary `mypy` configs, Z3 partial-contract JSON specs, & `/tmp/fv-mypy-cache/`
 
 ## Commands
 
@@ -19,31 +19,35 @@ either before or after the subcommand.
    ```sh
    python3 /run/fv-tools/fv.py selftest
    ```
-   Verifies `z3` (`libz3.so`), `mypy`, writable `/tmp` cache, and confirms `SDD_AGENT_NO_TESTS=1`
-   still blocks `pytest`/`unittest`.
 
-2. **Deterministic AST Test Scope & Filter (Paginated)**
+2. **Repository-Agnostic AST Test Discovery & Peer File Profiling (Paginated)**
    ```sh
+   # Per-file AST structural & typing profile across matching globs/dirs:
    python3 /run/fv-tools/fv.py ast-scope --repository /workspace \
-     --from-pyproject-untyped --only-untyped [--offset N] [--max-bytes 6000]
-   ```
-   Supports `--paths`, `--modules`, `--calls`, `--decorator`, `--name-regex`.
-   All returned `path::Class.method` IDs match `public_detect/contract.py` identity rules.
+     --paths "tests/*spider*" --summarize-by-file [--offset N]
 
-3. **Read-Only `mypy` Static Type-Diff (Section-Paginated + Warm Cache)**
+   # Exact test method enumeration & filtering:
+   python3 /run/fv-tools/fv.py ast-scope --repository /workspace \
+     --paths "tests/test_foo.py" [--only-untyped] [--calls sym] [--decorator name] [--offset N]
+   ```
+
+3. **Read-Only `mypy` Static Type-Diff (Native Config + Standard Overrides + Section Pagination)**
    ```sh
    python3 /run/fv-tools/fv.py mypy-diff --repository /workspace \
-     --flip-pyproject-untyped [--section all|direct|helper|non_test] [--offset N]
+     --paths "tests/test_foo.py" \
+     [--override-module-setting check_untyped_defs=true] \
+     [--mypy-arg=--disallow-untyped-defs] \
+     [--section all|direct|helper|non_test] [--offset N]
    ```
-   Splits diagnostics into `direct_test_errors` (strong method-content candidates),
-   `helper_call_only_tests` (pure `[no-untyped-call]` — inspect shared helpers first),
-   and `non_test_errors`. Uses `/tmp/fv-mypy-cache/<hash>` so subsequent pages are fast.
+   Inherits native `pyproject.toml` / `mypy.ini` / `setup.cfg` automatically; reports `owner_bases`
+   and separates `direct_test_errors` from `helper_call_only_tests` (`[no-untyped-call]`).
 
-4. **Z3 Behavioral Contract Verification (Pre-Fix Gate + Timeout Guard + Paginated)**
+4. **Z3 Partial-Contract Verification (Declarative `--json-spec` + Dual-Bound Gate)**
    ```sh
    python3 /run/fv-tools/fv.py z3-verify --repository /workspace \
-     --spec /scratch/fv_spec.py [--timeout 10] [--offset N]
+     --json-spec /tmp/fv_spec.json [--timeout 10] [--offset N]
    ```
-   Enforces the mandatory Pre-Fix Discrimination Gate (`old_spec != new_spec` must be SAT),
-   validates every test ID against `/workspace` AST, and returns 3-way verdicts:
-   `MUST_UPDATE`, `NO_UPDATE`, or `UNCERTAIN`.
+   Enforces both **Lower-Bound Diff Gate** (`changed_cases` must satisfy `old != new`) and
+   **Upper-Bound Frame Gate** (`frame_cases` must preserve `old == new`), validates test IDs
+   against `/workspace` AST, and emits `{MUST_UPDATE, NO_UPDATE, UNCERTAIN}` verdicts.
+   Python builder scripts (`--spec /tmp/fv_spec.py`) remain supported for custom arithmetic/logic.

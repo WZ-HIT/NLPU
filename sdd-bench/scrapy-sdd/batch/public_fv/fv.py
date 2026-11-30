@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Read-only, offline, byte-bounded formal verification helper CLI (Phase 0).
+"""Read-only, offline, repo-agnostic formal verification CLI (public-fv-v2).
 
 Design constraints aligned with NLPU public_detect & ti_toolkit:
+- Repository-agnostic: zero repo-specific business rules or single-repo config assumptions.
 - Never modifies --repository (/workspace); all temp files & caches live under /tmp.
 - Never runs tests, installs packages, or reads host labels/diffs/context.
 - Respects SDD_AGENT_NO_TESTS=1 (never imports pytest/unittest/pip/tox).
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter, defaultdict
+import configparser
 import fnmatch
 import hashlib
 import json
@@ -30,7 +32,7 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v1"
+FV_VERSION = "public-fv-v2"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -68,8 +70,6 @@ def _fit_slice(
     total: int,
     pagination_target: dict[str, Any],
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Binary-search the maximum prefix of full_slice that keeps base_payload <= cap."""
-
     def build_meta(count: int) -> dict[str, Any]:
         next_off = offset + count
         has_more = next_off < total
@@ -103,20 +103,14 @@ def _emit_paginated(
     sections: list[tuple[str, list[Any], int, int]],
     max_bytes: int,
 ) -> None:
-    """Emit payload strictly <= cap, filling sections in priority order with pagination metadata.
-
-    sections: list of (field_name, sliced_items_from_offset, offset, full_total)
-    ordered from HIGHEST priority to LOWEST priority.
-    """
     cap = max(MIN_MAX_BYTES, min(max_bytes, MAX_BYTES_CEILING))
     out = dict(payload)
     pagination: dict[str, Any] = {}
     out["pagination"] = pagination
-    # Set worst-case length metadata BEFORE binary search ("false" is 1 byte longer than "true").
+    # Reserve worst-case metadata length BEFORE binary search ("false" is 1 byte longer than "true").
     out["truncated"] = False
     out["max_bytes"] = cap
 
-    # Initialize all requested sections to empty first so metadata fits cleanly.
     for key, _items, offset, total in sections:
         out[key] = []
         pagination[key] = {
@@ -127,7 +121,6 @@ def _emit_paginated(
             "has_more": offset < total,
         }
 
-    # Drop optional bulky maps (like by_file) if base payload alone already exceeds cap.
     if _json_bytes(out) > cap and "by_file" in out:
         out.pop("by_file", None)
 
@@ -138,7 +131,6 @@ def _emit_paginated(
             any_truncated = True
 
     out["truncated"] = any_truncated
-
     raw = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
     if len(raw.encode("utf-8")) > cap:
         fallback = {
@@ -181,10 +173,16 @@ def collect_test_defs(repo_root: Path, rel_path: str) -> list[dict[str, Any]]:
 
     found: list[dict[str, Any]] = []
 
-    def walk(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
+    def walk(body: list[ast.stmt], scope: tuple[str, ...] = (), bases: tuple[str, ...] = ()) -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
-                walk(node.body, (*scope, node.name))
+                cls_bases = tuple(
+                    b_name
+                    for b in node.bases
+                    for b_name in [ast.unparse(b).split(".")[-1]]
+                    if b_name and b_name != "object"
+                )
+                walk(node.body, (*scope, node.name), cls_bases)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 decorators = [
                     ast.unparse(d.func if isinstance(d, ast.Call) else d).split(".")[-1]
@@ -217,6 +215,7 @@ def collect_test_defs(repo_root: Path, rel_path: str) -> list[dict[str, Any]]:
                             "lineno": node.lineno,
                             "end_lineno": node.end_lineno or node.lineno,
                             "is_typed": is_typed,
+                            "owner_bases": list(bases),
                             "decorators": decorators,
                             "calls": sorted(calls),
                         }
@@ -228,27 +227,46 @@ def collect_test_defs(repo_root: Path, rel_path: str) -> list[dict[str, Any]]:
 
 def iter_test_files(repo_root: Path, prefixes: list[str] | None = None) -> list[str]:
     roots = [d for d in ("tests", "test", "testing") if (repo_root / d).is_dir()]
-    files: list[str] = []
-    for root_name in roots:
-        for path in sorted((repo_root / root_name).rglob("*.py")):
-            if path.is_symlink():
+    # Also support repositories whose tests live inside package subdirectories (e.g. pkg/tests/)
+    if not roots:
+        for p in sorted(repo_root.rglob("test*.py")):
+            if not p.is_symlink() and ".git" not in p.parts:
+                rel = p.relative_to(repo_root).as_posix()
+                if not prefixes or any(
+                    rel == pref or rel.startswith(pref.rstrip("/") + "/") or fnmatch.fnmatch(rel, pref)
+                    for pref in prefixes
+                ):
+                    roots = []
+                    break
+    files: set[str] = set()
+    search_dirs = [repo_root / d for d in roots] if roots else [repo_root]
+    for base_dir in search_dirs:
+        for path in sorted(base_dir.rglob("*.py")):
+            if path.is_symlink() or ".git" in path.parts:
                 continue
             rel = path.relative_to(repo_root).as_posix()
+            if not roots and "test" not in rel:
+                continue
             if prefixes and not any(
                 rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p) for p in prefixes
             ):
                 continue
-            files.append(rel)
-    return files
+            files.add(rel)
+    return sorted(files)
+
+
+def path_to_module(rel_path: str) -> str:
+    mod = rel_path[:-3].replace("/", ".") if rel_path.endswith(".py") else rel_path.replace("/", ".")
+    if mod.endswith(".__init__"):
+        mod = mod[:-9]
+    return mod
 
 
 def resolve_mypy_modules_to_paths(repo_root: Path, module_patterns: list[str]) -> list[str]:
     matched: set[str] = set()
     all_tests = iter_test_files(repo_root)
     for rel in all_tests:
-        mod = rel[:-3].replace("/", ".")
-        if mod.endswith(".__init__"):
-            mod = mod[:-9]
+        mod = path_to_module(rel)
         for pat in module_patterns:
             base_pat = pat[:-2] if pat.endswith(".*") else pat
             if mod == base_pat or mod.startswith(base_pat + ".") or fnmatch.fnmatch(mod, pat):
@@ -377,9 +395,49 @@ def cmd_ast_scope(args: argparse.Namespace) -> int:
     else:
         files = iter_test_files(repo)
 
-    all_defs: list[dict[str, Any]] = []
-    for rel in files:
-        all_defs.extend(collect_test_defs(repo, rel))
+    defs_by_file: dict[str, list[dict[str, Any]]] = {rel: collect_test_defs(repo, rel) for rel in files}
+    all_defs = [d for rel in files for d in defs_by_file[rel]]
+
+    if args.summarize_by_file:
+        profiles: list[dict[str, Any]] = []
+        total_typed = 0
+        for rel in files:
+            fdefs = defs_by_file[rel]
+            if not fdefs:
+                continue
+            n_tot = len(fdefs)
+            n_typ = sum(1 for d in fdefs if d["is_typed"])
+            total_typed += n_typ
+            bases = sorted({b for d in fdefs for b in d["owner_bases"]})
+            decs = Counter(dec for d in fdefs for dec in d["decorators"])
+            profiles.append(
+                {
+                    "path": rel,
+                    "tests_total": n_tot,
+                    "typed_count": n_typ,
+                    "untyped_count": n_tot - n_typ,
+                    "typed_ratio": round(n_typ / n_tot, 3),
+                    "base_classes": bases[:6],
+                    "top_decorators": [k for k, _ in decs.most_common(4)],
+                }
+            )
+        offset = max(0, args.offset)
+        sliced = profiles[offset : offset + args.limit] if args.limit is not None else profiles[offset:]
+        payload = {
+            "version": FV_VERSION,
+            "ok": True,
+            "mode": "summarize_by_file",
+            "summary": {
+                "scoped_files": len(files),
+                "files_with_tests": len(profiles),
+                "scoped_tests": len(all_defs),
+                "overall_typed_count": total_typed,
+                "overall_typed_ratio": round(total_typed / len(all_defs), 3) if all_defs else 0.0,
+            },
+            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+        }
+        _emit_paginated(payload, [("file_profiles", sliced, offset, len(profiles))], args.max_bytes)
+        return 0
 
     matched: list[dict[str, Any]] = []
     call_filter = {c.strip() for c in (args.calls or "").split(",") if c.strip()}
@@ -399,19 +457,20 @@ def cmd_ast_scope(args: argparse.Namespace) -> int:
             continue
         if name_re and not name_re.search(item["id"]):
             continue
-        matched.append(
-            {
-                "id": item["id"],
-                "lines": f"{item['lineno']}-{item['end_lineno']}",
-                "is_typed": item["is_typed"],
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": item["id"],
+            "lines": f"{item['lineno']}-{item['end_lineno']}",
+            "is_typed": item["is_typed"],
+        }
+        if item["owner_bases"]:
+            entry["owner_bases"] = item["owner_bases"]
+        matched.append(entry)
 
     offset = max(0, args.offset)
     sliced = matched[offset : offset + args.limit] if args.limit is not None else matched[offset:]
     by_file = Counter(m["id"].split("::", 1)[0] for m in matched)
 
-    payload: dict[str, Any] = {
+    payload = {
         "version": FV_VERSION,
         "ok": True,
         "summary": {
@@ -434,67 +493,113 @@ def cmd_ast_scope(args: argparse.Namespace) -> int:
 DIAG_RE = re.compile(r"^(.+?):(\d+)(?::\d+)?:\s+(error|note):\s+(.*?)(?:\s+\[([a-z0-9-]+)\])?$")
 
 
+def _parse_module_settings(raw: str | None) -> dict[str, str]:
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            raise ValueError(f"Expected KEY=VALUE in --override-module-setting, got: {pair!r}")
+        k, v = pair.split("=", 1)
+        k, v = k.strip(), v.strip()
+        low = v.lower()
+        out[k] = "True" if low == "true" else "False" if low == "false" else v
+    return out
+
+
+def _fmt_ini_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "True" if val else "False"
+    if isinstance(val, list):
+        return ", ".join(str(x) for x in val)
+    return str(val)
+
+
 def _build_temp_mypy_config(
     repo: Path,
     td: Path,
     *,
     enable_untyped_modules: list[str],
+    module_settings: dict[str, str],
+    target_modules: list[str],
     extra_ini: str | None,
 ) -> Path | None:
-    pyproject = repo / "pyproject.toml"
-    if not pyproject.is_file() and not extra_ini:
-        return None
+    """Build a read-only-safe mypy config under /tmp, or return None to use native repo config."""
     if extra_ini:
         cfg = td / "mypy_override.ini"
         cfg.write_text(extra_ini, encoding="utf-8")
         return cfg
 
-    raw_text = pyproject.read_text(encoding="utf-8")
-    if not enable_untyped_modules:
-        cfg = td / "pyproject.toml"
-        cfg.write_text(raw_text, encoding="utf-8")
-        return cfg
+    # If no per-module config overrides requested, let mypy natively discover repo's own config!
+    if not enable_untyped_modules and not module_settings:
+        return None
 
-    data = tomllib.loads(raw_text)
-    mypy_cfg = data.get("tool", {}).get("mypy", {})
-    lines = ["[mypy]"]
-    for k, v in mypy_cfg.items():
-        if k == "overrides":
-            continue
-        if isinstance(v, bool):
-            lines.append(f"{k} = {'True' if v else 'False'}")
-        elif isinstance(v, list):
-            lines.append(f"{k} = {', '.join(str(x) for x in v)}")
-        else:
-            lines.append(f"{k} = {v}")
-    target_set = set(enable_untyped_modules)
-    for ov in mypy_cfg.get("overrides", []):
-        mods = ov.get("module", [])
-        if isinstance(mods, str):
-            mods = [mods]
-        if ov.get("check_untyped_defs") is False:
-            remaining = [m for m in mods if m not in target_set]
-            flipped = [m for m in mods if m in target_set]
-            if remaining:
-                lines.append(f"\n[mypy-{','.join(remaining)}]")
-                for ok_k, ok_v in ov.items():
-                    if ok_k == "module":
-                        continue
-                    lines.append(f"{ok_k} = {'True' if ok_v is True else 'False' if ok_v is False else ok_v}")
-            if flipped:
-                lines.append(f"\n[mypy-{','.join(flipped)}]")
-                for ok_k, ok_v in ov.items():
-                    if ok_k == "module":
-                        continue
-                    val = True if ok_k == "check_untyped_defs" else ok_v
-                    lines.append(f"{ok_k} = {'True' if val is True else 'False' if val is False else val}")
-        else:
-            lines.append(f"\n[mypy-{','.join(mods)}]")
-            for ok_k, ok_v in ov.items():
-                if ok_k == "module":
+    pyproject = repo / "pyproject.toml"
+    mypy_ini = repo / "mypy.ini"
+    dot_mypy_ini = repo / ".mypy.ini"
+    setup_cfg = repo / "setup.cfg"
+
+    lines: list[str] = []
+    if pyproject.is_file():
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        mypy_cfg = data.get("tool", {}).get("mypy")
+        if mypy_cfg is not None:
+            lines.append("[mypy]")
+            for k, v in mypy_cfg.items():
+                if k == "overrides":
                     continue
-                lines.append(f"{ok_k} = {'True' if ok_v is True else 'False' if ok_v is False else ok_v}")
-    cfg = td / "mypy_flipped.ini"
+                lines.append(f"{k} = {_fmt_ini_val(v)}")
+            target_set = set(enable_untyped_modules)
+            for ov in mypy_cfg.get("overrides", []):
+                mods = ov.get("module", [])
+                if isinstance(mods, str):
+                    mods = [mods]
+                if target_set and ov.get("check_untyped_defs") is False:
+                    remaining = [m for m in mods if m not in target_set]
+                    flipped = [m for m in mods if m in target_set]
+                    if remaining:
+                        lines.append(f"\n[mypy-{','.join(remaining)}]")
+                        for ok_k, ok_v in ov.items():
+                            if ok_k != "module":
+                                lines.append(f"{ok_k} = {_fmt_ini_val(ok_v)}")
+                    if flipped:
+                        lines.append(f"\n[mypy-{','.join(flipped)}]")
+                        for ok_k, ok_v in ov.items():
+                            if ok_k != "module":
+                                val = True if ok_k == "check_untyped_defs" else ok_v
+                                lines.append(f"{ok_k} = {_fmt_ini_val(val)}")
+                else:
+                    lines.append(f"\n[mypy-{','.join(mods)}]")
+                    for ok_k, ok_v in ov.items():
+                        if ok_k != "module":
+                            lines.append(f"{ok_k} = {_fmt_ini_val(ok_v)}")
+
+    if not lines:
+        for ini_candidate in (mypy_ini, dot_mypy_ini, setup_cfg):
+            if ini_candidate.is_file():
+                cp = configparser.ConfigParser()
+                try:
+                    cp.read(ini_candidate, encoding="utf-8")
+                except configparser.Error:
+                    continue
+                if any(sec == "mypy" or sec.startswith("mypy-") for sec in cp.sections()):
+                    lines.append(ini_candidate.read_text(encoding="utf-8"))
+                    break
+
+    if not lines:
+        lines.append("[mypy]")
+
+    # Append explicit per-module overrides last (highest precedence in mypy .ini format).
+    if module_settings and target_modules:
+        unique_mods = sorted(set(target_modules))
+        lines.append(f"\n[mypy-{','.join(unique_mods)}]")
+        for k, v in module_settings.items():
+            lines.append(f"{k} = {v}")
+
+    cfg = td / "mypy_effective.ini"
     cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cfg
 
@@ -507,14 +612,24 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
         _emit_simple({"version": FV_VERSION, "ok": False, "error": f"REPOSITORY_NOT_FOUND: {repo}"}, args.max_bytes)
         return 1
 
+    try:
+        module_settings = _parse_module_settings(args.override_module_setting)
+    except ValueError as exc:
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"INVALID_MODULE_SETTING: {exc}"}, args.max_bytes)
+        return 1
+
     enable_mods: list[str] = []
     if args.flip_pyproject_untyped:
         enable_mods = extract_pyproject_mypy_untyped_modules(repo, args.module_prefix)
     elif args.enable_untyped_modules:
         enable_mods = [m.strip() for m in args.enable_untyped_modules.split(",") if m.strip()]
 
+    explicit_mods = [m.strip() for m in (args.modules or "").split(",") if m.strip()]
+
     if args.paths:
         target_files = iter_test_files(repo, [p.strip() for p in args.paths.split(",") if p.strip()])
+    elif explicit_mods:
+        target_files = resolve_mypy_modules_to_paths(repo, explicit_mods)
     elif enable_mods:
         target_files = resolve_mypy_modules_to_paths(repo, enable_mods)
     else:
@@ -522,7 +637,7 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
             {
                 "version": FV_VERSION,
                 "ok": False,
-                "error": "MISSING_SCOPE: specify --paths, --enable-untyped-modules, or --flip-pyproject-untyped",
+                "error": "MISSING_SCOPE: specify --paths, --modules, --enable-untyped-modules, or --flip-pyproject-untyped",
             },
             args.max_bytes,
         )
@@ -548,12 +663,17 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
         _emit_simple({"version": FV_VERSION, "ok": False, "error": f"CONFIG_NOT_FOUND: {args.config_file}"}, args.max_bytes)
         return 1
 
-    # Reuse a deterministic /tmp cache directory across paginated calls so page 2/3 are fast.
+    target_modules = explicit_mods or [path_to_module(rel) for rel in target_files]
+    extra_mypy_args = list(args.mypy_arg or [])
+
     cache_key = hashlib.sha256(
         json.dumps(
             {
                 "repo": str(repo),
+                "files": target_files,
                 "mods": enable_mods,
+                "mod_settings": module_settings,
+                "mypy_args": extra_mypy_args,
                 "config": args.config_file,
                 "stub_dir": args.stub_dir,
                 "ignore_missing": args.ignore_missing_imports,
@@ -567,7 +687,14 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="fv-mypy-cfg-", dir="/tmp") as td_str:
         td = Path(td_str)
         extra_ini = Path(args.config_file).read_text(encoding="utf-8") if args.config_file else None
-        cfg_path = _build_temp_mypy_config(repo, td, enable_untyped_modules=enable_mods, extra_ini=extra_ini)
+        cfg_path = _build_temp_mypy_config(
+            repo,
+            td,
+            enable_untyped_modules=enable_mods,
+            module_settings=module_settings,
+            target_modules=target_modules,
+            extra_ini=extra_ini,
+        )
 
         cmd = [
             sys.executable,
@@ -584,6 +711,7 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
             cmd.extend(["--config-file", str(cfg_path)])
         if args.ignore_missing_imports:
             cmd.append("--ignore-missing-imports")
+        cmd.extend(extra_mypy_args)
         cmd.extend(target_files)
 
         env = os.environ.copy()
@@ -626,6 +754,7 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
         return 1
 
     defs_by_file: dict[str, list[dict[str, Any]]] = {rel: collect_test_defs(repo, rel) for rel in target_files}
+    def_by_id: dict[str, dict[str, Any]] = {d["id"]: d for dlist in defs_by_file.values() for d in dlist}
     per_test: dict[str, list[dict[str, Any]]] = defaultdict(list)
     non_test_errors: list[dict[str, Any]] = []
     code_counts: Counter[str] = Counter()
@@ -643,6 +772,8 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
         rel_norm = PurePosixPath(rel_f.replace("\\", "/")).as_posix()
         if rel_norm not in defs_by_file and (repo / rel_norm).is_file():
             defs_by_file[rel_norm] = collect_test_defs(repo, rel_norm)
+            for d in defs_by_file[rel_norm]:
+                def_by_id[d["id"]] = d
 
         owner = None
         for d in defs_by_file.get(rel_norm, []):
@@ -659,12 +790,15 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
     for tid in sorted(per_test):
         errs = per_test[tid]
         codes = sorted({e["code"] for e in errs})
-        entry = {
+        entry: dict[str, Any] = {
             "id": tid,
             "error_count": len(errs),
             "codes": codes,
             "sample": f"L{errs[0]['line']} [{errs[0]['code']}] {errs[0]['msg']}",
         }
+        bases = def_by_id.get(tid, {}).get("owner_bases") or []
+        if bases:
+            entry["owner_bases"] = bases
         if set(codes) == {"no-untyped-call"}:
             helper_only_tests.append(entry)
         else:
@@ -723,16 +857,198 @@ def _validate_test_id(repo: Path, test_id: str, cache: dict[str, set[str]]) -> b
     return test_id in cache[rel]
 
 
+def _canon(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _build_spec_from_json(doc: dict[str, Any], z3: Any) -> dict[str, Any]:
+    """Compile a compact declarative Partial Contract JSON into Z3 dual-bound checks."""
+    changed_raw = doc.get("changed_cases", doc.get("changed_values"))
+    frame_raw = doc.get("frame_cases", doc.get("frame_values"))
+    old_map_raw = doc.get("old_behavior", doc.get("old_output"))
+    new_map_raw = doc.get("new_behavior", doc.get("new_output"))
+    tests_raw = doc.get("tests")
+
+    if not isinstance(changed_raw, list) or not changed_raw:
+        raise ValueError("JSON_SPEC_MISSING_CHANGED_CASES: provide non-empty 'changed_cases' list")
+    if not isinstance(frame_raw, list) or not frame_raw:
+        raise ValueError("JSON_SPEC_MISSING_FRAME_CASES: provide at least 1 unchanged 'frame_cases' item to guard against over-constraining")
+    if not isinstance(old_map_raw, dict) or not isinstance(new_map_raw, dict):
+        raise ValueError("JSON_SPEC_MISSING_BEHAVIOR_MAPS: provide 'old_behavior' and 'new_behavior' dicts")
+    if not isinstance(tests_raw, list):
+        raise ValueError("JSON_SPEC_MISSING_TESTS: provide 'tests' list")
+
+    changed_keys = [_canon(x) for x in changed_raw]
+    frame_keys = [_canon(x) for x in frame_raw]
+
+    def norm_map(m: dict[Any, Any], label: str) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for k, v in m.items():
+            ck = k if isinstance(k, str) and k in set(changed_keys + frame_keys) else _canon(k)
+            # Also match bare string keys when changed_cases contains strings (e.g. "datetime" -> '"datetime"')
+            if ck not in set(changed_keys + frame_keys) and isinstance(k, str):
+                ck_quoted = _canon(k)
+                if ck_quoted in set(changed_keys + frame_keys):
+                    ck = ck_quoted
+            if isinstance(v, dict) and "one_of" in v and isinstance(v["one_of"], list):
+                vals = [_canon(item) for item in v["one_of"]]
+            else:
+                vals = [_canon(v)]
+            if not vals:
+                raise ValueError(f"{label} empty value list for {k!r}")
+            out[ck] = vals
+        return out
+
+    old_map = norm_map(old_map_raw, "old_behavior")
+    new_map = norm_map(new_map_raw, "new_behavior")
+
+    all_cases: list[str] = []
+    for ck in changed_keys + frame_keys + list(old_map) + list(new_map):
+        if ck not in all_cases:
+            all_cases.append(ck)
+
+    for ck in changed_keys + frame_keys:
+        if ck not in old_map or ck not in new_map:
+            raise ValueError(f"JSON_SPEC_INCOMPLETE_MAPPING: case {ck} must appear in both old_behavior and new_behavior")
+
+    all_outputs: list[str] = []
+
+    def reg_out(vo: str) -> int:
+        if vo not in all_outputs:
+            all_outputs.append(vo)
+        return all_outputs.index(vo)
+
+    for m in (old_map, new_map):
+        for vs in m.values():
+            for v in vs:
+                reg_out(v)
+
+    case_id = {c: i for i, c in enumerate(all_cases)}
+
+    def z3_rel(mapping: dict[str, list[str]], x_var: Any, y_var: Any) -> Any:
+        clauses = []
+        for ck, vs in mapping.items():
+            cid = case_id[ck]
+            clauses.append(z3.And(x_var == cid, z3.Or([y_var == reg_out(v) for v in vs])))
+        return z3.Or(clauses) if clauses else z3.BoolVal(False)
+
+    def prefix_diff_check() -> tuple[bool, str]:
+        x, y1, y2 = z3.Ints("x y1 y2")
+        s = z3.Solver()
+        s.add(
+            z3.Or([x == case_id[c] for c in changed_keys]),
+            z3_rel(old_map, x, y1),
+            z3_rel(new_map, x, y2),
+            y1 != y2,
+        )
+        if s.check() == z3.sat:
+            m = s.model()
+            cx = all_cases[m[x].as_long()]
+            o1 = all_outputs[m[y1].as_long()]
+            o2 = all_outputs[m[y2].as_long()]
+            return True, f"case={cx}: old={o1} != new={o2}"
+        return False, "no changed_case produced old != new"
+
+    def frame_preserved_check() -> tuple[bool, str]:
+        x, y1, y2 = z3.Ints("x y1 y2")
+        s = z3.Solver()
+        s.add(
+            z3.Or([x == case_id[c] for c in frame_keys]),
+            z3_rel(old_map, x, y1),
+            z3_rel(new_map, x, y2),
+            y1 != y2,
+        )
+        if s.check() == z3.sat:
+            m = s.model()
+            cx = all_cases[m[x].as_long()]
+            o1 = all_outputs[m[y1].as_long()]
+            o2 = all_outputs[m[y2].as_long()]
+            return False, f"frame_case={cx} unexpectedly changed: old={o1} != new={o2}"
+        return True, f"all {len(frame_keys)} frame_cases preserved"
+
+    compiled_tests: list[dict[str, Any]] = []
+    for t in tests_raw:
+        tid = str(t.get("id", ""))
+        clause = str(t.get("clause", "")).strip()
+        prefix_tag = f"[{clause}] " if clause else ""
+        if t.get("status") == "UNCERTAIN":
+            compiled_tests.append(
+                {
+                    "id": tid,
+                    "status": "UNCERTAIN",
+                    "reason": prefix_tag + str(t.get("reason", "marked UNCERTAIN in json-spec")),
+                    "witness": str(t.get("witness", "")),
+                }
+            )
+            continue
+
+        raw_case = t.get("case", t.get("input"))
+        ck = _canon(raw_case)
+        if ck not in case_id and isinstance(raw_case, str) and raw_case in case_id:
+            ck = raw_case
+        if ck not in case_id:
+            raise ValueError(f"Test {tid!r} references undeclared case {raw_case!r}")
+        cid = case_id[ck]
+
+        if "expects_in" in t:
+            allowed_ids = [reg_out(_canon(v)) for v in t["expects_in"]]
+            exp_desc = f"in {t['expects_in']}"
+            pred_fn = lambda y, aids=allowed_ids: z3.Or([y == a for a in aids])
+        elif "expects_not" in t:
+            forbid_id = reg_out(_canon(t["expects_not"]))
+            exp_desc = f"!= {_canon(t['expects_not'])}"
+            pred_fn = lambda y, fid=forbid_id: y != fid
+        elif "expects" in t:
+            exp_id = reg_out(_canon(t["expects"]))
+            exp_desc = _canon(t["expects"])
+            pred_fn = lambda y, eid=exp_id: y == eid
+        else:
+            raise ValueError(f"Test {tid!r} must specify 'expects', 'expects_in', 'expects_not', or status='UNCERTAIN'")
+
+        def make_checker(rel_map: dict[str, list[str]], c_idx: int, p_fn: Any) -> Any:
+            def _chk() -> bool:
+                x, y = z3.Ints("x y")
+                s = z3.Solver()
+                s.add(x == c_idx, z3_rel(rel_map, x, y), p_fn(y))
+                return s.check() == z3.sat
+
+            return _chk
+
+        auto_witness = f"case={ck}: old={old_map.get(ck)} -> new={new_map.get(ck)}, test expects {exp_desc}"
+        compiled_tests.append(
+            {
+                "id": tid,
+                "check_old": make_checker(old_map, cid, pred_fn),
+                "check_new": make_checker(new_map, cid, pred_fn),
+                "reason": prefix_tag + str(t.get("reason", f"asserts {exp_desc} on {ck}")),
+                "witness": str(t.get("witness", auto_witness)),
+            }
+        )
+
+    return {
+        "prefix_diff_check": prefix_diff_check,
+        "frame_preserved_check": frame_preserved_check,
+        "tests": compiled_tests,
+    }
+
+
 def cmd_z3_verify(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     _attach_runtime(args.runtime)
     repo = Path(args.repository).resolve()
-    spec_path = Path(args.spec).resolve()
     if not repo.is_dir():
         _emit_simple({"version": FV_VERSION, "ok": False, "error": f"REPOSITORY_NOT_FOUND: {repo}"}, args.max_bytes)
         return 1
-    if not spec_path.is_file():
-        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"SPEC_NOT_FOUND: {spec_path}"}, args.max_bytes)
+    if bool(args.spec) == bool(args.json_spec):
+        _emit_simple(
+            {"version": FV_VERSION, "ok": False, "error": "SPEC_ARG_ERROR: specify exactly one of --spec or --json-spec"},
+            args.max_bytes,
+        )
+        return 1
+
+    target_path = Path(args.json_spec or args.spec).resolve()
+    if not target_path.is_file():
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"SPEC_NOT_FOUND: {target_path}"}, args.max_bytes)
         return 1
 
     import z3
@@ -745,21 +1061,29 @@ def cmd_z3_verify(args: argparse.Namespace) -> int:
     prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
     signal.alarm(max(1, int(args.timeout)))
     try:
-        ns = runpy.run_path(str(spec_path))
-        builder = ns.get("build_spec")
-        if not callable(builder):
-            _emit_simple({"version": FV_VERSION, "ok": False, "error": "SPEC_MISSING_build_spec(z3)"}, args.max_bytes)
-            return 1
+        if args.json_spec:
+            doc = json.loads(target_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                _emit_simple({"version": FV_VERSION, "ok": False, "error": "JSON_SPEC_ROOT_NOT_OBJECT"}, args.max_bytes)
+                return 1
+            spec = _build_spec_from_json(doc, z3)
+        else:
+            ns = runpy.run_path(str(target_path))
+            builder = ns.get("build_spec")
+            if not callable(builder):
+                _emit_simple({"version": FV_VERSION, "ok": False, "error": "SPEC_MISSING_build_spec(z3)"}, args.max_bytes)
+                return 1
+            spec = builder(z3)
+            if not isinstance(spec, dict):
+                _emit_simple({"version": FV_VERSION, "ok": False, "error": "SPEC_RETURN_TYPE_NOT_DICT"}, args.max_bytes)
+                return 1
 
-        spec = builder(z3)
-        if not isinstance(spec, dict):
-            _emit_simple({"version": FV_VERSION, "ok": False, "error": "SPEC_RETURN_TYPE_NOT_DICT"}, args.max_bytes)
-            return 1
         prefix_fn = spec.get("prefix_diff_check")
         if not callable(prefix_fn):
             _emit_simple({"version": FV_VERSION, "ok": False, "error": "SPEC_MISSING_prefix_diff_check"}, args.max_bytes)
             return 1
 
+        # Gate 1a (Lower-bound anti-underconstraining): old_spec != new_spec on changed domain
         has_diff, diff_witness = prefix_fn()
         if not has_diff:
             _emit_simple(
@@ -774,6 +1098,25 @@ def cmd_z3_verify(args: argparse.Namespace) -> int:
                 args.max_bytes,
             )
             return 1
+
+        # Gate 1b (Upper-bound Frame Condition anti-overconstraining): frame cases must stay invariant
+        frame_fn = spec.get("frame_preserved_check")
+        frame_witness = "not_declared"
+        if callable(frame_fn):
+            frame_ok, frame_witness = frame_fn()
+            if not frame_ok:
+                _emit_simple(
+                    {
+                        "version": FV_VERSION,
+                        "ok": False,
+                        "gate": "FAILED_FRAME_OVERCONSTRAINED",
+                        "error": "new_spec altered an unchanged frame case (over-constrained spec); narrow new_spec before judging tests.",
+                        "witness": str(frame_witness)[:200],
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                    },
+                    args.max_bytes,
+                )
+                return 1
 
         id_cache: dict[str, set[str]] = {}
         verdicts: list[dict[str, Any]] = []
@@ -835,6 +1178,17 @@ def cmd_z3_verify(args: argparse.Namespace) -> int:
             args.max_bytes,
         )
         return 1
+    except ValueError as exc:
+        _emit_simple(
+            {
+                "version": FV_VERSION,
+                "ok": False,
+                "error": f"SPEC_VALIDATION_ERROR: {str(exc)[:240]}",
+                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+            },
+            args.max_bytes,
+        )
+        return 1
     except Exception as exc:
         _emit_simple(
             {
@@ -852,11 +1206,13 @@ def cmd_z3_verify(args: argparse.Namespace) -> int:
 
     offset = max(0, args.offset)
     sliced = verdicts[offset : offset + args.limit] if args.limit is not None else verdicts[offset:]
+    gate_name = "PASSED_DUAL_BOUND_GATES" if callable(frame_fn) else "PASSED_PREFIX_DISCRIMINATION"
     payload = {
         "version": FV_VERSION,
         "ok": True,
-        "gate": "PASSED_PREFIX_DISCRIMINATION",
+        "gate": gate_name,
         "prefix_diff_witness": str(diff_witness)[:200],
+        "frame_witness": str(frame_witness)[:200],
         "summary": {
             "total_checked": len(verdicts),
             "must_update": counts["MUST_UPDATE"],
@@ -871,7 +1227,6 @@ def cmd_z3_verify(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    # Shared options accepted BOTH before and after subcommand for LLM ergonomics.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--runtime", default=argparse.SUPPRESS, help="Path to offline fv-runtime site-packages")
     common.add_argument("--max-bytes", type=int, default=argparse.SUPPRESS, help="UTF-8 output cap (1024..12000)")
@@ -883,10 +1238,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ast = sub.add_parser("ast-scope", parents=[common])
     p_ast.add_argument("--repository", required=True)
-    p_ast.add_argument("--paths", default=None, help="Comma-separated test paths or globs")
+    p_ast.add_argument("--paths", default=None, help="Comma-separated test paths or globs (e.g. 'tests/*spider*')")
     p_ast.add_argument("--modules", default=None, help="Comma-separated dotted module patterns")
     p_ast.add_argument("--from-pyproject-untyped", action="store_true")
     p_ast.add_argument("--module-prefix", default="tests.")
+    p_ast.add_argument("--summarize-by-file", action="store_true", help="Return per-file AST structural & typing profile")
     p_ast.add_argument("--only-untyped", action="store_true")
     p_ast.add_argument("--calls", default=None, help="Comma-separated called symbol names")
     p_ast.add_argument("--decorator", default=None, help="Comma-separated decorator names")
@@ -896,7 +1252,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mypy = sub.add_parser("mypy-diff", parents=[common])
     p_mypy.add_argument("--repository", required=True)
-    p_mypy.add_argument("--paths", default=None)
+    p_mypy.add_argument("--paths", default=None, help="Comma-separated test paths or globs")
+    p_mypy.add_argument("--modules", default=None, help="Comma-separated dotted module patterns")
+    p_mypy.add_argument("--override-module-setting", default=None, help="Standard mypy per-module overrides, e.g. check_untyped_defs=true or disallow_untyped_defs=true")
+    p_mypy.add_argument("--mypy-arg", action="append", default=None, help="Repeatable standard mypy CLI flag, e.g. --mypy-arg=--check-untyped-defs")
     p_mypy.add_argument("--enable-untyped-modules", default=None)
     p_mypy.add_argument("--flip-pyproject-untyped", action="store_true")
     p_mypy.add_argument("--module-prefix", default="tests.")
@@ -910,7 +1269,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_z3 = sub.add_parser("z3-verify", parents=[common])
     p_z3.add_argument("--repository", required=True)
-    p_z3.add_argument("--spec", required=True)
+    p_z3.add_argument("--spec", default=None, help="Python Z3 spec script defining build_spec(z3)")
+    p_z3.add_argument("--json-spec", default=None, help="Declarative Partial Contract JSON file")
     p_z3.add_argument("--offset", type=int, default=0)
     p_z3.add_argument("--limit", type=int, default=None)
     p_z3.add_argument("--timeout", type=int, default=10)
