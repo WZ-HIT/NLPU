@@ -168,6 +168,7 @@ def setup(
     inline_issues: bool = True,
     routed_spec: bool = True,
     fv_tools: bool = False,
+    fv_gate_policy: str = "stage1-route-gated-v1",
     fv_runtime_dir: Path = Path(DEFAULT_FV_RUNTIME_DIR),
     selected_prs: list[int] | None = None,
     issue_cache_source: Path = Path(DEFAULT_ISSUE_CACHE),
@@ -270,13 +271,14 @@ def setup(
     cache_ref = {"path": cache_dst.relative_to(root).as_posix(), "sha256": sha(cache_dst)}
     files[cache_ref["path"]] = cache_ref["sha256"]
 
+    use_stage1_gate = fv_tools and fv_gate_policy == "stage1-route-gated-v1"
     cfg_overlay_dst = art_dir / "openspec-config.yaml"
-    cfg_overlay_dst.write_text(render_openspec_config_yaml(fv_tools=fv_tools), encoding="utf-8")
+    cfg_overlay_dst.write_text(render_openspec_config_yaml(fv_tools=(fv_tools and not use_stage1_gate)), encoding="utf-8")
     cfg_overlay_ref = {"path": cfg_overlay_dst.relative_to(root).as_posix(), "sha256": sha(cfg_overlay_dst)}
     files[cfg_overlay_ref["path"]] = cfg_overlay_ref["sha256"]
 
     prompt_overlay_dst = art_dir / "prompt-overlay.txt"
-    prompt_overlay_dst.write_text(render_routed_prompt_overlay(fv_tools=fv_tools), encoding="utf-8")
+    prompt_overlay_dst.write_text(render_routed_prompt_overlay(fv_tools=(fv_tools and not use_stage1_gate)), encoding="utf-8")
     prompt_overlay_ref = {"path": prompt_overlay_dst.relative_to(root).as_posix(), "sha256": sha(prompt_overlay_dst)}
     files[prompt_overlay_ref["path"]] = prompt_overlay_ref["sha256"]
 
@@ -298,7 +300,21 @@ def setup(
         fv_manifest_ref = {"path": fv_manifest_dst.relative_to(root).as_posix(), "sha256": sha(fv_manifest_dst)}
         files[fv_manifest_ref["path"]] = fv_manifest_ref["sha256"]
         openspec_routed_cfg["fv_tools"] = True
+        openspec_routed_cfg["fv_gate_policy"] = fv_gate_policy
         openspec_routed_cfg["fv_runtime_manifest"] = fv_manifest_ref
+        if use_stage1_gate:
+            fv_cfg_dst = art_dir / "openspec-config-fv.yaml"
+            fv_cfg_dst.write_text(render_openspec_config_yaml(fv_tools=True), encoding="utf-8")
+            fv_cfg_ref = {"path": fv_cfg_dst.relative_to(root).as_posix(), "sha256": sha(fv_cfg_dst)}
+            files[fv_cfg_ref["path"]] = fv_cfg_ref["sha256"]
+
+            fv_prm_dst = art_dir / "prompt-overlay-fv.txt"
+            fv_prm_dst.write_text(render_routed_prompt_overlay(fv_tools=True), encoding="utf-8")
+            fv_prm_ref = {"path": fv_prm_dst.relative_to(root).as_posix(), "sha256": sha(fv_prm_dst)}
+            files[fv_prm_ref["path"]] = fv_prm_ref["sha256"]
+
+            openspec_routed_cfg["fv_config_overlay"] = fv_cfg_ref
+            openspec_routed_cfg["fv_prompt_overlay"] = fv_prm_ref
 
     # Filter frozen B2 schedule rows first so we copy exact matching bases for R2_b2_ti
     prs_set = set(prs)
@@ -352,16 +368,21 @@ def setup(
         configs[group] = rel
         files[rel] = sha(cfg_path)
 
-        prompt_text = stages.detect_prompt("openspec", "testcase-v1")
+        base_prompt = stages.detect_prompt("openspec", "testcase-v1")
         if group == "R2_b2_ti":
-            prompt_text += stages.matched_material_prompt("B")
-        if routed_spec:
-            prompt_text += render_routed_prompt_overlay(fv_tools=fv_tools)
+            base_prompt += stages.matched_material_prompt("B")
+        prompt_text = base_prompt + (render_routed_prompt_overlay(fv_tools=(fv_tools and not use_stage1_gate)) if routed_spec else "")
         prompt_path = art_dir / f"effective-prompt-{group}.txt"
         prompt_path.write_text(prompt_text, encoding="utf-8")
         p_rel = prompt_path.relative_to(root).as_posix()
         files[p_rel] = sha(prompt_path)
         prompts[group] = {"path": p_rel, "sha256": sha(prompt_path)}
+        if use_stage1_gate and routed_spec:
+            fv_prompt_path = art_dir / f"effective-prompt-{group}-fv.txt"
+            fv_prompt_path.write_text(base_prompt + render_routed_prompt_overlay(fv_tools=True), encoding="utf-8")
+            fp_rel = fv_prompt_path.relative_to(root).as_posix()
+            files[fp_rel] = sha(fv_prompt_path)
+            prompts[f"{group}_fv"] = {"path": fp_rel, "sha256": sha(fv_prompt_path)}
 
     # Build deterministic schedule (OpenSpec only, preserving frozen B2 order)
     targets_schedule = []
@@ -386,6 +407,7 @@ def setup(
         "inline_issues": inline_issues,
         "routed_spec": routed_spec,
         "fv_tools": fv_tools,
+        "fv_gate_policy": fv_gate_policy if fv_tools else None,
         "fv_runtime_manifest": fv_manifest_ref,
         "prs": prs,
         "targets": targets_schedule,
@@ -610,11 +632,13 @@ def _container_probe(
         details = {"pass": False, "stdout": res.stdout[-1500:]}
     rec = {
         "group": group, "base_sha": base, "method": "openspec", "task_id": row["task_id"],
+        "fv_tools": fv_tools,
         "image_id": actual, "returncode": res.returncode, "probe": details,
         "stderr": res.stderr[-2000:], "model_requests": 0, "credentials_mounted": False,
     }
-    write_json(output / "container-probes" / f"{group}-{base}-openspec.json", rec)
-    print(json.dumps({"action": "container_probe", "group": group, "base": base, "pass": res.returncode == 0 and bool(details.get("pass"))}), flush=True)
+    fv_tag = "fv" if fv_tools else "nofv"
+    write_json(output / "container-probes" / f"{group}-{base}-{fv_tag}-openspec.json", rec)
+    print(json.dumps({"action": "container_probe", "group": group, "base": base, "fv_tools": fv_tools, "pass": res.returncode == 0 and bool(details.get("pass"))}), flush=True)
     return rec
 
 
@@ -627,7 +651,7 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
 
     cache_records = load_verified_issue_cache(root / plan["issue_cache"]["path"], expected_sha256=plan["issue_cache"]["sha256"])
     records = []
-    selected: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    selected: dict[tuple[str, str, bool], tuple[dict[str, Any], dict[str, Any], bool]] = {}
 
     for row in plan["targets"]:
         _, target = targets[(row["group"], row["task_id"], row["method"])]
@@ -647,6 +671,8 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
         assert (task / "experiment-inputs/task.md").read_bytes() == rendered["task_md"].encode("utf-8")
 
         # Verify prompt & workspace overlay
+        binding = read_json(task / "openspec-routed.json")
+        task_fv = bool(binding.get("task_fv_enabled", binding.get("fv_tools", False)))
         addendum = verify_workspace_and_prompt(task, workspace, "openspec", root)
         expected_prompt = detect_prompt("openspec", "testcase-v1")
         if row["group"] == "R2_b2_ti":
@@ -655,7 +681,8 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
         else:
             assert not (workspace / "test-intentions").exists()
         expected_prompt += addendum
-        assert (root / plan["prompts"][row["group"]]["path"]).read_text(encoding="utf-8") == expected_prompt
+        prompt_key = f"{row['group']}_fv" if (task_fv and f"{row['group']}_fv" in plan["prompts"]) else row["group"]
+        assert (root / plan["prompts"][prompt_key]["path"]).read_text(encoding="utf-8") == expected_prompt
 
         # Verify stages.detect_targets dry_run=True (zero model calls)
         dry = detect_targets(
@@ -665,27 +692,28 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
         )
         assert dry["status"] == "DRY_RUN_READY" and dry["model_request_sent"] is False
 
-        binding = read_json(task / "openspec-routed.json")
         records.append({
             "group": row["group"], "task_id": row["task_id"], "pr": row["pr"],
             "inlined_issues": binding["inlined_issue_numbers"],
             "stage1_route": binding["readiness_score"]["stage1_route"] if binding.get("readiness_score") else None,
+            "task_fv_enabled": task_fv,
             "score": binding["readiness_score"]["total_score"] if binding.get("readiness_score") else None,
             "dry_run": "DRY_RUN_READY",
             "status": "PASS",
         })
-        selected.setdefault((row["group"], row["base_sha"]), (row, target))
+        selected.setdefault((row["group"], row["base_sha"], task_fv), (row, target, task_fv))
 
     write_json(output / "prepared-input-verification.json", {
         "status": "PASS", "targets": records, "target_count": len(records),
         "inline_issues": plan["inline_issues"], "routed_spec": plan["routed_spec"],
+        "fv_enabled_targets": sum(1 for r in records if r["task_fv_enabled"]),
+        "fv_gated_off_targets": sum(1 for r in records if not r["task_fv_enabled"]),
         "provider_requests": 0, "labels_read": False,
     })
 
     probe_items = list(selected.values())
     if max_probe_bases is not None:
-        # Keep deterministic sample per group if bounded
-        by_group: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        by_group: dict[str, list[tuple[dict[str, Any], dict[str, Any], bool]]] = {}
         for item in probe_items:
             by_group.setdefault(item[0]["group"], []).append(item)
         probe_items = [pair for g in plan["groups"] for pair in by_group.get(g, [])[:max_probe_bases]]
@@ -701,13 +729,13 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
     with ThreadPoolExecutor(max_workers=3) as pool:
         probes = list(
             pool.map(
-                lambda pair: _container_probe(
+                lambda triple: _container_probe(
                     output,
-                    pair[0],
-                    pair[1],
+                    triple[0],
+                    triple[1],
                     plan["routed_spec"],
-                    fv_tools=fv_tools,
-                    fv_runtime_dir=fv_runtime_dir,
+                    fv_tools=triple[2],
+                    fv_runtime_dir=fv_runtime_dir if triple[2] else None,
                 ),
                 probe_items,
             )
@@ -716,8 +744,12 @@ def acceptance(output: Path, *, max_probe_bases: int | None = None) -> None:
         r["returncode"] == 0
         and r["probe"].get("pass")
         and r["probe"].get("weights_verified")
-        and (not fv_tools or r["probe"].get("fv_tools_probe", {}).get("checked"))
-        for r in probes
+        and (
+            r["probe"].get("fv_tools_probe", {}).get("checked")
+            if triple[2]
+            else r["probe"].get("fv_tools_probe", {}).get("absent")
+        )
+        for r, triple in zip(probes, probe_items)
     ):
         failed = [r for r in probes if not (r["returncode"] == 0 and r["probe"].get("pass"))]
         raise ValueError(f"Container probe failed: {failed[:2]}")
@@ -1011,6 +1043,12 @@ def main(
     parser.add_argument("--inline-issues", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--routed-spec", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--fv-tools", action=argparse.BooleanOptionalAction, default=default_fv_tools)
+    parser.add_argument(
+        "--fv-gate-policy",
+        choices=("all", "stage1-route-gated-v1"),
+        default="stage1-route-gated-v1",
+        help="When --fv-tools is enabled: mount FV for all tasks or gate off 1B_SHORT_ANCHORED (stage1-route-gated-v1)",
+    )
     parser.add_argument("--fv-runtime-dir", type=Path, default=Path(DEFAULT_FV_RUNTIME_DIR))
     parser.add_argument("--prs", default=default_prs, help="all30 | pilot8 | comma-separated PR IDs")
     parser.add_argument("--max-probe-bases", type=int, default=None)
@@ -1028,6 +1066,7 @@ def main(
             inline_issues=args.inline_issues,
             routed_spec=args.routed_spec,
             fv_tools=args.fv_tools,
+            fv_gate_policy=args.fv_gate_policy,
             fv_runtime_dir=args.fv_runtime_dir,
             selected_prs=parse_prs_arg(args.prs),
         )

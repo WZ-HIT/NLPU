@@ -427,6 +427,143 @@ class TestOpenSpecRoutedV1(unittest.TestCase):
             self.assertIn("target: /run/fv-tools", yaml_with_fv)
             self.assertIn("target: /run/fv-runtime", yaml_with_fv)
 
+    def test_v2_3_stage1_route_gated_fv(self) -> None:
+        from batch.openspec_routed import (
+            VERSION_V2_FV,
+            load_config,
+            make_task_binding,
+            resolve_task_fv_mode,
+            verify_fv_runtime,
+        )
+
+        # Verify typing-only mypy-diff gating text and zero Scrapy-specific overfitting
+        v2_yaml = render_openspec_config_yaml(fv_tools=True)
+        v2_parsed = yaml.safe_load(v2_yaml)
+        v2_prompt = render_routed_prompt_overlay(fv_tools=True)
+        self.assertIn("STRICTLY TYPING/SIGNATURE TASKS ONLY", v2_parsed["context"])
+        self.assertIn("NEVER run `mypy-diff` on ordinary runtime bug-fix", v2_parsed["context"])
+        self.assertIn("ONLY run `fv.py mypy-diff` when the task explicitly involves typing", v2_prompt)
+        self.assertNotIn("scrapy", v2_parsed["context"].lower())
+        self.assertNotIn("scrapy", v2_prompt.lower())
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            art = tmp_path / "experiment-artifacts/openspec-routed"
+            art.mkdir(parents=True)
+            fake_rt = tmp_path / "fake-fv-runtime"
+            (fake_rt / "z3").mkdir(parents=True)
+            key_file = fake_rt / "z3/__init__.py"
+            key_file.write_text("# z3 stub\n", encoding="utf-8")
+
+            fv_manifest = art / "fv-runtime-manifest.json"
+            fv_manifest.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "runtime_dir": str(fake_rt.resolve()),
+                        "pinned_files": {"z3/__init__.py": hashlib.sha256(key_file.read_bytes()).hexdigest()},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache = art / "enriched_prs.jsonl"
+            cache.write_text(
+                json.dumps(
+                    {
+                        "repo": "scrapy/scrapy", "pr_id": 8064, "base_sha": "d" * 40,
+                        "pr_created_at": "2026-03-10T00:00:00Z", "inlined_issues": [],
+                        "skipped_pr_refs": [], "skipped_external_refs": [],
+                    }
+                ) + "\n",
+                encoding="utf-8",
+            )
+            v1_cfg = art / "openspec-config.yaml"
+            v1_cfg.write_text(render_openspec_config_yaml(fv_tools=False), encoding="utf-8")
+            v1_prm = art / "prompt-overlay.txt"
+            v1_prm.write_text(render_routed_prompt_overlay(fv_tools=False), encoding="utf-8")
+            fv_cfg = art / "openspec-config-fv.yaml"
+            fv_cfg.write_text(v2_yaml, encoding="utf-8")
+            fv_prm = art / "prompt-overlay-fv.txt"
+            fv_prm.write_text(v2_prompt, encoding="utf-8")
+
+            def ref(p: Path) -> dict[str, str]:
+                return {"path": p.relative_to(tmp_path).as_posix(), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+
+            cfg = {
+                "schema_version": 2,
+                "experiment_id": "openspec-routed-v2.3-gated-test",
+                "sources": [{"path": "sdd-bench/scrapy-sdd/batch/sources/s.json", "sha256": "a" * 64}],
+                "prs": [8064],
+                "methods": ["openspec"],
+                "stages": ["detect"],
+                "update_modes": [],
+                "evaluation": {"kind": "detect-host", "localization_protocol": "testcase-v1"},
+                "openspec_routed": {
+                    "version": VERSION_V2_FV,
+                    "inline_issues": True,
+                    "routed_spec": True,
+                    "fv_tools": True,
+                    "fv_gate_policy": "stage1-route-gated-v1",
+                    "issue_cache": ref(cache),
+                    "config_overlay": ref(v1_cfg),
+                    "prompt_overlay": ref(v1_prm),
+                    "fv_config_overlay": ref(fv_cfg),
+                    "fv_prompt_overlay": ref(fv_prm),
+                    "fv_runtime_manifest": ref(fv_manifest),
+                },
+            }
+            schema = json.loads((BENCH / "schemas/experiment-config-v2.schema.json").read_text(encoding="utf-8"))
+            self.assertEqual(list(Draft202012Validator(schema).iter_errors(cfg)), [])
+
+            bundle = load_config(cfg, tmp_path)
+            assert bundle is not None
+
+            # 1B_SHORT_ANCHORED -> FV gated OFF, uses v1 config & prompt, verify_fv_runtime returns None
+            fv_1b, cfg_bytes_1b, cfg_ref_1b, prm_ref_1b = resolve_task_fv_mode(
+                bundle, {"stage1_route": "1B_SHORT_ANCHORED", "total_score": 12}
+            )
+            self.assertFalse(fv_1b)
+            self.assertEqual(cfg_bytes_1b, v1_cfg.read_bytes())
+            self.assertEqual(cfg_ref_1b["path"], ref(v1_cfg)["path"])
+            self.assertEqual(prm_ref_1b["path"], ref(v1_prm)["path"])
+
+            task_1b = tmp_path / "task-1b"
+            task_1b.mkdir()
+            b_1b = make_task_binding(
+                bundle,
+                task_md_sha256="e" * 64,
+                inlined_issue_numbers=[],
+                readiness_score={"stage1_route": "1B_SHORT_ANCHORED", "total_score": 12},
+            )
+            self.assertFalse(b_1b["task_fv_enabled"])
+            self.assertEqual(b_1b["config_overlay"], ref(v1_cfg))
+            self.assertEqual(b_1b["prompt_overlay"], ref(v1_prm))
+            (task_1b / "openspec-routed.json").write_text(json.dumps(b_1b), encoding="utf-8")
+            self.assertIsNone(verify_fv_runtime(task_1b, tmp_path))
+
+            # 1A_FULL_PROSE & 1C_INFO_MISSING -> FV gated ON, uses FV config & prompt, verify_fv_runtime returns runtime
+            for route in ("1A_FULL_PROSE", "1C_INFO_MISSING"):
+                fv_on, cfg_bytes_on, cfg_ref_on, prm_ref_on = resolve_task_fv_mode(
+                    bundle, {"stage1_route": route, "total_score": 8}
+                )
+                self.assertTrue(fv_on)
+                self.assertEqual(cfg_bytes_on, fv_cfg.read_bytes())
+                self.assertEqual(cfg_ref_on["path"], ref(fv_cfg)["path"])
+                self.assertEqual(prm_ref_on["path"], ref(fv_prm)["path"])
+
+                task_on = tmp_path / f"task-{route}"
+                task_on.mkdir()
+                b_on = make_task_binding(
+                    bundle,
+                    task_md_sha256="f" * 64,
+                    inlined_issue_numbers=[],
+                    readiness_score={"stage1_route": route, "total_score": 8},
+                )
+                self.assertTrue(b_on["task_fv_enabled"])
+                self.assertIn("fv_runtime_manifest", b_on)
+                (task_on / "openspec-routed.json").write_text(json.dumps(b_on), encoding="utf-8")
+                self.assertEqual(verify_fv_runtime(task_on, tmp_path), fake_rt.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

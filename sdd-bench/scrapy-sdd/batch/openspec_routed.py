@@ -43,7 +43,7 @@ def config_artifacts(config: dict[str, Any]) -> list[dict[str, str]]:
     if not section:
         return []
     artifacts = []
-    for key in ("issue_cache", "config_overlay", "prompt_overlay", "fv_runtime_manifest"):
+    for key in ("issue_cache", "config_overlay", "prompt_overlay", "fv_runtime_manifest", "fv_config_overlay", "fv_prompt_overlay"):
         if section.get(key):
             artifacts.append(section[key])
     return artifacts
@@ -119,19 +119,37 @@ def load_config(config: dict[str, Any], root: Path) -> dict[str, Any] | None:
 
     fv_runtime_manifest_ref = section.get("fv_runtime_manifest")
     fv_runtime_dir: Path | None = None
+    fv_gate_policy = section.get("fv_gate_policy", "all") if fv_tools else None
+    fv_config_overlay_ref = section.get("fv_config_overlay")
+    fv_config_overlay_bytes: bytes | None = None
+    fv_prompt_overlay_ref = section.get("fv_prompt_overlay")
+    fv_prompt_overlay_text: str | None = None
     if fv_tools:
         if fv_runtime_manifest_ref is None:
             raise BatchError("FV_RUNTIME_MANIFEST_MISSING", "fv_runtime_manifest is required when fv_tools=true")
         manifest_path = _pinned(root, fv_runtime_manifest_ref, "fv_runtime_manifest")
         fv_runtime_dir = _verify_fv_runtime_manifest(manifest_path)
+        if fv_gate_policy == "stage1-route-gated-v1":
+            if fv_config_overlay_ref is None or fv_prompt_overlay_ref is None:
+                raise BatchError(
+                    "FV_GATED_OVERLAY_MISSING",
+                    "fv_config_overlay and fv_prompt_overlay are required when fv_gate_policy=stage1-route-gated-v1",
+                )
+            fv_config_overlay_bytes = _pinned(root, fv_config_overlay_ref, "fv_config_overlay").read_bytes()
+            fv_prompt_overlay_text = _pinned(root, fv_prompt_overlay_ref, "fv_prompt_overlay").read_text(encoding="utf-8")
 
     return {
         "version": version,
         "inline_issues": inline_issues,
         "routed_spec": routed_spec,
         "fv_tools": fv_tools,
+        "fv_gate_policy": fv_gate_policy,
         "fv_runtime_manifest_ref": fv_runtime_manifest_ref,
         "fv_runtime_dir": str(fv_runtime_dir) if fv_runtime_dir is not None else None,
+        "fv_config_overlay_ref": fv_config_overlay_ref,
+        "fv_config_overlay_bytes": fv_config_overlay_bytes,
+        "fv_prompt_overlay_ref": fv_prompt_overlay_ref,
+        "fv_prompt_overlay_text": fv_prompt_overlay_text,
         "issue_cache_ref": issue_cache_ref,
         "issue_cache_records": issue_cache_records,
         "config_overlay_ref": config_overlay_ref,
@@ -139,6 +157,45 @@ def load_config(config: dict[str, Any], root: Path) -> dict[str, Any] | None:
         "prompt_overlay_ref": prompt_overlay_ref,
         "prompt_overlay_text": prompt_overlay_text,
     }
+
+
+def resolve_task_fv_mode(
+    bundle: dict[str, Any],
+    readiness_score: dict[str, Any] | None,
+) -> tuple[bool, bytes | None, dict[str, str] | None, dict[str, str] | None]:
+    """Deterministically resolve per-task FV activation and pinned config/prompt overlays.
+
+    Under `stage1-route-gated-v1`, `1B_SHORT_ANCHORED` stays on the clean v1 lightweight
+    overlay with NO FV mounts, while `1A_FULL_PROSE` and `1C_INFO_MISSING` enable FV.
+    """
+    if not bundle.get("fv_tools"):
+        return (
+            False,
+            bundle.get("config_overlay_bytes"),
+            bundle.get("config_overlay_ref"),
+            bundle.get("prompt_overlay_ref"),
+        )
+    if bundle.get("fv_gate_policy") == "stage1-route-gated-v1":
+        stage1 = (readiness_score or {}).get("stage1_route")
+        if stage1 == "1B_SHORT_ANCHORED":
+            return (
+                False,
+                bundle.get("config_overlay_bytes"),
+                bundle.get("config_overlay_ref"),
+                bundle.get("prompt_overlay_ref"),
+            )
+        return (
+            True,
+            bundle.get("fv_config_overlay_bytes"),
+            bundle.get("fv_config_overlay_ref"),
+            bundle.get("fv_prompt_overlay_ref"),
+        )
+    return (
+        True,
+        bundle.get("config_overlay_bytes"),
+        bundle.get("config_overlay_ref"),
+        bundle.get("prompt_overlay_ref"),
+    )
 
 
 def render_for_task(
@@ -185,6 +242,7 @@ def make_task_binding(
     inlined_issue_numbers: list[int],
     readiness_score: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    task_fv_enabled, _, cfg_ref, prm_ref = resolve_task_fv_mode(bundle, readiness_score)
     binding: dict[str, Any] = {
         "schema_version": 1,
         "version": bundle["version"],
@@ -196,14 +254,25 @@ def make_task_binding(
     }
     if bundle.get("issue_cache_ref") is not None:
         binding["issue_cache"] = bundle["issue_cache_ref"]
-    if bundle.get("config_overlay_ref") is not None:
-        binding["config_overlay"] = bundle["config_overlay_ref"]
-    if bundle.get("prompt_overlay_ref") is not None:
-        binding["prompt_overlay"] = bundle["prompt_overlay_ref"]
+    if cfg_ref is not None:
+        binding["config_overlay"] = cfg_ref
+    if prm_ref is not None:
+        binding["prompt_overlay"] = prm_ref
     if bundle.get("fv_tools"):
         binding["fv_tools"] = True
+        binding["task_fv_enabled"] = task_fv_enabled
+        if bundle.get("fv_gate_policy"):
+            binding["fv_gate_policy"] = bundle["fv_gate_policy"]
         if bundle.get("fv_runtime_manifest_ref") is not None:
             binding["fv_runtime_manifest"] = bundle["fv_runtime_manifest_ref"]
+        if bundle.get("fv_config_overlay_ref") is not None:
+            binding["fv_config_overlay"] = bundle["fv_config_overlay_ref"]
+        if bundle.get("fv_prompt_overlay_ref") is not None:
+            binding["fv_prompt_overlay"] = bundle["fv_prompt_overlay_ref"]
+        if bundle.get("config_overlay_ref") is not None:
+            binding["base_config_overlay"] = bundle["config_overlay_ref"]
+        if bundle.get("prompt_overlay_ref") is not None:
+            binding["base_prompt_overlay"] = bundle["prompt_overlay_ref"]
     return binding
 
 
@@ -232,11 +301,21 @@ def verify_task_binding(
             "inline_issues": binding["inline_issues"],
             "routed_spec": binding["routed_spec"],
             **({"fv_tools": True} if binding.get("fv_tools") else {}),
+            **({"fv_gate_policy": binding["fv_gate_policy"]} if binding.get("fv_gate_policy") else {}),
         },
     }
-    for key in ("issue_cache", "config_overlay", "prompt_overlay", "fv_runtime_manifest"):
+    for key in ("issue_cache", "fv_runtime_manifest", "fv_config_overlay", "fv_prompt_overlay"):
         if key in binding:
             pseudo_config["openspec_routed"][key] = binding[key]
+    if "base_config_overlay" in binding:
+        pseudo_config["openspec_routed"]["config_overlay"] = binding["base_config_overlay"]
+    elif "config_overlay" in binding:
+        pseudo_config["openspec_routed"]["config_overlay"] = binding["config_overlay"]
+    if "base_prompt_overlay" in binding:
+        pseudo_config["openspec_routed"]["prompt_overlay"] = binding["base_prompt_overlay"]
+    elif "prompt_overlay" in binding:
+        pseudo_config["openspec_routed"]["prompt_overlay"] = binding["prompt_overlay"]
+
     bundle = load_config(pseudo_config, repository_root)
     assert bundle is not None
     rendered = render_for_task(
@@ -257,6 +336,13 @@ def verify_task_binding(
     if sha256_file(task_root / "experiment-inputs/task.md") != binding.get("task_md_sha256"):
         raise BatchError("PROMPT_PROVENANCE_FAILED", "Task input SHA-256 differs from openspec-routed.json")
     if binding.get("routed_spec"):
+        expected_fv, _, expected_cfg_ref, expected_prm_ref = resolve_task_fv_mode(bundle, rendered["readiness_score"])
+        if binding.get("fv_tools") and binding.get("task_fv_enabled", True) != expected_fv:
+            raise BatchError("OPENSPEC_ROUTED_FV_GATE_MISMATCH", "Per-task FV gate disagrees with Stage-1 route")
+        if expected_cfg_ref and binding.get("config_overlay") != expected_cfg_ref:
+            raise BatchError("OPENSPEC_ROUTED_CONFIG_DRIFT", "Task config_overlay ref disagrees with Stage-1 FV gate")
+        if expected_prm_ref and binding.get("prompt_overlay") != expected_prm_ref:
+            raise BatchError("OPENSPEC_ROUTED_PROMPT_DRIFT", "Task prompt_overlay ref disagrees with Stage-1 FV gate")
         config_yaml = task_root / "runs/openspec/detect/workspace/openspec/config.yaml"
         if not config_yaml.is_file() or sha256_file(config_yaml) != binding["config_overlay"]["sha256"]:
             raise BatchError(
@@ -267,12 +353,14 @@ def verify_task_binding(
 
 
 def verify_fv_runtime(task_root: Path, repository_root: Path) -> Path | None:
-    """Return verified host fv_runtime_dir if task_root enables fv_tools, else None."""
+    """Return verified host fv_runtime_dir if task_root enables FV for this task, else None."""
     binding_path = task_root / "openspec-routed.json"
     if not binding_path.is_file():
         return None
     binding = json.loads(binding_path.read_text(encoding="utf-8"))
     if not binding.get("fv_tools"):
+        return None
+    if binding.get("task_fv_enabled") is False:
         return None
     manifest_ref = binding.get("fv_runtime_manifest")
     if not manifest_ref:

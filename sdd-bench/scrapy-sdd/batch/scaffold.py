@@ -359,7 +359,11 @@ def scaffold_tasks(*, plan_path: Path, provision_report_path: Path, approved_pla
                     _copy_entry(source_root, init_files, entry)
                     _copy_entry(source_root, workspace, entry)
                 if openspec_routed and openspec_routed.get("routed_spec") and method == "openspec":
-                    overlay_bytes = openspec_routed["config_overlay_bytes"]
+                    from .openspec_routed import resolve_task_fv_mode
+                    _, overlay_bytes, _, _ = resolve_task_fv_mode(
+                        openspec_routed,
+                        routed_render["readiness_score"] if routed_render is not None else None,
+                    )
                     for target_cfg in (init_files / "openspec/config.yaml", workspace / "openspec/config.yaml"):
                         target_cfg.parent.mkdir(parents=True, exist_ok=True)
                         target_cfg.write_bytes(overlay_bytes)

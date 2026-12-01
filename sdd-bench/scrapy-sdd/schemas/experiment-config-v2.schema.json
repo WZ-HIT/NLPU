@@ -143,7 +143,19 @@
         "fv_tools": {
           "type": "boolean"
         },
+        "fv_gate_policy": {
+          "enum": [
+            "all",
+            "stage1-route-gated-v1"
+          ]
+        },
         "fv_runtime_manifest": {
+          "$ref": "#/$defs/artifact"
+        },
+        "fv_config_overlay": {
+          "$ref": "#/$defs/artifact"
+        },
+        "fv_prompt_overlay": {
           "$ref": "#/$defs/artifact"
         },
         "issue_cache": {
