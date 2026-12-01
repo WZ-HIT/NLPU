@@ -86,48 +86,22 @@ OpenSpec-Routed v1 workflow instructions:
 
 FV_TOOLS_CONTEXT_ADDENDUM = """
 
-## Formal Verification & Discipline Rules (/run/fv-tools/fv.py — Read-Only, Offline, Repo-Agnostic)
-You have an offline static & symbolic verification CLI at `python3 /run/fv-tools/fv.py` (uses `/run/fv-runtime` automatically; writes temp files/caches only to `/tmp`; never modifies `/workspace` or runs project tests). Use it **conditionally by Stage-2 route**:
-
-1. **Repo-Agnostic Convention Discovery & Structural/Typing Verification (`2-T1`, `2-T2`, `2-P2`)**:
-   - **Discover full scope & repo conventions first**: When a maintenance or typing task is broad or underspecified (`1C_INFO_MISSING`), do NOT assume a single config override block is the entire scope. Read the repository's native config files (`pyproject.toml`, `mypy.ini`, `setup.cfg`, `tox.ini`, `conftest.py`) AND run:
-     `python3 /run/fv-tools/fv.py ast-scope --repository /workspace --paths "<glob>" --summarize-by-file`
-     to compare per-file AST profiles (`tests_total`, `typed_ratio`, `base_classes`, `top_decorators`) across all matching test files vs. already-migrated peer files before locking `Declared Scope`.
-   - **Enumerate exact identities**: Use `fv.py ast-scope --repository /workspace --paths ...` (`--only-untyped`, `--calls`, `--decorator`, `--name-regex`, `--offset N`) so all candidate IDs match `contract.py` rules.
-   - **Static type/signature diff (STRICTLY TYPING/SIGNATURE TASKS ONLY + ALWAYS BATCH FILES)**: ONLY run `fv.py mypy-diff` when the PR title, body, or issue explicitly involves type annotations, typing, `mypy`, or parameter/return type-signature changes. **NEVER run `mypy-diff` on ordinary runtime bug-fix, feature, or non-typing behavioral PRs** (it wastes rollout budget and produces zero relevant diagnostics). When applicable, pass ALL target files/globs together in ONE comma-separated `--paths "path1.py,path2.py,..."` call (or `--modules`), with standard `mypy` overrides matching the repository's actual strictness target (e.g. `--override-module-setting check_untyped_defs=true` for body-error checks, `--override-module-setting disallow_untyped_defs=true,allow_untyped_defs=false` when peer conventions require full signature annotations, or `--stub-dir /tmp/fv-stubs` for API signature changes). **NEVER run `mypy-diff` in a per-file loop** — run 1-2 batched calls and page results via `--section direct|helper|non_test --offset N` (which reuses the warm `/tmp/fv-mypy-cache`).
-   - **Edit-granularity rule**: Prioritize `direct_test_errors`. Check `owner_bases` and `helper_call_only_tests` (`[no-untyped-call]`): if fixing a shared helper, fixture, or base/Mixin class resolves the errors, do NOT select all caller or subclass tests. Never blindly submit all untyped tests without checking `mypy-diff` and peer conventions.
-
-2. **Low-Friction Partial-Contract Z3 & Anti-Overconstraining (`2-P1`, especially `1A_FULL_PROSE` and before empty lists)**:
-   - **Demand-driven Partial Contract (`--json-spec`)**: When a behavioral change involves crisp input-output, formatting, default, range, precedence, or exit-code rules — **and especially before concluding `{"candidates": []}`** — model ONLY the 1-2 observable properties asserted by the 2-6 closest candidate tests in a ~15-line JSON file `/tmp/fv_spec.json`:
-     ```json
-     {
-       "changed_cases": ["case_changed"],
-       "frame_cases": ["case_unchanged"],
-       "old_behavior": {"case_changed": "old_val", "case_unchanged": "same_val"},
-       "new_behavior": {"case_changed": "new_val", "case_unchanged": "same_val"},
-       "tests": [
-         {"id": "tests/test_x.py::TestX.test_a", "clause": "C1", "case": "case_changed", "expects": "old_val"}
-       ]
-     }
-     ```
-     and run `python3 /run/fv-tools/fv.py z3-verify --repository /workspace --json-spec /tmp/fv_spec.json --timeout 10` (or `--spec /tmp/fv_spec.py` for custom arithmetic). It enforces **Dual-Bound Gates** (proving `old != new` on `changed_cases` AND `old == new` on `frame_cases`) and emits `{MUST_UPDATE, NO_UPDATE, UNCERTAIN}`.
-   - **Anti-conservative-empty-list & unconstrained-Mock rule**: In `1A_FULL_PROSE` / `2-P1`, do NOT return `{"candidates": []}` from informal prose alone before checking: (a) shared helpers/base classes/wrappers, (b) closest test assertions, AND (c) when production code introduces or reads a new boolean/state attribute on a collaborator object, unit tests using unconstrained `Mock()`/`MagicMock()` (`fv.py ast-scope --paths ... --only-unconstrained-mocks`) where accessing an unset attribute defaults to truthy (`bool(mock.new_attr) == True`) and breaks happy-path tests.
-   - **Anti-speculative-overconstraining rule**: Do NOT elevate unrequested implementation guesses into test-edit requirements. When a task describes runtime behavior without requesting type-signature changes or comment cleanup, do NOT select existing tests solely because a hypothesized type widening might make an existing `# type: ignore` comment unused.
-   - **Graceful fallback**: For async timing, I/O, or dynamic runtime state unsuitable for SMT, skip Z3 or mark `"status": "UNCERTAIN"` and verify directly in base source code.
-
-3. **Budget Discipline & Finalize-First Iron Rule**:
-   - Keep OpenSpec artifacts compact: skip `design.md` for single-module, single-class, single-command, or exit-code/error-handling changes even under `1A_FULL_PROSE`, and write `specs` as concise numbered atomic clauses (`C1`, `C2`, ...).
-   - **Finalize BEFORE summarizing**: As soon as verification is complete — or immediately upon any 25k/10k remaining rollout-token reminder — execute `contract.py finalize` FIRST before writing your final response or running any extra shell commands.
-
-4. **Evidence Recording**:
-   - When `decisions.py` uses `fv.py` output, prefix `support` or `against` with `[FV:MYPY]`, `[FV:AST]`, or `[FV:Z3:UNSAT]` plus the concrete `file:line` or witness (final `contract.py` schema unchanged).
+## Formal Verification Quick Reference (/run/fv-tools/fv.py)
+- Follow the full `/run/fv-tools/fv.py` workflow in your initial prompt:
+  - `ast-scope` (`--summarize-by-file`, `--only-unconstrained-mocks`) for exact IDs & peer profiles.
+  - `mypy-diff` **STRICTLY for typing/annotation/`mypy`/signature PRs only** (1 batched `--paths`; check `owner_bases`).
+  - `z3-verify --json-spec /tmp/fv_spec.json` (`changed_cases` + `frame_cases`) for crisp `2-P1` rules & before empty lists; no speculative `# type: ignore` selection.
+  - **Budget iron rule**: skip `openspec instructions design`/`design.md` for `1C_INFO_MISSING` & single-module tasks; prefix `[FV:*]`; run `contract.py finalize` BEFORE summarizing and **STOP immediately** after `finalize` succeeds.
 """.rstrip()
 
 FV_TOOLS_PROMPT_ADDENDUM = """
-- Formal verification CLI (`python3 /run/fv-tools/fv.py`, read-only/offline, repo-agnostic) & v2.1 discipline:
-  - For `2-T1`/`2-T2`/`2-P2`: read native repo configs (`pyproject.toml`/`mypy.ini`/`setup.cfg`), use `fv.py ast-scope --paths "<glob>" --summarize-by-file` to compare target vs. peer files before locking scope. ONLY run `fv.py mypy-diff` when the task explicitly involves typing, annotations, `mypy`, or type-signature changes (NEVER run `mypy-diff` on non-typing behavioral/bug-fix PRs); when applicable, pass all files in ONE batched `--paths "a.py,b.py,..."` call (NEVER loop per file; page via `--section direct|helper --offset N`), checking `owner_bases` and shared helpers to avoid caller/subclass over-selection.
-  - For `2-P1` crisp behavioral rules (especially before returning an empty list): write a ~15-line partial contract `/tmp/fv_spec.json` (with `changed_cases` + unchanged `frame_cases`) and run `fv.py z3-verify --repository /workspace --json-spec /tmp/fv_spec.json`; also check `--only-unconstrained-mocks` when new boolean/state attributes are read on mocked collaborators (`bool(Mock().attr) == True`), and do NOT select tests solely from speculative `# type: ignore` cleanup when no signature change was requested.
-  - Budget iron rule: skip `design.md` for single-module/command/class changes, keep `specs` as compact atomic clauses (`C1`, `C2`...), and ALWAYS run `contract.py finalize` BEFORE writing your final summary message (especially upon the 25k/10k token reminder).
+- Formal verification CLI (`python3 /run/fv-tools/fv.py`, read-only/offline, repo-agnostic, `/tmp` only) & v2.4 budget discipline:
+  - **Repo-agnostic AST & typing (`2-T1`/`2-T2`/`2-P2`)**: Read native repo configs (`pyproject.toml`/`mypy.ini`/`setup.cfg`) and run `fv.py ast-scope --repository /workspace --paths "<glob>" --summarize-by-file` to compare target vs. peer files before locking `Declared Scope` (keep `ast-scope` to 1-2 targeted calls).
+  - **Typing-only batched `mypy-diff` (STRICTLY TYPING/SIGNATURE TASKS ONLY)**: ONLY run `fv.py mypy-diff` when the PR title/body/issue explicitly involves type annotations, typing, `mypy`, or parameter/return type-signature changes (NEVER run `mypy-diff` on ordinary runtime bug-fix or non-typing behavioral PRs). When applicable, pass ALL target files in ONE comma-separated `--paths "a.py,b.py,..."` call with repo-matching `--override-module-setting` (e.g. `check_untyped_defs=true` or `disallow_untyped_defs=true,allow_untyped_defs=false`) or `--stub-dir /tmp/fv-stubs`; NEVER loop per file (page via `--section direct|helper --offset N`). Check `owner_bases` and `helper_call_only_tests` so shared-helper/base fixes do not over-select all callers/subclasses.
+  - **Partial-contract Z3 & mock guard (`2-P1`, especially `1A_FULL_PROSE` & before empty lists)**: For crisp input/output, default, range, precedence, or exit-code rules, write a ~15-line `/tmp/fv_spec.json` with `changed_cases`, unchanged `frame_cases`, `old_behavior`, `new_behavior`, and `tests`, then run `python3 /run/fv-tools/fv.py z3-verify --repository /workspace --json-spec /tmp/fv_spec.json --timeout 10` (Dual-Bound Gates). Also check `fv.py ast-scope --paths ... --only-unconstrained-mocks` when production reads a new boolean/state attribute on a mocked collaborator (`bool(Mock().attr) == True`). Do NOT select tests solely for speculative `# type: ignore` cleanup when no signature change was requested. Prefix `decisions.py` evidence with `[FV:MYPY]`, `[FV:AST]`, or `[FV:Z3:UNSAT]`.
+  - **Budget & Finalize-First Iron Rule (CRITICAL)**:
+    1. **Skip `openspec instructions design` and `design.md`** for `1C_INFO_MISSING` and for single-module, single-class, single-command, or exit-code/error-handling tasks (avoid unnecessary `openspec instructions` round-trips). Write `specs` as concise numbered atomic clauses (`C1`, `C2`...).
+    2. **Finalize BEFORE summarizing & STOP immediately**: As soon as verification is complete — or immediately upon any 25k/10k remaining rollout-token reminder — execute `contract.py finalize` FIRST. **Once `contract.py finalize` succeeds, STOP immediately** and emit a brief final reply; do NOT run extra `contract.py validate`, `openspec validate`, `openspec status`, or `find` commands after finalizing.
 """.rstrip()
 
 
@@ -144,13 +118,13 @@ def render_openspec_config_yaml(*, fv_tools: bool = False) -> str:
         },
     }
     doc["rules"]["specs"].append(
-        "Express behavioral changes as numbered, concise atomic clauses (C1, C2, ...) rather than verbose prose, and do not promote speculative implementation details (such as unrequested type-annotation edits or `# type: ignore` cleanup) into required contract changes."
+        "Write concise numbered atomic clauses (C1, C2, ...) and avoid speculative unrequested edits (e.g. `# type: ignore` cleanup)."
     )
     doc["rules"]["design"].append(
-        "Even under 1A_FULL_PROSE, skip design.md for single-module, single-class, single-command, or exit-code/error-handling tasks to preserve rollout budget for verification and finalization."
+        "Skip `openspec instructions design` and `design.md` for 1C_INFO_MISSING or single-module/class/command tasks to save rollout budget."
     )
     doc["rules"]["tasks"].append(
-        "Use `/run/fv-tools/fv.py` conditionally by Stage-2 route (`ast-scope --summarize-by-file` + `mypy-diff` for 2-T1/2-T2/2-P2; `--json-spec` partial-contract `z3-verify` for crisp 2-P1 rules or before empty lists), cite `[FV:*]` witnesses alongside T1-T5 evidence, and run `contract.py finalize` BEFORE writing any closing summary."
+        "Cite `[FV:*]` witnesses when `/run/fv-tools/fv.py` is used; run `contract.py finalize` BEFORE summarizing and STOP immediately afterward."
     )
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=False, width=100)
 
