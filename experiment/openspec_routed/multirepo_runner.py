@@ -152,7 +152,9 @@ def _copy_openspec_init_template(workspace: Path, planning_dir: Path, config_yam
     (workspace / "openspec/specs/.gitkeep").write_text("", encoding="utf-8")
     (workspace / "openspec/config.yaml").write_text(config_yaml_text, encoding="utf-8")
     (workspace / ".codex").mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
     (planning_dir / "archive").mkdir(parents=True, exist_ok=True)
+    (planning_dir / "archive/.gitkeep").write_text("", encoding="utf-8")
     os.chmod(planning_dir / "archive", 0o777)
 
 
@@ -775,7 +777,7 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
             results.append({"repo": repo, "task_id": t["task_id"], **parsed})
             print(f"[probe PASS] {repo} ({t['task_id']}): {parsed}", flush=True)
         finally:
-            subprocess.run(["docker", "compose", "-f", str(cfile), "--project-name", proj, "down", "-v", "--remove-orphans"],
+            subprocess.run(["docker", "compose", "-f", str(cfile), "--profile", "openspec-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
                            capture_output=True, check=False)
 
     summary = {
@@ -801,7 +803,7 @@ def _formal_launch_cmd() -> str:
         "cp /run/sdd-home/.codex/model-catalogs/deepseek-flash/models.json "
         "\"$CODEX_HOME/model-catalogs/deepseek-flash/models.json\"; "
         f"exec timeout --foreground --signal=TERM --kill-after=30s {TIMEOUT_SECONDS}s "
-        "codex exec --strict-config --profile deepseek-flash --ephemeral --json "
+        "codex exec --skip-git-repo-check --strict-config --profile deepseek-flash --ephemeral --json "
         "-c 'shell_environment_policy.set.BASH_ENV=\"/run/sdd-public/shell-env.sh\"' "
         "-c \"shell_environment_policy.set.SDD_DETECT_DEADLINE_EPOCH=\\\"$SDD_DETECT_DEADLINE_EPOCH\\\"\" "
         "--color never -C /workspace -"
@@ -889,6 +891,16 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
         try:
             if abort_event.is_set():
                 return tid, "ABORTED_API_REFUSAL"
+            # Clean any partial unsealed remnants if resuming after an external host/daemon restart
+            for stale_child in (t_dir / "planning-artifacts").iterdir():
+                if stale_child.name == "archive":
+                    continue
+                if stale_child.is_dir():
+                    shutil.rmtree(stale_child, ignore_errors=True)
+                else:
+                    stale_child.unlink(missing_ok=True)
+            for stale_out in (t_dir / "output").iterdir():
+                stale_out.unlink(missing_ok=True)
             with db_lock, sqlite3.connect(db_path) as db:
                 db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)",
                            (tid, "RUNNING", json.dumps({"started_at": now_utc()})))
@@ -967,7 +979,7 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
             return tid, state
         finally:
             if cfile.is_file():
-                subprocess.run(["docker", "compose", "-f", str(cfile), "--project-name", proj, "down", "-v", "--remove-orphans"],
+                subprocess.run(["docker", "compose", "-f", str(cfile), "--profile", "openspec-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
                                capture_output=True, check=False)
             slots.put(slot)
 
