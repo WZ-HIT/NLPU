@@ -817,6 +817,26 @@ def verify_lock(output_dir: Path) -> dict[str, Any]:
     return read_json(output_dir / "plan.json")
 
 
+def _api_refusal(text: str) -> bool:
+    low = text.casefold()
+    return any(tok in low for tok in ("insufficient balance", "insufficient_balance", "invalid api key", "invalid_api_key"))
+
+
+def authorize_output(output_dir: Path, *, note: str = "Explicitly authorized by user") -> dict[str, Any]:
+    plan = verify_lock(output_dir)
+    acceptance = read_json(output_dir / "offline-acceptance.json")
+    assert acceptance.get("status") == "PASS", "offline-acceptance.json must PASS before authorization"
+    assert DEEPSEEK_SECRET_FILE.is_file(), f"Missing secret file: {DEEPSEEK_SECRET_FILE}"
+    auth = read_json(output_dir / "authorization.json")
+    assert auth["plan_sha256"] == sha256_file(output_dir / "plan.json")
+    auth["status"] = "AUTHORIZED"
+    auth["formal_execution_authorized"] = True
+    auth["authorized_at"] = now_utc()
+    auth["authorization_note"] = note
+    write_json(output_dir / "authorization.json", auth)
+    return auth
+
+
 def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, max_parallel: int = 3) -> dict[str, Any]:
     if not authorize_live:
         raise RuntimeError("Live model execution refused: pass --authorize-live-models explicitly")
@@ -838,10 +858,20 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
         }
 
     pending = [t for t in plan["targets"] if t["task_id"] not in completed]
+    total_targets = len(plan["targets"])
     slots: queue.Queue[int] = queue.Queue()
     for s in range(1, max_parallel + 1):
         slots.put(50 + s)
     db_lock = threading.Lock()
+    abort_event = threading.Event()
+
+    write_json(output_dir / "execution-status.json", {
+        "stage": "RUNNING",
+        "started_at": now_utc(),
+        "completed": len(completed),
+        "total_targets": total_targets,
+        "max_parallel": max_parallel,
+    })
 
     if str(BENCH) not in sys.path:
         sys.path.insert(0, str(BENCH))
@@ -849,12 +879,16 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
     from batch.token_usage import record_usage
 
     def execute_one(t: dict[str, Any]) -> tuple[str, str]:
+        if abort_event.is_set():
+            return t["task_id"], "ABORTED_API_REFUSAL"
         slot = slots.get()
         tid = t["task_id"]
         t_dir = Path(t["task_dir"])
         proj = f"run-{tid.replace('_', '-')[:42]}-s{slot}"
         cfile = t_dir / "compose.run.yaml"
         try:
+            if abort_event.is_set():
+                return tid, "ABORTED_API_REFUSAL"
             with db_lock, sqlite3.connect(db_path) as db:
                 db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)",
                            (tid, "RUNNING", json.dumps({"started_at": now_utc()})))
@@ -905,7 +939,11 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                     if v_chk["structure_valid"] and v_chk["identity_valid"]:
                         published_ok = True
 
-            state = "DETECT_SEALED" if published_ok else "FAILED"
+            if _api_refusal(res.stdout + "\n" + res.stderr):
+                abort_event.set()
+                state = "REFUSED_API_BALANCE_OR_KEY"
+            else:
+                state = "DETECT_SEALED" if published_ok else "FAILED"
             detail = {
                 "finished_at": now_utc(),
                 "returncode": res.returncode,
@@ -915,6 +953,16 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
             write_json(t_dir / "seal.json", {"state": state, "task_id": tid, **detail})
             with db_lock, sqlite3.connect(db_path) as db:
                 db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)", (tid, state, json.dumps(detail)))
+                live_counts = Counter(st for (_, st) in db.execute("SELECT task_id, state FROM runs") if st != "RUNNING")
+                write_json(output_dir / "execution-status.json", {
+                    "stage": "ABORTED_API_REFUSAL" if abort_event.is_set() else "RUNNING",
+                    "updated_at": now_utc(),
+                    "completed": sum(live_counts.values()),
+                    "total_targets": total_targets,
+                    "counts": dict(live_counts),
+                    "last_finished_task": tid,
+                    "last_state": state,
+                })
             print(f"[{state}] {tid} (rc={res.returncode})", flush=True)
             return tid, state
         finally:
@@ -948,6 +996,10 @@ def main() -> int:
     p_probe = sub.add_parser("probe")
     p_probe.add_argument("--output", type=Path, required=True)
 
+    p_auth = sub.add_parser("authorize")
+    p_auth.add_argument("--output", type=Path, required=True)
+    p_auth.add_argument("--note", default="Explicitly authorized by user")
+
     p_run = sub.add_parser("run")
     p_run.add_argument("--output", type=Path, required=True)
     p_run.add_argument("--authorize-live-models", action="store_true")
@@ -966,6 +1018,10 @@ def main() -> int:
     if args.action == "probe":
         res = run_offline_probes(args.output)
         print(json.dumps({"status": res["status"], "probed_repositories": res["probed_repositories"]}))
+        return 0
+    if args.action == "authorize":
+        res = authorize_output(args.output, note=args.note)
+        print(json.dumps({"status": res["status"], "target_limit": res["target_limit"], "plan_sha256": res["plan_sha256"]}))
         return 0
     if args.action == "run":
         res = run_authorized_targets(args.output, authorize_live=args.authorize_live_models, max_parallel=args.max_parallel)
