@@ -1,5 +1,5 @@
 # Loaded by noninteractive Bash, including bash -lc after /etc/profile.
-export PATH=/opt/sdd-tools/bin:/opt/agent/bwrap/bin:/opt/agent/bin:/opt/agent/node/bin:/usr/local/bin:/usr/bin:/bin
+export PATH=/opt/sdd-policy/bin:/opt/sdd-tools/bin:/opt/agent/bwrap/bin:/opt/agent/bin:/opt/agent/node/bin:/usr/local/bin:/usr/bin:/bin
 export DO_NOT_TRACK=1
 export OPENSPEC_TELEMETRY=0
 

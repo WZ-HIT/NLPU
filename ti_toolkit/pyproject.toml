@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ti-toolkit"
+version = "0.1.0"
+description = "Reusable AST-based Python test structuring, 10-field BM25 parameter fitting, and token/time-saving bounded Agent reader."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+fast = ["numpy>=1.24"]
+
+[project.scripts]
+ti-toolkit = "ti_toolkit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

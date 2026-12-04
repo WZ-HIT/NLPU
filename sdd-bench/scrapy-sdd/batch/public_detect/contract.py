@@ -9,6 +9,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from collections import Counter
@@ -17,6 +18,7 @@ from pathlib import Path, PurePosixPath
 VERSION = 'public-detect-v1'
 MAX_VALIDATIONS = 3  # Initial check plus at most two changed-draft repairs.
 TIME_RESERVE_SECONDS = 180
+_PORTABLE_TEST_RE = re.compile(r'(^|/)tests?/|(^|/)test_[^/]+\.py$|(^|/)[^/]+_test\.py$', re.I)
 
 
 def fingerprint(path):
@@ -36,7 +38,14 @@ def safe_path(value):
     if not isinstance(value, str) or not value:
         return False
     p = PurePosixPath(value)
-    return not p.is_absolute() and '..' not in p.parts and '\\' not in value and '//' not in value and bool(p.parts) and p.parts[0] in {'test', 'tests', 'testing'}
+    return (
+        not p.is_absolute()
+        and '..' not in p.parts
+        and '\\' not in value
+        and '//' not in value
+        and bool(p.parts)
+        and (p.parts[0] in {'test', 'tests', 'testing'} or bool(_PORTABLE_TEST_RE.search(value)))
+    )
 
 
 def structure(value, protocol='testcase-v1'):
@@ -78,7 +87,7 @@ def identity(value, repository):
             escaped = not path.resolve().is_relative_to(root)
         except (RuntimeError, OSError):
             escaped = True
-        if relative.parts[0] not in {'test', 'tests'} or path.suffix != '.py' or escaped or any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
+        if not _PORTABLE_TEST_RE.search(candidate['path']) or path.suffix != '.py' or escaped or any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
             errors.append(issue('identity', 'SOURCE_PATH_INVALID', field + '.path', 'Expected a non-symlink Python test path within base')); continue
         try:
             import tokenize

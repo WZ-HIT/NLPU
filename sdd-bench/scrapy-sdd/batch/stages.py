@@ -48,7 +48,10 @@ def _safe_test_path(value: str) -> bool:
         and "\\" not in value
         and "//" not in value
         and bool(path.parts)
-        and path.parts[0] in {"test", "tests", "testing"}
+        and (
+            path.parts[0] in {"test", "tests", "testing"}
+            or bool(re.search(r"(^|/)tests?/|(^|/)test_[^/]+\.py$|(^|/)[^/]+_test\.py$", value, re.I))
+        )
     )
 
 

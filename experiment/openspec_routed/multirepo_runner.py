@@ -1,0 +1,978 @@
+"""Multi-repository OpenSpec-Routed v2.4 / v3 orchestrator (250k rollout fuse, zero leakage).
+
+Supports all 10 Python repositories (top-level and nested test layouts) using:
+- Verified `.git`-stripped full base snapshots mounted read-only at `/workspace`
+- `ti_toolkit` `full18` static TI bundles with strictly `Train-Only` fitted weights
+- Pre-PR `< pr.createdAt` same-repo Issue enrichment + deterministic 0-10 Stage-1 Readiness Card
+- Stage-1 gated `/run/fv-tools/fv.py` (`1B_SHORT_ANCHORED` disables FV; `1A`/`1C` enables FV)
+- Portable `public_detect/contract.py` supporting both `tests/...` and `<pkg>/.../tests/...`
+- Unified `250,000` rollout token safety fuse across `Train / Dev / ID-Test / OOD-Test`
+- Non-overlapping Docker subnet pool (`10.244.<slot>.0/24`) for safe `max_parallel=3` execution
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from typing import Any
+import yaml
+
+from .issue_enrichment import load_verified_issue_cache, render_task_markdown
+from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
+
+PROJECT = Path(__file__).resolve().parents[2]
+BENCH = PROJECT / "sdd-bench/scrapy-sdd"
+TI_TOOLKIT_SRC = PROJECT / "ti_toolkit/src"
+
+AGENT_IMAGE = "scrapy-sdd-batch-agent:3857c6906b2da51e12ca6005434512b7704fd659"
+PROXY_IMAGE = "haproxy@sha256:6343ce34a132a5dceaa24767d739df2bd519f8f7c1079ae39e4821334e8eb42e"
+APPARMOR_PROFILE = "scrapy_sdd_codex_parent_11079cb1c85b"
+FV_RUNTIME_DIR = Path("/data2/wangzuohit/NLPU-experiments/fv-phase0-20261130/fv-runtime-py311")
+DEEPSEEK_SECRET_FILE = Path("/home/wangzuohit/.config/sdd-bench/deepseek-api-key")
+V24_SCRAPY30_ROOT = Path("/data2/wangzuohit/NLPU-experiments/test-intention/openspec-routed-v2.4-slim-full30-r2-20261201")
+REFERENCE_SECURITY_TASK = V24_SCRAPY30_ROOT / "execution-root/sdd-bench/scrapy-sdd/batch/runs/round-9e66c2541a847b8b3e5b4228/tasks/scrapy__scrapy__pr8067"
+
+ROLLOUT_LIMIT_TOKENS = 250_000
+REMINDER_TOKENS = [25_000, 10_000]
+TIMEOUT_SECONDS = 2700
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def ti_toolkit_material_prompt() -> str:
+    """Exact bounded reader prompt matching `ti_toolkit` `fast10` standalone `read.py`."""
+    return (
+        " Public base test material is available at /workspace/test-intentions/README.md. "
+        "Use `python3 /workspace/test-intentions/read.py search --query <TERM> --bounded` for ranked "
+        "field-BM25 search across all existing repository tests (repeat `--query` for OR or add `--mode and`; "
+        "continue via `--cursor <NEXT_CURSOR>`). Use `files` to list indexed test files, `menu '<TEST_ID>'` "
+        "for field overview, `show '<TEST_ID>' --bounded` (core 10 fields: owner/dependencies/calls/assertions/mock/parameters), "
+        "`match '<TEST_ID>' --ref /facts/calls` for targeted JSON-pointer evidence, and "
+        "`source '<TEST_ID>' --repository /workspace --bounded` for verified source lines. "
+        "Scores indicate lexical relevance only; verify task-to-method evidence in current base source. "
+        "Do not dump raw `.ti.sqlite3` or manifests."
+    )
+
+
+def build_effective_prompt(*, fv_enabled: bool, with_ti: bool = True) -> str:
+    if str(BENCH) not in sys.path:
+        sys.path.insert(0, str(BENCH))
+    from batch import stages
+
+    base = stages.detect_prompt("openspec", "testcase-v1")
+    if with_ti:
+        base += ti_toolkit_material_prompt()
+    base += render_routed_prompt_overlay(fv_tools=fv_enabled)
+    return base
+
+
+def _hardlink_or_copy_tree(src: Path, dst: Path) -> None:
+    """Populate `dst` from `src` using fast same-filesystem hardlinks (0 extra bytes) or copy fallback."""
+    src = src.resolve()
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        if ".git" in rel.parts or "__pycache__" in rel.parts:
+            continue
+        target = dst / rel
+        if item.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(os.readlink(item))
+        elif item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(item, target)
+            except OSError:
+                shutil.copy2(item, target)
+
+
+def _make_read_only_files(root: Path) -> None:
+    for p in root.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            p.chmod(stat.S_IMODE(p.stat().st_mode) & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+
+
+def _copy_openspec_init_template(workspace: Path, planning_dir: Path, config_yaml_text: str) -> None:
+    ref_root = REFERENCE_SECURITY_TASK / "runs/openspec/detect/workspace"
+    src_skills = ref_root / ".agents/skills"
+    assert src_skills.is_dir(), f"Missing OpenSpec init template dir: {src_skills}"
+    for p in src_skills.rglob("*"):
+        rel = p.relative_to(ref_root)
+        dst = workspace / rel
+        if p.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        elif p.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            dst.chmod(0o644)
+    (workspace / "openspec/changes/archive").mkdir(parents=True, exist_ok=True)
+    (workspace / "openspec/specs").mkdir(parents=True, exist_ok=True)
+    (workspace / "openspec/specs/.gitkeep").write_text("", encoding="utf-8")
+    (workspace / "openspec/config.yaml").write_text(config_yaml_text, encoding="utf-8")
+    (workspace / ".codex").mkdir(parents=True, exist_ok=True)
+    (planning_dir / "archive").mkdir(parents=True, exist_ok=True)
+    os.chmod(planning_dir / "archive", 0o777)
+
+
+def ensure_ti_bundle(
+    repo: str,
+    base_sha: str,
+    base_snapshot_path: Path,
+    weights_file: Path,
+    ti_bundles_root: Path,
+) -> Path:
+    repo_key = repo.replace("/", "__")
+    bundle_dir = ti_bundles_root / repo_key / base_sha
+    if (bundle_dir / "manifest.json").is_file():
+        return bundle_dir
+    if str(TI_TOOLKIT_SRC) not in sys.path:
+        sys.path.insert(0, str(TI_TOOLKIT_SRC))
+    from ti_toolkit.bundle import build_bundle, validate_bundle
+
+    weights_doc = read_json(weights_file)
+    weights = weights_doc["weights"] if "weights" in weights_doc else weights_doc
+    build_bundle(
+        base_snapshot_path,
+        bundle_dir,
+        mode="fast10",
+        weights=weights,
+        base_sha=base_sha,
+        portable_test_discovery=True,
+    )
+    validate_bundle(bundle_dir)
+    _make_read_only_files(bundle_dir)
+    return bundle_dir
+
+
+PORTABLE_STAGE_ENTRYPOINT = """#!/bin/sh
+set -eu
+
+case "${SDD_STAGE:-}" in
+  detect|update) ;;
+  *) echo "SDD_STAGE must be exactly detect or update" >&2; exit 64 ;;
+esac
+
+case "${SDD_TOOL:-}" in
+  openspec|speckit|cc-sdd) ;;
+  *) echo "SDD_TOOL must be exactly openspec, speckit, or cc-sdd" >&2; exit 64 ;;
+esac
+
+test "${HOME:-}" = /run/sdd-home || {
+  echo "HOME must be a fresh /run/sdd-home tmpfs" >&2
+  exit 65
+}
+test -d /workspace || {
+  echo "/workspace mount missing" >&2
+  exit 66
+}
+test -d /output && test -w /output || {
+  echo "/output must be an independent writable stage output" >&2
+  exit 66
+}
+
+python3 - <<'PY'
+import os
+import pathlib
+
+stage = os.environ["SDD_STAGE"]
+
+def readonly(path: str) -> bool:
+    return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+
+if stage == "detect":
+    if not readonly("/workspace"):
+        raise SystemExit("detect requires read-only mount: /workspace")
+    ws = pathlib.Path("/workspace")
+    if not any(ws.iterdir()):
+        raise SystemExit("/workspace is empty")
+    planning = {
+        "openspec": "/workspace/openspec/changes",
+        "speckit": "/workspace/specs",
+        "cc-sdd": "/workspace/.kiro/specs",
+    }[os.environ["SDD_TOOL"]]
+    if readonly(planning) or not os.access(planning, os.W_OK):
+        raise SystemExit(f"detect planning mount must be writable: {planning}")
+if readonly("/run/sdd-home"):
+    raise SystemExit("HOME must be writable tmpfs")
+PY
+
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$CODEX_HOME"
+marker="$HOME/.sdd-stage-started"
+( set -C; printf '%s\\n' "$SDD_STAGE:$SDD_TOOL:${SDD_RUN_ID:-unset}" > "$marker" ) 2>/dev/null || {
+  echo "HOME is not fresh; refusing stage/session reuse" >&2
+  exit 67
+}
+
+umask 077
+exec "$@"
+"""
+
+PORTABLE_SITECUSTOMIZE = """\"\"\"Runtime guard: agent stages may inspect Python packages but may not run tests/installers.\"\"\"
+
+import importlib.abc
+import os
+import pathlib
+import sys
+
+
+class _ForbiddenAgentModule(importlib.abc.MetaPathFinder):
+    blocked = {"pip", "pytest", "tox", "unittest"}
+
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split(".", 1)[0]
+        if os.environ.get("SDD_AGENT_NO_TESTS") == "1" and top in self.blocked:
+            raise RuntimeError(f"agent-stage import forbidden by policy: {fullname}")
+        if top == "scrapy" and not pathlib.Path("/workspace/scrapy/__init__.py").is_file():
+            raise ModuleNotFoundError("No module named 'scrapy'", name="scrapy")
+        return None
+
+
+sys.meta_path.insert(0, _ForbiddenAgentModule())
+"""
+
+
+def render_task_compose(
+    *,
+    project_name: str,
+    task_id: str,
+    workspace_dir: Path,
+    planning_dir: Path,
+    task_input_dir: Path,
+    output_dir: Path,
+    runtime_dir: Path,
+    public_detect_dir: Path,
+    fv_tools_dir: Path | None,
+    fv_runtime_dir: Path | None,
+    seccomp_path: Path,
+    haproxy_cfg_path: Path,
+    entrypoint_path: Path,
+    sitecustomize_path: Path,
+    subnet_octet: int,
+    masked_site_packages: list[str],
+    include_secret: bool,
+) -> dict[str, Any]:
+    subnet_prefix = f"10.244.{subnet_octet}."
+    tmpfs_list = [
+        "/run/sdd-home:rw,nosuid,nodev,mode=0700,uid=1007,gid=1007,size=1073741824",
+        "/tmp:rw,nosuid,nodev,mode=1777,uid=1007,gid=1007,size=1073741824",
+        "/workspace/.codex:rw,nosuid,nodev,noexec,mode=0700,uid=1007,gid=1007,size=1m",
+    ]
+    for mask_path in masked_site_packages:
+        tmpfs_list.append(f"{mask_path}:ro,nosuid,nodev,noexec,mode=0555,size=1m")
+
+    volumes = [
+        {"type": "bind", "source": str(entrypoint_path), "target": "/usr/local/bin/sdd-stage-entrypoint", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(sitecustomize_path), "target": "/opt/sdd-policy/sitecustomize.py", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(workspace_dir), "target": "/workspace", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(output_dir), "target": "/output", "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(task_input_dir), "target": "/task-input", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / "config.toml"), "target": "/run/sdd-home/.codex/config.toml", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / "deepseek-flash.config.toml"), "target": "/run/sdd-home/.codex/deepseek-flash.config.toml", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / "model-catalogs/deepseek-flash/models.json"), "target": "/run/sdd-home/.codex/model-catalogs/deepseek-flash/models.json", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / "model-catalogs/deepseek-flash/models.json"), "target": "/home/bench/.codex/model-catalogs/deepseek-flash/models.json", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(public_detect_dir), "target": "/run/sdd-public", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(planning_dir), "target": "/workspace/openspec/changes", "bind": {"create_host_path": False}},
+    ]
+    if fv_tools_dir is not None and fv_runtime_dir is not None:
+        volumes.extend([
+            {"type": "bind", "source": str(fv_tools_dir), "target": "/run/fv-tools", "read_only": True, "bind": {"create_host_path": False}},
+            {"type": "bind", "source": str(fv_runtime_dir), "target": "/run/fv-runtime", "read_only": True, "bind": {"create_host_path": False}},
+        ])
+
+    agent_service: dict[str, Any] = {
+        "profiles": ["openspec-detect"],
+        "cap_drop": ["ALL"],
+        "cpus": 4,
+        "command": ["sleep", "infinity"],
+        "environment": {
+            "BASH_ENV": "/run/sdd-public/shell-env.sh",
+            "CODEX_HOME": "/run/sdd-home/.codex",
+            "HOME": "/run/sdd-home",
+            "LANG": "C.UTF-8",
+            "NPM_CONFIG_CACHE": "/run/sdd-home/.cache/npm",
+            "PATH": "/opt/sdd-policy/bin:/opt/sdd-tools/bin:/opt/agent/bwrap/bin:/opt/agent/bin:/opt/agent/node/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PIP_CACHE_DIR": "/run/sdd-home/.cache/pip",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": "/opt/sdd-policy",
+            "PYTHONPYCACHEPREFIX": "/run/sdd-home/.cache/pycache",
+            "PYTHONUNBUFFERED": "1",
+            "SDD_AGENT_NO_TESTS": "1",
+            "SDD_DETECT_DEADLINE_EPOCH": "${SDD_DETECT_DEADLINE_EPOCH:-0}",
+            "SDD_RUN_ID": project_name,
+            "SDD_RUNTIME_INSTALLS": "forbidden",
+            "SDD_STAGE": "detect",
+            "SDD_TOOL": "openspec",
+            "TOX_WORK_DIR": "/run/sdd-home/.cache/tox",
+            "UV_CACHE_DIR": "/run/sdd-home/.cache/uv",
+            "XDG_CACHE_HOME": "/run/sdd-home/.cache",
+        },
+        "extra_hosts": [f"api.deepseek.com={subnet_prefix}2"],
+        "image": AGENT_IMAGE,
+        "init": True,
+        "labels": {"sdd.method": "openspec", "sdd.role": "agent", "sdd.stage": "detect", "sdd.task": task_id},
+        "mem_limit": "8589934592",
+        "memswap_limit": "8589934592",
+        "networks": {"openspec-detect-private": {"ipv4_address": f"{subnet_prefix}3"}},
+        "pids_limit": 512,
+        "platform": "linux/amd64",
+        "pull_policy": "never",
+        "read_only": True,
+        "restart": "no",
+        "security_opt": [
+            "no-new-privileges:true",
+            f"seccomp={seccomp_path}",
+            f"apparmor={APPARMOR_PROFILE}",
+        ],
+        "tmpfs": tmpfs_list,
+        "user": "1007:1007",
+        "volumes": volumes,
+        "working_dir": "/workspace",
+    }
+    if include_secret:
+        agent_service["depends_on"] = {"openspec-detect-proxy": {"condition": "service_healthy", "required": True}}
+        agent_service["secrets"] = [{"source": "deepseek_api_key", "target": "/run/secrets/deepseek_api_key"}]
+
+    doc: dict[str, Any] = {
+        "name": project_name,
+        "services": {
+            "openspec-detect-agent": agent_service,
+            "openspec-detect-proxy": {
+                "profiles": ["openspec-detect"],
+                "cap_drop": ["ALL"],
+                "cpus": 0.25,
+                "healthcheck": {
+                    "test": ["CMD", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"],
+                    "timeout": "2s",
+                    "interval": "2s",
+                    "retries": 15,
+                    "start_period": "1s",
+                },
+                "image": PROXY_IMAGE,
+                "labels": {"sdd.method": "openspec", "sdd.role": "dedicated-proxy", "sdd.stage": "detect", "sdd.task": task_id},
+                "mem_limit": "134217728",
+                "memswap_limit": "134217728",
+                "networks": {
+                    "openspec-detect-private": {"ipv4_address": f"{subnet_prefix}2"},
+                    "openspec-detect-uplink": {"gw_priority": 100},
+                },
+                "pids_limit": 64,
+                "platform": "linux/amd64",
+                "pull_policy": "never",
+                "read_only": True,
+                "restart": "no",
+                "security_opt": ["no-new-privileges:true"],
+                "tmpfs": [
+                    "/run:rw,nosuid,nodev,noexec,mode=0755,size=16777216",
+                    "/tmp:rw,nosuid,nodev,noexec,mode=1777,size=16777216",
+                ],
+                "user": "99:99",
+                "volumes": [
+                    {"type": "bind", "source": str(haproxy_cfg_path), "target": "/usr/local/etc/haproxy/haproxy.cfg", "read_only": True, "bind": {"create_host_path": False}}
+                ],
+            },
+        },
+        "networks": {
+            "openspec-detect-private": {
+                "name": f"{project_name}_private",
+                "driver": "bridge",
+                "ipam": {"config": [{"subnet": f"{subnet_prefix}0/24"}]},
+                "internal": True,
+            },
+            "openspec-detect-uplink": {
+                "name": f"{project_name}_uplink",
+                "driver": "bridge",
+            },
+        },
+    }
+    if include_secret:
+        doc["secrets"] = {
+            "deepseek_api_key": {
+                "name": f"{project_name}_deepseek_api_key",
+                "file": str(DEEPSEEK_SECRET_FILE),
+            }
+        }
+    return doc
+
+
+def detect_masked_scrapy_paths() -> list[str]:
+    res = subprocess.run(
+        [
+            "docker", "run", "--rm", "--network", "none",
+            "--entrypoint", "python3",
+            AGENT_IMAGE, "-c",
+            "import glob, json; print(json.dumps(sorted(glob.glob('/usr/local/lib/python*/site-packages/[sS]crapy*'))))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(res.stdout.strip())
+
+
+def prepare_split_run(
+    *,
+    data_root: Path,
+    split_name: str,
+    output_dir: Path,
+    with_ti: bool = True,
+    fv_gate_policy: str = "stage1-route-gated-v1",
+) -> dict[str, Any]:
+    if output_dir.exists():
+        raise ValueError(f"Output directory already exists: {output_dir}")
+    split_manifest = read_json(data_root / "split-manifest.json")
+    issue_cache = load_verified_issue_cache(data_root / "ten-repo-enriched-prs.jsonl")
+    weights_file = data_root / "train-only-ti-weights.json"
+    assert weights_file.is_file(), f"Missing {weights_file}"
+
+    active_rows = [
+        r for r in split_manifest["records"]
+        if r["split"] == split_name and r["active"] is True
+    ]
+    assert active_rows, f"No active rows found for split={split_name}"
+
+    output_dir.mkdir(parents=True)
+    exec_root = output_dir / "execution-root"
+    runtime_dst = exec_root / "runtime"
+    src_runtime = BENCH / "environments/agent-runtime/codex-0.153.4_node-24.20.0_uv-0.12.10_linux-amd64/config-templates"
+    shutil.copytree(src_runtime, runtime_dst)
+
+    # Upgrade rollout token safety fuse to 250,000 uniformly across Train/Dev/Test
+    cfg_toml_path = runtime_dst / "config.toml"
+    cfg_toml_text = cfg_toml_path.read_text(encoding="utf-8")
+    assert "limit_tokens = 100000" in cfg_toml_text
+    cfg_toml_text = cfg_toml_text.replace("limit_tokens = 100000", f"limit_tokens = {ROLLOUT_LIMIT_TOKENS}")
+    cfg_toml_path.write_text(cfg_toml_text, encoding="utf-8")
+    parsed_toml = tomllib.loads(cfg_toml_path.read_text(encoding="utf-8"))
+    assert parsed_toml["features"]["rollout_budget"]["limit_tokens"] == ROLLOUT_LIMIT_TOKENS
+    assert parsed_toml["features"]["rollout_budget"]["reminder_at_remaining_tokens"] == REMINDER_TOKENS
+
+    public_detect_dst = exec_root / "public_detect"
+    shutil.copytree(BENCH / "batch/public_detect", public_detect_dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    _make_read_only_files(public_detect_dst)
+
+    fv_tools_dst = exec_root / "public_fv"
+    shutil.copytree(BENCH / "batch/public_fv", fv_tools_dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    _make_read_only_files(fv_tools_dst)
+
+    sec_dir = exec_root / "security"
+    sec_dir.mkdir(parents=True)
+    shutil.copy2(REFERENCE_SECURITY_TASK / "compose/security/seccomp.json", sec_dir / "seccomp.json")
+    shutil.copy2(REFERENCE_SECURITY_TASK / "compose/proxy/openspec/detect/haproxy.cfg", sec_dir / "haproxy.cfg")
+    ep_file = sec_dir / "sdd-stage-entrypoint"
+    ep_file.write_text(PORTABLE_STAGE_ENTRYPOINT, encoding="utf-8")
+    ep_file.chmod(0o555)
+    sc_file = sec_dir / "sitecustomize.py"
+    sc_file.write_text(PORTABLE_SITECUSTOMIZE, encoding="utf-8")
+    sc_file.chmod(0o444)
+    _make_read_only_files(sec_dir)
+
+    masked_paths = detect_masked_scrapy_paths()
+    ti_bundles_root = data_root / "ti-bundles-fast10"
+
+    cfg_v1_text = render_openspec_config_yaml(fv_tools=False)
+    cfg_fv_text = render_openspec_config_yaml(fv_tools=True)
+    assert len(cfg_fv_text.encode("utf-8")) <= 9200, "openspec-config-fv.yaml exceeded 9,200 B cap"
+
+    prompt_v1_text = build_effective_prompt(fv_enabled=False, with_ti=with_ti)
+    prompt_fv_text = build_effective_prompt(fv_enabled=True, with_ti=with_ti)
+
+    (exec_root / "prompts").mkdir(parents=True)
+    (exec_root / "prompts/prompt-v1.txt").write_text(prompt_v1_text, encoding="utf-8")
+    (exec_root / "prompts/prompt-fv.txt").write_text(prompt_fv_text, encoding="utf-8")
+    (exec_root / "prompts/openspec-config-v1.yaml").write_text(cfg_v1_text, encoding="utf-8")
+    (exec_root / "prompts/openspec-config-fv.yaml").write_text(cfg_fv_text, encoding="utf-8")
+
+    targets_to_run = []
+    reused_targets = []
+    locked_files: dict[str, str] = {}
+
+    for idx, row in enumerate(active_rows, 1):
+        tid = row["task_id"]
+        repo = row["repo"]
+        pr_id = int(row["pr_id"])
+        base_sha = row["base_sha"]
+
+        if row.get("v24_status") == "REUSE_SEALED_V24":
+            reused_targets.append({
+                "task_id": tid,
+                "repo": repo,
+                "pr_id": pr_id,
+                "base_sha": base_sha,
+                "source_experiment": str(V24_SCRAPY30_ROOT),
+                "stage1_route": row["stage1_route"],
+            })
+            continue
+
+        cache_rec = issue_cache[(repo, pr_id)]
+        rendered = render_task_markdown(
+            repository=repo,
+            pr_id=pr_id,
+            base_sha=base_sha,
+            title=cache_rec["title"],
+            body=cache_rec["body"],
+            inline_issues=True,
+            routed_spec=True,
+            cache_record=cache_rec,
+        )
+        route = rendered["readiness_score"]["stage1_route"]
+        fv_enabled = (route != "1B_SHORT_ANCHORED") if fv_gate_policy == "stage1-route-gated-v1" else True
+
+        t_dir = output_dir / "tasks" / tid
+        ws_dir = t_dir / "workspace"
+        plan_dir = t_dir / "planning-artifacts"
+        inp_dir = t_dir / "experiment-inputs"
+        out_attempt_dir = t_dir / "output"
+        for d in (ws_dir, plan_dir, inp_dir, out_attempt_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        os.chmod(plan_dir, 0o777)
+        os.chmod(out_attempt_dir, 0o777)
+
+        base_snap = Path(row["base_snapshot_path"])
+        assert base_snap.is_dir(), f"Missing base snapshot {base_snap} for {tid}"
+        _hardlink_or_copy_tree(base_snap, ws_dir)
+        _copy_openspec_init_template(ws_dir, plan_dir, cfg_fv_text if fv_enabled else cfg_v1_text)
+
+        if with_ti:
+            bundle = ensure_ti_bundle(repo, base_sha, base_snap, weights_file, ti_bundles_root)
+            _hardlink_or_copy_tree(bundle, ws_dir / "test-intentions")
+        _make_read_only_files(ws_dir)
+
+        task_md_path = inp_dir / "task.md"
+        task_md_path.write_text(rendered["task_md"], encoding="utf-8")
+        _make_read_only_files(inp_dir)
+
+        prompt_path = t_dir / "prompt.txt"
+        prompt_path.write_text(prompt_fv_text if fv_enabled else prompt_v1_text, encoding="utf-8")
+
+        locked_files[str(task_md_path.relative_to(output_dir))] = sha256_file(task_md_path)
+        locked_files[str(prompt_path.relative_to(output_dir))] = sha256_file(prompt_path)
+
+        targets_to_run.append({
+            "order": len(targets_to_run) + 1,
+            "task_id": tid,
+            "repo": repo,
+            "pr_id": pr_id,
+            "base_sha": base_sha,
+            "stage1_route": route,
+            "fv_enabled": fv_enabled,
+            "task_dir": str(t_dir),
+            "task_md_sha256": sha256_file(task_md_path),
+            "prompt_sha256": sha256_file(prompt_path),
+        })
+
+    for p in exec_root.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
+
+    plan = {
+        "version": "openspec-routed-v2.4-multirepo-250k",
+        "created_at": now_utc(),
+        "split": split_name,
+        "with_ti": with_ti,
+        "fv_gate_policy": fv_gate_policy,
+        "rollout_per_target": ROLLOUT_LIMIT_TOKENS,
+        "reminder_remaining": REMINDER_TOKENS,
+        "timeout_seconds": TIMEOUT_SECONDS,
+        "max_parallel": 3,
+        "formal_attempts": 1,
+        "masked_site_packages": masked_paths,
+        "active_total": len(active_rows),
+        "reused_sealed_count": len(reused_targets),
+        "pending_run_count": len(targets_to_run),
+        "reused_targets": reused_targets,
+        "targets": targets_to_run,
+        "split_manifest_sha256": sha256_file(data_root / "split-manifest.json"),
+        "train_only_weights_sha256": sha256_file(weights_file),
+    }
+    write_json(output_dir / "plan.json", plan)
+    write_json(output_dir / "execution-lock.json", {"plan_sha256": sha256_file(output_dir / "plan.json"), "files": locked_files})
+    write_json(output_dir / "authorization.json", {
+        "status": "PREPARATION_ONLY",
+        "formal_execution_authorized": False,
+        "split": split_name,
+        "target_limit": len(targets_to_run),
+        "rollout_per_target": ROLLOUT_LIMIT_TOKENS,
+        "plan_sha256": sha256_file(output_dir / "plan.json"),
+    })
+    return plan
+
+
+PROBE_SCRIPT_INSIDE = r'''
+import json, os, pathlib, subprocess, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/run/sdd-public")
+from probe import probe
+import contract
+
+planning = "/workspace/openspec/changes"
+res = probe("openspec", planning)
+assert res["pass"], f"public_detect probe failed: {res}"
+assert not pathlib.Path("/run/secrets/deepseek_api_key").exists()
+assert not pathlib.Path("/data2/wangzuohit/NLPU-experiments").exists()
+
+# Check site-packages scrapy mask & test-runner block
+for p in json.loads(os.environ["EXPECTED_MASKED_PATHS"]):
+    mp = pathlib.Path(p)
+    assert mp.is_dir() and not list(mp.iterdir()), f"Unmasked site-package: {p}"
+
+if os.environ.get("EXPECTED_REPO") != "scrapy/scrapy":
+    imp_sc = subprocess.run(["python3", "-c", "import scrapy"], cwd="/workspace", capture_output=True, text=True)
+    assert imp_sc.returncode != 0, "scrapy unexpectedly importable in non-scrapy repo!"
+
+deny_cli = subprocess.run(["/bin/bash", "-lc", "pytest --version"], cwd="/workspace", env=dict(os.environ, BASH_ENV="/run/sdd-public/shell-env.sh"), capture_output=True, text=True)
+assert deny_cli.returncode == 126, f"pytest CLI not blocked: {deny_cli.returncode} {deny_cli.stderr}"
+deny_imp = subprocess.run(["python3", "-c", "import pytest"], cwd="/workspace", capture_output=True, text=True)
+assert deny_imp.returncode != 0 and "forbidden by policy" in deny_imp.stderr, f"import pytest not blocked: {deny_imp.stderr}"
+codex_v = subprocess.run(["codex", "--version"], cwd="/workspace", capture_output=True, text=True, check=True)
+assert codex_v.stdout.strip(), "codex --version empty"
+
+# Check OpenSpec 1.12.0 instructions
+cname = "probe-check"
+cdir = pathlib.Path(planning) / cname
+env = dict(os.environ, BASH_ENV="/run/sdd-public/shell-env.sh")
+try:
+    r1 = subprocess.run(["/bin/bash", "-lc", f"openspec new change {cname}"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
+    r2 = subprocess.run(["/bin/bash", "-lc", f"openspec instructions proposal --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
+    inst = json.loads(r2.stdout)
+    assert "Stage 1: Requirement Completeness Route" in inst["context"]
+finally:
+    if cdir.exists():
+        import shutil
+        shutil.rmtree(cdir, ignore_errors=True)
+
+# Check ti_toolkit read.py & portable contract.py on nested/top-level tests
+ti_files = subprocess.run(["python3", "/workspace/test-intentions/read.py", "files"], cwd="/workspace", capture_output=True, text=True, check=True)
+files_doc = json.loads(ti_files.stdout)
+assert files_doc["total"] > 0, "Zero indexed test files in TI bundle"
+first_file = files_doc["items"][0]["path"]
+
+ti_search = subprocess.run(["python3", "/workspace/test-intentions/read.py", "search", "--query", "test", "--bounded"], cwd="/workspace", capture_output=True, text=True, check=True)
+s_doc = json.loads(ti_search.stdout)
+assert s_doc["items"], "Empty search items"
+first_id = s_doc["items"][0]["identity"]
+t_path, t_sym = first_id.split("::", 1)
+
+# Verify contract.validate accepts nested/top-level test identity in this repo!
+val = contract.validate({"candidates": [{"path": t_path, "symbols": [t_sym], "reason": "probe check"}]}, "/workspace", "testcase-v1")
+assert val["structure_valid"] is True and val["identity_valid"] is True, f"contract.validate failed on {first_id}: {val}"
+
+fv_expect = os.environ.get("EXPECT_FV") == "1"
+if fv_expect:
+    fv1 = subprocess.run(["python3", "/run/fv-tools/fv.py", "selftest"], cwd="/workspace", capture_output=True, text=True, check=True)
+    assert json.loads(fv1.stdout)["ok"] is True
+    fv2 = subprocess.run(["python3", "/run/fv-tools/fv.py", "ast-scope", "--repository", "/workspace", "--paths", t_path, "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
+    assert json.loads(fv2.stdout)["summary"]["scoped_tests"] > 0
+else:
+    assert not pathlib.Path("/run/fv-tools").exists()
+
+print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect}))
+'''
+
+
+def run_offline_probes(output_dir: Path) -> dict[str, Any]:
+    """Run zero-network, zero-credential container probes on one task per repository in `output_dir`."""
+    plan = read_json(output_dir / "plan.json")
+    exec_root = output_dir / "execution-root"
+    by_repo: dict[str, dict[str, Any]] = {}
+    for t in plan["targets"]:
+        if t["repo"] not in by_repo:
+            by_repo[t["repo"]] = t
+
+    probe_dir = output_dir / "container-probes"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for idx, (repo, t) in enumerate(sorted(by_repo.items()), 1):
+        t_dir = Path(t["task_dir"])
+        proj = f"probe-{t['task_id'].replace('_', '-')[:40]}"
+        compose_doc = render_task_compose(
+            project_name=proj,
+            task_id=t["task_id"],
+            workspace_dir=t_dir / "workspace",
+            planning_dir=t_dir / "planning-artifacts",
+            task_input_dir=t_dir / "experiment-inputs",
+            output_dir=t_dir / "output",
+            runtime_dir=exec_root / "runtime",
+            public_detect_dir=exec_root / "public_detect",
+            fv_tools_dir=(exec_root / "public_fv") if t["fv_enabled"] else None,
+            fv_runtime_dir=FV_RUNTIME_DIR if t["fv_enabled"] else None,
+            seccomp_path=exec_root / "security/seccomp.json",
+            haproxy_cfg_path=exec_root / "security/haproxy.cfg",
+            entrypoint_path=exec_root / "security/sdd-stage-entrypoint",
+            sitecustomize_path=exec_root / "security/sitecustomize.py",
+            subnet_octet=20 + idx,
+            masked_site_packages=plan["masked_site_packages"],
+            include_secret=False,
+        )
+        # Force network_mode: none on offline probe
+        agent_svc = compose_doc["services"]["openspec-detect-agent"]
+        agent_svc.pop("networks", None)
+        agent_svc.pop("extra_hosts", None)
+        agent_svc["network_mode"] = "none"
+        agent_svc["environment"]["EXPECTED_MASKED_PATHS"] = json.dumps(plan["masked_site_packages"])
+        agent_svc["environment"]["EXPECTED_REPO"] = repo
+        agent_svc["environment"]["EXPECT_FV"] = "1" if t["fv_enabled"] else "0"
+        compose_doc["services"].pop("openspec-detect-proxy", None)
+        compose_doc.pop("networks", None)
+
+        cfile = probe_dir / f"{repo.replace('/', '__')}.compose.yaml"
+        cfile.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                ["docker", "compose", "-f", str(cfile), "--profile", "openspec-detect", "--project-name", proj,
+                 "run", "--rm", "--no-deps", "openspec-detect-agent", "python3", "-c", PROBE_SCRIPT_INSIDE],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Probe failed for {repo} ({t['task_id']}): rc={proc.returncode}\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+            out_line = [ln for ln in proc.stdout.strip().splitlines() if ln.strip().startswith("{")][-1]
+            parsed = json.loads(out_line)
+            assert parsed["pass"] is True
+            results.append({"repo": repo, "task_id": t["task_id"], **parsed})
+            print(f"[probe PASS] {repo} ({t['task_id']}): {parsed}", flush=True)
+        finally:
+            subprocess.run(["docker", "compose", "-f", str(cfile), "--project-name", proj, "down", "-v", "--remove-orphans"],
+                           capture_output=True, check=False)
+
+    summary = {
+        "status": "PASS",
+        "checked_at": now_utc(),
+        "probed_repositories": len(results),
+        "model_requests": 0,
+        "credentials_mounted": False,
+        "rollout_per_target": plan["rollout_per_target"],
+        "results": results,
+    }
+    write_json(output_dir / "offline-acceptance.json", summary)
+    return summary
+
+
+def _formal_launch_cmd() -> str:
+    return (
+        "set -eu; "
+        "export CODEX_HOME=/run/sdd-home/.codex-run; "
+        "mkdir -p \"$CODEX_HOME/model-catalogs/deepseek-flash\"; "
+        "cp /run/sdd-home/.codex/config.toml \"$CODEX_HOME/config.toml\"; "
+        "cp /run/sdd-home/.codex/deepseek-flash.config.toml \"$CODEX_HOME/deepseek-flash.config.toml\"; "
+        "cp /run/sdd-home/.codex/model-catalogs/deepseek-flash/models.json "
+        "\"$CODEX_HOME/model-catalogs/deepseek-flash/models.json\"; "
+        f"exec timeout --foreground --signal=TERM --kill-after=30s {TIMEOUT_SECONDS}s "
+        "codex exec --strict-config --profile deepseek-flash --ephemeral --json "
+        "-c 'shell_environment_policy.set.BASH_ENV=\"/run/sdd-public/shell-env.sh\"' "
+        "-c \"shell_environment_policy.set.SDD_DETECT_DEADLINE_EPOCH=\\\"$SDD_DETECT_DEADLINE_EPOCH\\\"\" "
+        "--color never -C /workspace -"
+    )
+
+
+def verify_lock(output_dir: Path) -> dict[str, Any]:
+    lock = read_json(output_dir / "execution-lock.json")
+    assert sha256_file(output_dir / "plan.json") == lock["plan_sha256"], "plan.json modified after lock"
+    for rel, expected in lock["files"].items():
+        actual = sha256_file(output_dir / rel)
+        assert actual == expected, f"Locked file modified: {rel}"
+    return read_json(output_dir / "plan.json")
+
+
+def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, max_parallel: int = 3) -> dict[str, Any]:
+    if not authorize_live:
+        raise RuntimeError("Live model execution refused: pass --authorize-live-models explicitly")
+    auth = read_json(output_dir / "authorization.json")
+    if auth.get("formal_execution_authorized") is not True:
+        raise RuntimeError("authorization.json formal_execution_authorized is False; refusing live model calls")
+    plan = verify_lock(output_dir)
+    assert auth["plan_sha256"] == sha256_file(output_dir / "plan.json")
+    acceptance = read_json(output_dir / "offline-acceptance.json")
+    assert acceptance.get("status") == "PASS", "offline-acceptance.json must PASS before live runs"
+
+    exec_root = output_dir / "execution-root"
+    db_path = output_dir / "ledger.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS runs (task_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL)")
+        completed = {
+            tid for (tid, st) in db.execute("SELECT task_id, state FROM runs")
+            if st in ("DETECT_SEALED", "FAILED")
+        }
+
+    pending = [t for t in plan["targets"] if t["task_id"] not in completed]
+    slots: queue.Queue[int] = queue.Queue()
+    for s in range(1, max_parallel + 1):
+        slots.put(50 + s)
+    db_lock = threading.Lock()
+
+    if str(BENCH) not in sys.path:
+        sys.path.insert(0, str(BENCH))
+    from batch.public_detect import contract as pub_contract
+    from batch.token_usage import record_usage
+
+    def execute_one(t: dict[str, Any]) -> tuple[str, str]:
+        slot = slots.get()
+        tid = t["task_id"]
+        t_dir = Path(t["task_dir"])
+        proj = f"run-{tid.replace('_', '-')[:42]}-s{slot}"
+        cfile = t_dir / "compose.run.yaml"
+        try:
+            with db_lock, sqlite3.connect(db_path) as db:
+                db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)",
+                           (tid, "RUNNING", json.dumps({"started_at": now_utc()})))
+            compose_doc = render_task_compose(
+                project_name=proj,
+                task_id=tid,
+                workspace_dir=t_dir / "workspace",
+                planning_dir=t_dir / "planning-artifacts",
+                task_input_dir=t_dir / "experiment-inputs",
+                output_dir=t_dir / "output",
+                runtime_dir=exec_root / "runtime",
+                public_detect_dir=exec_root / "public_detect",
+                fv_tools_dir=(exec_root / "public_fv") if t["fv_enabled"] else None,
+                fv_runtime_dir=FV_RUNTIME_DIR if t["fv_enabled"] else None,
+                seccomp_path=exec_root / "security/seccomp.json",
+                haproxy_cfg_path=exec_root / "security/haproxy.cfg",
+                entrypoint_path=exec_root / "security/sdd-stage-entrypoint",
+                sitecustomize_path=exec_root / "security/sitecustomize.py",
+                subnet_octet=slot,
+                masked_site_packages=plan["masked_site_packages"],
+                include_secret=True,
+            )
+            cfile.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
+            env = dict(os.environ, SDD_DETECT_DEADLINE_EPOCH=str(int(time.time()) + TIMEOUT_SECONDS))
+            base_cmd = ["docker", "compose", "-f", str(cfile), "--profile", "openspec-detect", "--project-name", proj]
+            subprocess.run(base_cmd + ["up", "-d", "--wait", "--wait-timeout", "120", "openspec-detect-proxy"],
+                           env=env, check=True, capture_output=True, text=True)
+            prompt_text = (t_dir / "prompt.txt").read_text(encoding="utf-8")
+            res = subprocess.run(
+                base_cmd + ["run", "--rm", "--no-deps", "openspec-detect-agent", "/bin/sh", "-c", _formal_launch_cmd()],
+                env=env, input=prompt_text, text=True, capture_output=True,
+            )
+            out_dir = t_dir / "output"
+            (out_dir / "agent.jsonl").write_text(res.stdout, encoding="utf-8")
+            (out_dir / "agent.stderr.log").write_text(res.stderr, encoding="utf-8")
+            record_usage(out_dir / "agent.jsonl", exit_code=res.returncode)
+
+            # Check valid published detection-draft.json (accept valid publish even if post-finalize exit non-zero, per C-0027)
+            draft_path = t_dir / "planning-artifacts/detection-draft.json"
+            prog_path = t_dir / "planning-artifacts/.detect-progress/progress.json"
+            published_ok = False
+            draft_doc = None
+            if draft_path.is_file() and prog_path.is_file():
+                prog = read_json(prog_path)
+                if prog.get("phase") == "PUBLISHED":
+                    draft_doc = read_json(draft_path)
+                    v_chk = pub_contract.validate(draft_doc, t_dir / "workspace", "testcase-v1")
+                    if v_chk["structure_valid"] and v_chk["identity_valid"]:
+                        published_ok = True
+
+            state = "DETECT_SEALED" if published_ok else "FAILED"
+            detail = {
+                "finished_at": now_utc(),
+                "returncode": res.returncode,
+                "published_ok": published_ok,
+                "draft_sha256": sha256_file(draft_path) if draft_path.is_file() else None,
+            }
+            write_json(t_dir / "seal.json", {"state": state, "task_id": tid, **detail})
+            with db_lock, sqlite3.connect(db_path) as db:
+                db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)", (tid, state, json.dumps(detail)))
+            print(f"[{state}] {tid} (rc={res.returncode})", flush=True)
+            return tid, state
+        finally:
+            if cfile.is_file():
+                subprocess.run(["docker", "compose", "-f", str(cfile), "--project-name", proj, "down", "-v", "--remove-orphans"],
+                               capture_output=True, check=False)
+            slots.put(slot)
+
+    with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+        futs = [pool.submit(execute_one, t) for t in pending]
+        for f in as_completed(futs):
+            f.result()
+
+    with sqlite3.connect(db_path) as db:
+        counts = Counter(st for (_, st) in db.execute("SELECT task_id, state FROM runs"))
+    summary = {"status": "COMPLETE", "at": now_utc(), "counts": dict(counts)}
+    write_json(output_dir / "completion.json", summary)
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_prep = sub.add_parser("prepare")
+    p_prep.add_argument("--data-root", type=Path, required=True)
+    p_prep.add_argument("--split", required=True, choices=("train", "dev", "id_test", "ood_test"))
+    p_prep.add_argument("--output", type=Path, required=True)
+    p_prep.add_argument("--no-ti", action="store_true")
+
+    p_probe = sub.add_parser("probe")
+    p_probe.add_argument("--output", type=Path, required=True)
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--output", type=Path, required=True)
+    p_run.add_argument("--authorize-live-models", action="store_true")
+    p_run.add_argument("--max-parallel", type=int, default=3)
+
+    args = parser.parse_args()
+    if args.action == "prepare":
+        res = prepare_split_run(
+            data_root=args.data_root,
+            split_name=args.split,
+            output_dir=args.output,
+            with_ti=not args.no_ti,
+        )
+        print(json.dumps({"status": "PREPARED", "pending_runs": res["pending_run_count"], "reused": res["reused_sealed_count"]}))
+        return 0
+    if args.action == "probe":
+        res = run_offline_probes(args.output)
+        print(json.dumps({"status": res["status"], "probed_repositories": res["probed_repositories"]}))
+        return 0
+    if args.action == "run":
+        res = run_authorized_targets(args.output, authorize_live=args.authorize_live_models, max_parallel=args.max_parallel)
+        print(json.dumps(res))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

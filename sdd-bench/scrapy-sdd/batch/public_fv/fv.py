@@ -234,33 +234,26 @@ def collect_test_defs(repo_root: Path, rel_path: str) -> list[dict[str, Any]]:
     return found
 
 
+_PORTABLE_TEST_RE = re.compile(r"(^|/)tests?/|(^|/)test_[^/]+\.py$|(^|/)[^/]+_test\.py$", re.I)
+_EXCLUDED_SCAN_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", "build", "dist", "test-intentions", "openspec"})
+
+
 def iter_test_files(repo_root: Path, prefixes: list[str] | None = None) -> list[str]:
-    roots = [d for d in ("tests", "test", "testing") if (repo_root / d).is_dir()]
-    # Also support repositories whose tests live inside package subdirectories (e.g. pkg/tests/)
-    if not roots:
-        for p in sorted(repo_root.rglob("test*.py")):
-            if not p.is_symlink() and ".git" not in p.parts:
-                rel = p.relative_to(repo_root).as_posix()
-                if not prefixes or any(
-                    rel == pref or rel.startswith(pref.rstrip("/") + "/") or fnmatch.fnmatch(rel, pref)
-                    for pref in prefixes
-                ):
-                    roots = []
-                    break
     files: set[str] = set()
-    search_dirs = [repo_root / d for d in roots] if roots else [repo_root]
-    for base_dir in search_dirs:
-        for path in sorted(base_dir.rglob("*.py")):
-            if path.is_symlink() or ".git" in path.parts:
-                continue
-            rel = path.relative_to(repo_root).as_posix()
-            if not roots and "test" not in rel:
-                continue
-            if prefixes and not any(
-                rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p) for p in prefixes
-            ):
-                continue
-            files.add(rel)
+    for path in sorted(repo_root.rglob("*.py")):
+        if path.is_symlink():
+            continue
+        rel_parts = path.relative_to(repo_root).parts
+        if any(part in _EXCLUDED_SCAN_DIRS for part in rel_parts):
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if not (rel_parts[0] in {"tests", "test", "testing"} or bool(_PORTABLE_TEST_RE.search(rel))):
+            continue
+        if prefixes and not any(
+            rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p) for p in prefixes
+        ):
+            continue
+        files.add(rel)
     return sorted(files)
 
 
@@ -355,8 +348,12 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         with tempfile.TemporaryDirectory(prefix="fv-selftest-", dir="/tmp") as td:
             sample = Path(td) / "sample.py"
             sample.write_text("def f(x: int) -> int:\n    return x + 'a'\n", encoding="utf-8")
+            selftest_cfg = Path(td) / "selftest.ini"
+            selftest_cfg.write_text("[mypy]\n", encoding="utf-8")
             stdout, stderr, rc = mypy_api.run(
                 [
+                    "--config-file",
+                    str(selftest_cfg),
                     "--cache-dir",
                     str(Path(td) / "cache"),
                     "--no-color-output",
@@ -740,6 +737,7 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
             mypypaths.insert(0, str(Path(args.stub_dir).resolve()))
         env["MYPYPATH"] = os.pathsep.join(mypypaths)
 
+        stripped_plugins = False
         try:
             proc = subprocess.run(
                 cmd,
@@ -749,6 +747,29 @@ def cmd_mypy_diff(args: argparse.Namespace) -> int:
                 text=True,
                 timeout=args.timeout,
             )
+            if proc.returncode == 2 and "Error importing plugin" in (proc.stderr + proc.stdout) and not args.config_file:
+                fallback_cfg = td / "mypy_no_plugins.ini"
+                fallback_lines = ["[mypy]", "ignore_missing_imports = True"]
+                if module_settings and target_modules:
+                    fallback_lines.append(f"\n[mypy-{','.join(sorted(set(target_modules)))}]")
+                    for k, v in module_settings.items():
+                        fallback_lines.append(f"{k} = {v}")
+                fallback_cfg.write_text("\n".join(fallback_lines) + "\n", encoding="utf-8")
+                retry_cmd = [c for c in cmd if c != str(cfg_path)] if cfg_path is not None else list(cmd)
+                if "--config-file" in retry_cmd:
+                    idx_cfg = retry_cmd.index("--config-file")
+                    retry_cmd.pop(idx_cfg)
+                idx_target = retry_cmd.index(target_files[0])
+                retry_cmd[idx_target:idx_target] = ["--config-file", str(fallback_cfg)]
+                proc = subprocess.run(
+                    retry_cmd,
+                    cwd=str(repo),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=args.timeout,
+                )
+                stripped_plugins = True
         except subprocess.TimeoutExpired:
             _emit_simple({"version": FV_VERSION, "ok": False, "error": f"MYPY_TIMEOUT_{args.timeout}s"}, args.max_bytes)
             return 1
@@ -1251,7 +1272,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ast = sub.add_parser("ast-scope", parents=[common])
     p_ast.add_argument("--repository", required=True)
-    p_ast.add_argument("--paths", default=None, help="Comma-separated test paths or globs (e.g. 'tests/*spider*')")
+    p_ast.add_argument("--paths", default=None, help="Comma-separated test paths or globs (e.g. 'tests/*client*')")
     p_ast.add_argument("--modules", default=None, help="Comma-separated dotted module patterns")
     p_ast.add_argument("--from-pyproject-untyped", action="store_true")
     p_ast.add_argument("--module-prefix", default="tests.")

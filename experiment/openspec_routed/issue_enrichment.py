@@ -74,7 +74,7 @@ def load_verified_issue_cache(
         if actual != expected_sha256:
             raise ValueError(f"Issue cache SHA-256 mismatch: expected {expected_sha256}, got {actual}")
     records: dict[tuple[str, int], dict[str, Any]] = {}
-    for line in cache_path.read_text(encoding="utf-8").splitlines():
+    for line in cache_path.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         item = json.loads(line)

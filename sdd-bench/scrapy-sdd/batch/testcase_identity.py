@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import tokenize
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -13,13 +14,15 @@ from typing import Any
 from .core import BatchError, canonical_sha256, sha256_file
 
 PROTOCOL = 'testcase-v1'
+_PORTABLE_TEST_RE = re.compile(r'(^|/)tests?/|(^|/)test_[^/]+\.py$|(^|/)[^/]+_test\.py$', re.I)
+_EXCLUDED_DIRS = frozenset({'.git', '.venv', 'venv', '__pycache__', 'node_modules', '.tox', 'build', 'dist', 'test-intentions', 'openspec'})
 
 
 def safe_test_path(value: Any) -> bool:
     return (isinstance(value, str) and bool(value) and '\\' not in value
             and not value.startswith('/') and '//' not in value
             and all(p not in {'.', '..'} for p in value.split('/'))
-            and PurePosixPath(value).parts[0] in {'tests', 'test'} and value.endswith('.py'))
+            and bool(_PORTABLE_TEST_RE.search(value)) and value.endswith('.py'))
 
 
 def function_ast(source: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
@@ -40,44 +43,50 @@ def content_hash(node: ast.AST) -> str:
 
 
 def inventory(repository: Path, base_sha: str) -> dict[str, Any]:
-    """Index definitions, not pytest execution instances or inherited aliases."""
+    """Index definitions across top-level and nested test directories, without imports or execution."""
     entries, errors = [], []
-    for folder in ('test', 'tests'):
-        root = repository / folder
-        if not root.exists():
+    for path in sorted(repository.rglob('*.py')):
+        relative_parts = path.relative_to(repository).parts
+        if any(part in _EXCLUDED_DIRS for part in relative_parts):
             continue
-        for path in sorted(root.rglob('*.py')):
-            relative = path.relative_to(repository).as_posix()
-            if path.is_symlink() or not path.resolve().is_relative_to(repository.resolve()):
-                errors.append({'path': relative, 'code': 'UNSAFE_SOURCE'})
-                continue
-            try:
-                with tokenize.open(path) as stream:
-                    tree = ast.parse(stream.read(), filename=relative)
-                file_sha = sha256_file(path)
-            except (OSError, UnicodeError, SyntaxError):
-                errors.append({'path': relative, 'code': 'SOURCE_UNREADABLE'})
-                continue
+        relative = path.relative_to(repository).as_posix()
+        if not _PORTABLE_TEST_RE.search(relative):
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(repository.resolve()):
+            errors.append({'path': relative, 'code': 'UNSAFE_SOURCE'})
+            continue
+        try:
+            with tokenize.open(path) as stream:
+                tree = ast.parse(stream.read(), filename=relative)
+            file_sha = sha256_file(path)
+        except (OSError, UnicodeError, SyntaxError):
+            errors.append({'path': relative, 'code': 'SOURCE_UNREADABLE'})
+            continue
 
-            def collect(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
-                for node in body:
-                    if isinstance(node, ast.ClassDef):
-                        collect(node.body, (*scope, node.name))
-                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        decorators = [ast.unparse(d.func if isinstance(d, ast.Call) else d) for d in node.decorator_list]
-                        if not node.name.startswith('test') or any(d.split('.')[-1] in {'fixture', 'fixturefunc'} for d in decorators):
-                            continue
-                        # Nested helper functions are not separately collected.
-                        qualified = '.'.join((*scope, node.name))
-                        identity = relative + '::' + qualified
-                        entries.append({'id': identity, 'path': relative, 'qualified_name': qualified,
-                                        'start_line': min([node.lineno, *[d.lineno for d in node.decorator_list]]),
-                                        'end_line': node.end_lineno, 'file_sha256': file_sha,
-                                        'ast_sha256': content_hash(node)})
-            collect(tree.body)
+        def collect(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
+            for node in body:
+                if isinstance(node, ast.ClassDef):
+                    collect(node.body, (*scope, node.name))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    decorators = [ast.unparse(d.func if isinstance(d, ast.Call) else d) for d in node.decorator_list]
+                    if not node.name.startswith('test') or any(d.split('.')[-1] in {'fixture', 'fixturefunc'} for d in decorators):
+                        continue
+                    qualified = '.'.join((*scope, node.name))
+                    identity = relative + '::' + qualified
+                    entries.append({'id': identity, 'path': relative, 'qualified_name': qualified,
+                                    'start_line': min([node.lineno, *[d.lineno for d in node.decorator_list]]),
+                                    'end_line': node.end_lineno, 'file_sha256': file_sha,
+                                    'ast_sha256': content_hash(node)})
+        collect(tree.body)
+    id_counts = {}
+    for e in entries:
+        id_counts[e['id']] = id_counts.get(e['id'], 0) + 1
+    dup_ids = {k for k, cnt in id_counts.items() if cnt > 1}
+    if dup_ids:
+        for did in sorted(dup_ids):
+            errors.append({'id': did, 'code': 'AMBIGUOUS_DUPLICATE_DEFINITION'})
+        entries = [e for e in entries if e['id'] not in dup_ids]
     entries.sort(key=lambda e: e['id'])
-    if len({e['id'] for e in entries}) != len(entries):
-        raise BatchError('TESTCASE_ID_AMBIGUOUS', 'Duplicate source definition identities')
     document = {'schema_version': 1, 'document_type': 'BASE_TESTCASE_INDEX',
                 'protocol': PROTOCOL, 'base_sha': base_sha, 'entries': entries, 'errors': errors}
     document['index_sha256'] = canonical_sha256(document)
