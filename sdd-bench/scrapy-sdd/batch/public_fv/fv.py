@@ -32,7 +32,7 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v2.2"
+FV_VERSION = "public-fv-v3.0"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -1260,6 +1260,355 @@ def cmd_z3_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+# ----------------------------- Subcommand 5: repo-constraints -----------------------------
+def _scan_config_and_conftest(repo: Path) -> dict[str, Any]:
+    filterwarnings_rules: list[str] = []
+    filterwarnings_error = False
+    xfail_strict = False
+    mypy_configured = False
+    mypy_untyped_modules: list[str] = []
+
+    pyproj = repo / "pyproject.toml"
+    if pyproj.is_file():
+        try:
+            data = tomllib.loads(pyproj.read_text(encoding="utf-8", errors="replace"))
+            ini_opts = data.get("tool", {}).get("pytest", {}).get("ini_options", {})
+            fw = ini_opts.get("filterwarnings") or []
+            if isinstance(fw, list):
+                filterwarnings_rules.extend(str(x).strip() for x in fw[:8])
+                if any(str(x).strip().startswith("error") for x in fw):
+                    filterwarnings_error = True
+            if ini_opts.get("xfail_strict") is True or str(ini_opts.get("xfail_strict", "")).lower() == "true":
+                xfail_strict = True
+            mypy_sec = data.get("tool", {}).get("mypy")
+            if mypy_sec:
+                mypy_configured = True
+                for ov in mypy_sec.get("overrides") or []:
+                    if ov.get("check_untyped_defs") is False:
+                        mods = ov.get("module") or []
+                        mypy_untyped_modules.extend([mods] if isinstance(mods, str) else mods)
+        except Exception:
+            pass
+
+    for cfg_name in ("pytest.ini", "setup.cfg", "tox.ini", "mypy.ini"):
+        cp_path = repo / cfg_name
+        if cp_path.is_file():
+            txt = cp_path.read_text(encoding="utf-8", errors="replace")
+            if "filterwarnings" in txt and re.search(r"^\s*error\b", txt, re.M):
+                filterwarnings_error = True
+            if re.search(r"xfail_strict\s*=\s*true", txt, re.I):
+                xfail_strict = True
+            if "[mypy" in txt:
+                mypy_configured = True
+
+    autouse_fixtures: list[str] = []
+    shared_fixtures: list[str] = []
+    for cf in sorted(repo.rglob("conftest.py"))[:25]:
+        rel_parts = cf.relative_to(repo).parts
+        if any(p in _EXCLUDED_SCAN_DIRS for p in rel_parts):
+            continue
+        try:
+            with tokenize.open(cf) as stream:
+                tree = ast.parse(stream.read())
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in node.decorator_list:
+                        d_txt = ast.unparse(dec)
+                        if "fixture" in d_txt:
+                            shared_fixtures.append(node.name)
+                            if "autouse=True" in d_txt.replace(" ", ""):
+                                autouse_fixtures.append(f"{cf.relative_to(repo).as_posix()}::{node.name}")
+        except Exception:
+            continue
+
+    return {
+        "filterwarnings_error": filterwarnings_error,
+        "filterwarnings_sample": filterwarnings_rules[:5],
+        "xfail_strict": xfail_strict,
+        "mypy_configured": mypy_configured,
+        "mypy_untyped_override_count": len(mypy_untyped_modules),
+        "mypy_untyped_sample": mypy_untyped_modules[:6],
+        "autouse_fixtures": sorted(set(autouse_fixtures))[:10],
+        "shared_fixture_sample": sorted(set(shared_fixtures))[:15],
+    }
+
+
+def _profile_file_granularity(repo: Path, rel_path: str, anchors_low: list[str]) -> dict[str, Any] | None:
+    fpath = repo / rel_path
+    if not fpath.is_file():
+        return None
+    try:
+        with tokenize.open(fpath) as stream:
+            src = stream.read()
+        tree = ast.parse(src)
+    except Exception:
+        return None
+
+    src_lines = src.splitlines()
+    methods: list[dict[str, Any]] = []
+    inherited_bases: set[str] = set()
+
+    def visit(body: list[ast.stmt], scope: tuple[str, ...] = (), bases: tuple[str, ...] = ()) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                cls_bases = tuple(
+                    b_str
+                    for b in node.bases
+                    for b_str in [ast.unparse(b).split(".")[-1]]
+                    if b_str and b_str not in {"object", "TestCase"}
+                )
+                for cb in cls_bases:
+                    inherited_bases.add(cb)
+                visit(node.body, (*scope, node.name), cls_bases)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                decs = [ast.unparse(d) for d in node.decorator_list]
+                if not node.name.startswith("test") or any("fixture" in d for d in decs):
+                    continue
+                sym = ".".join((*scope, node.name))
+                asserts = 0
+                raises = 0
+                unconstrained_mock = False
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assert):
+                        asserts += 1
+                    elif isinstance(sub, ast.Call):
+                        fn_s = ast.unparse(sub.func).split(".")[-1]
+                        if fn_s.startswith("assert") or fn_s.startswith("check_"):
+                            asserts += 1
+                        if fn_s in {"raises", "assertRaises", "assertRaisesRegex"}:
+                            raises += 1
+                        if fn_s in {"Mock", "MagicMock", "AsyncMock"}:
+                            kws = {kw.arg for kw in sub.keywords if kw.arg}
+                            if not (kws & {"spec", "spec_set", "autospec"}):
+                                unconstrained_mock = True
+                is_param = any("parametrize" in d for d in decs)
+                param_names = []
+                for d in node.decorator_list:
+                    if isinstance(d, ast.Call) and "parametrize" in ast.unparse(d.func) and d.args:
+                        if isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str):
+                            param_names.append(d.args[0].value)
+                start_ln = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                end_ln = node.end_lineno or node.lineno
+                node_src_low = "\n".join(src_lines[max(0, start_ln - 1) : end_ln]).lower()
+                anchor_hits = sum(1 for a in anchors_low if a and a in (sym.lower() + " " + node_src_low))
+                span = end_ln - start_ln + 1
+                methods.append({
+                    "id": f"{rel_path}::{sym}",
+                    "lines": f"{node.lineno}-{node.end_lineno or node.lineno}",
+                    "span": span,
+                    "is_parametrized": is_param,
+                    "param_names": param_names[:2],
+                    "assertions": asserts,
+                    "raises": raises,
+                    "unconstrained_mock": unconstrained_mock,
+                    "owner_bases": list(bases)[:3],
+                    "anchor_hits": anchor_hits,
+                })
+
+    visit(tree.body)
+    if not methods:
+        return None
+    n_tot = len(methods)
+    n_param = sum(1 for m in methods if m["is_parametrized"])
+    avg_asserts = round(sum(m["assertions"] for m in methods) / n_tot, 2)
+    param_ratio = round(n_param / n_tot, 3)
+
+    if n_tot <= 3:
+        idiom = "MODE_B_SINGLE_ENTRY_FILE"
+    elif param_ratio >= 0.30:
+        idiom = "MODE_B_PARAMETRIZED_TABLE_DRIVEN"
+    elif avg_asserts >= 3.5:
+        idiom = "MODE_B_AGGREGATE_MULTI_ASSERT"
+    else:
+        idiom = "MIXED_CHECK_CANONICAL_OWNER_OR_MODE_C"
+
+    ranked_methods = sorted(
+        methods,
+        key=lambda m: (m["anchor_hits"], int(m["is_parametrized"]), m["assertions"], m["span"]),
+        reverse=True,
+    )
+    top_candidates = [
+        {k: v for k, v in m.items() if k not in {"span", "anchor_hits"} and v not in ([], False)}
+        for m in ranked_methods[:5]
+    ]
+    return {
+        "path": rel_path,
+        "total_tests": n_tot,
+        "parametrized_count": n_param,
+        "avg_assertions": avg_asserts,
+        "in_place_idiom": idiom,
+        "inherited_bases": sorted(inherited_bases)[:5],
+        "top_owner_or_parametrized_methods": top_candidates,
+    }
+
+
+def cmd_repo_constraints(args: argparse.Namespace) -> int:
+    t0 = time.monotonic()
+    repo = Path(args.repository).resolve()
+    if not repo.is_dir():
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"REPOSITORY_NOT_FOUND: {repo}"}, args.max_bytes)
+        return 1
+
+    raw_anchors = [a.strip() for a in (args.anchors or "").split(",") if a.strip()]
+    anchors_low = [a.lower() for a in raw_anchors if len(a) >= 2]
+    dotted_anchors = [a for a in raw_anchors if "." in a and not a.replace(".", "").isdigit()]
+    version_tuples = re.findall(r"\b(\d+)\.(\d+)\b", args.anchors or "")
+
+    gates = _scan_config_and_conftest(repo)
+    all_test_files = iter_test_files(repo)
+
+    explicit_files: list[str] = []
+    if args.paths:
+        explicit_files = iter_test_files(repo, [p.strip() for p in args.paths.split(",") if p.strip()])
+    explicit_set = set(explicit_files)
+
+    marker_hits: list[dict[str, Any]] = []
+    string_or_reflection_hits: list[dict[str, Any]] = []
+    anchor_file_scores: list[tuple[int, str]] = []
+    ast_candidates: list[tuple[tuple[int, int, int, int], str, str]] = []
+
+    marker_tokens = (
+        "xfail",
+        "mark.skip",
+        "pytest.skip",
+        "skiptest",
+        "skipif",
+        "importorskip",
+        "version_info",
+        "str_to_version",
+        "skip_if",
+    )
+    reflect_tokens = ("__dict__", "getmembers(")
+
+    for rel in all_test_files:
+        fpath = repo / rel
+        try:
+            txt = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        txt_low = txt.lower()
+        a_score = sum(1 for a in anchors_low if a in txt_low)
+        if a_score > 0:
+            anchor_file_scores.append((a_score, rel))
+
+        in_explicit = int(rel in explicit_set)
+        ver_hit = int(any((f"{maj}, {mn}" in txt or f"{maj}.{mn}" in txt) for maj, mn in version_tuples))
+        dotted_hit = int(any(da in txt for da in dotted_anchors))
+        reflect_hit = int(any(rt in txt for rt in reflect_tokens))
+        marker_kw_hit = any(mt in txt_low for mt in marker_tokens)
+
+        need_marker_scan = marker_kw_hit and (in_explicit or ver_hit or (not anchors_low and not version_tuples) or a_score > 0)
+        need_reflect_scan = bool(dotted_hit) or (bool(reflect_hit) and (in_explicit or not anchors_low or a_score > 0))
+        if need_marker_scan or need_reflect_scan:
+            ast_candidates.append(((in_explicit, dotted_hit, ver_hit, a_score), rel, txt))
+
+    ast_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], -item[0][3], item[1]))
+
+    for _, rel, txt in ast_candidates[:60]:
+        try:
+            tree = ast.parse(txt)
+        except SyntaxError:
+            continue
+        txt_lines = txt.splitlines()
+
+        def scan_defs(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
+            for node in body:
+                if isinstance(node, ast.ClassDef):
+                    scan_defs(node.body, (*scope, node.name))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if not node.name.startswith("test"):
+                        continue
+                    tid = f"{rel}::{'.'.join((*scope, node.name))}"
+                    decs_str = " | ".join(ast.unparse(d) for d in node.decorator_list)
+                    start_ln = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                    end_ln = node.end_lineno or node.lineno
+                    seg = "\n".join(txt_lines[max(0, start_ln - 1) : end_ln])
+                    seg_low = (decs_str + "\n" + seg).lower()
+
+                    # 1. @xfail / @skip / version guard hits
+                    if any(mt in seg_low for mt in marker_tokens):
+                        matched_anchor = [a for a in raw_anchors if a.lower() in seg_low]
+                        matched_ver = [f"{maj}.{mn}" for (maj, mn) in version_tuples if f"{maj}, {mn}" in seg or f"{maj}.{mn}" in seg]
+                        if matched_anchor or matched_ver or (rel in explicit_set and ("xfail" in decs_str.lower() or "skip" in decs_str.lower())):
+                            marker_hits.append({
+                                "id": tid,
+                                "line": node.lineno,
+                                "matched": (matched_anchor + matched_ver)[:4],
+                                "decorator_or_guard": (decs_str[:140] if decs_str else "inline_version_or_skip_guard"),
+                            })
+
+                    # 2. String-literal dotted module paths & module __dict__ reflection
+                    str_consts = [
+                        sub.value for sub in ast.walk(node)
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                    ]
+                    matched_dotted = [da for da in dotted_anchors if any(da in sc for sc in str_consts)]
+                    has_dict_reflect = "__dict__" in seg or "getmembers(" in seg
+                    if matched_dotted or (has_dict_reflect and (not anchors_low or any(a in seg_low for a in anchors_low))):
+                        string_or_reflection_hits.append({
+                            "id": tid,
+                            "line": node.lineno,
+                            "kind": "STRING_MODULE_PATH" if matched_dotted else "NAMESPACE_DICT_INTROSPECTION",
+                            "detail": matched_dotted[:3] if matched_dotted else ["__dict__/getmembers"],
+                        })
+
+        scan_defs(tree.body)
+
+    target_granularity_files = explicit_files[:8]
+    if not target_granularity_files:
+        anchor_file_scores.sort(key=lambda x: (-x[0], x[1]))
+        target_granularity_files = [rel for _, rel in anchor_file_scores[:6]]
+
+    granularity_profiles = []
+    for rel in target_granularity_files:
+        prof = _profile_file_granularity(repo, rel, anchors_low)
+        if prof is not None:
+            granularity_profiles.append(prof)
+
+    cap = max(MIN_MAX_BYTES, min(args.max_bytes, MAX_BYTES_CEILING))
+    elapsed = round((time.monotonic() - t0) * 1000, 1)
+    tiers = [
+        (6, 4, 10, 10),
+        (5, 3, 8, 8),
+        (4, 3, 5, 5),
+        (3, 2, 4, 4),
+        (2, 2, 3, 3),
+        (1, 2, 2, 2),
+        (1, 1, 1, 1),
+        (0, 0, 1, 1),
+    ]
+    payload: dict[str, Any] = {}
+    for n_gran, n_meth, n_mark, n_coup in tiers:
+        trimmed_gran = []
+        for g in granularity_profiles[:n_gran]:
+            gc = dict(g)
+            gc["top_owner_or_parametrized_methods"] = g["top_owner_or_parametrized_methods"][:n_meth]
+            trimmed_gran.append(gc)
+        payload = {
+            "version": FV_VERSION,
+            "ok": True,
+            "anchors": raw_anchors[:10],
+            "repo_gates": gates,
+            "totals": {
+                "granularity_files": len(granularity_profiles),
+                "marker_guards": len(marker_hits),
+                "indirect_couplings": len(string_or_reflection_hits),
+            },
+            "candidate_file_granularity": trimmed_gran,
+            "marker_and_version_guards": marker_hits[:n_mark],
+            "indirect_couplings": string_or_reflection_hits[:n_coup],
+            "guidance": (
+                "If candidate_file_granularity shows MODE_B_* or parametrized/high-assertion owner methods for your target symbol, "
+                "backward-compatible fixes expand those existing methods IN PLACE (Mode-B) even when Z3 reports NO_UPDATE on old inputs!"
+            ),
+            "elapsed_ms": elapsed,
+        }
+        if _json_bytes(payload) + 64 <= cap:
+            break
+    _emit_simple(payload, cap)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--runtime", default=argparse.SUPPRESS, help="Path to offline fv-runtime site-packages")
@@ -1310,6 +1659,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_z3.add_argument("--limit", type=int, default=None)
     p_z3.add_argument("--timeout", type=int, default=10)
 
+    p_rc = sub.add_parser("repo-constraints", parents=[common])
+    p_rc.add_argument("--repository", required=True)
+    p_rc.add_argument("--anchors", default="", help="Comma-separated target symbols, dotted modules, or version numbers")
+    p_rc.add_argument("--paths", default=None, help="Optional comma-separated candidate test paths or globs")
+
     return parser
 
 
@@ -1326,6 +1680,7 @@ def main() -> int:
         "ast-scope": cmd_ast_scope,
         "mypy-diff": cmd_mypy_diff,
         "z3-verify": cmd_z3_verify,
+        "repo-constraints": cmd_repo_constraints,
     }
     return dispatch[args.command](args)
 

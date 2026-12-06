@@ -35,6 +35,7 @@ import yaml
 
 from .issue_enrichment import load_verified_issue_cache, render_task_markdown
 from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
+from .openspec_v3_overlay import render_openspec_v3_config_yaml, render_v3_prompt_overlay
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -95,7 +96,13 @@ def ti_toolkit_material_prompt() -> str:
     )
 
 
-def build_effective_prompt(*, fv_enabled: bool, with_ti: bool = True) -> str:
+def build_effective_prompt(
+    *,
+    fv_enabled: bool,
+    with_ti: bool = True,
+    spec_version: str = "v2.4",
+    implicit_probe: bool = True,
+) -> str:
     if str(BENCH) not in sys.path:
         sys.path.insert(0, str(BENCH))
     from batch import stages
@@ -103,7 +110,12 @@ def build_effective_prompt(*, fv_enabled: bool, with_ti: bool = True) -> str:
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    base += render_routed_prompt_overlay(fv_tools=fv_enabled)
+    if spec_version == "v3":
+        base += render_v3_prompt_overlay(fv_tools=fv_enabled, implicit_probe=implicit_probe)
+    elif spec_version == "v2.4":
+        base += render_routed_prompt_overlay(fv_tools=fv_enabled)
+    else:
+        raise ValueError(f"Unsupported spec_version: {spec_version}")
     return base
 
 
@@ -461,7 +473,11 @@ def prepare_split_run(
     output_dir: Path,
     with_ti: bool = True,
     fv_gate_policy: str = "stage1-route-gated-v1",
+    spec_version: str = "v2.4",
+    implicit_probe: bool = True,
 ) -> dict[str, Any]:
+    if spec_version not in {"v2.4", "v3"}:
+        raise ValueError(f"Unsupported spec_version: {spec_version}")
     if output_dir.exists():
         raise ValueError(f"Output directory already exists: {output_dir}")
     split_manifest = read_json(data_root / "split-manifest.json")
@@ -514,12 +530,22 @@ def prepare_split_run(
     masked_paths = detect_masked_scrapy_paths()
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
-    cfg_v1_text = render_openspec_config_yaml(fv_tools=False)
-    cfg_fv_text = render_openspec_config_yaml(fv_tools=True)
+    effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
+    if spec_version == "v3":
+        cfg_v1_text = render_openspec_v3_config_yaml(fv_tools=False, implicit_probe=effective_implicit_probe)
+        cfg_fv_text = render_openspec_v3_config_yaml(fv_tools=True, implicit_probe=effective_implicit_probe)
+    else:
+        cfg_v1_text = render_openspec_config_yaml(fv_tools=False)
+        cfg_fv_text = render_openspec_config_yaml(fv_tools=True)
+    assert len(cfg_v1_text.encode("utf-8")) <= 9200, "openspec-config-v1.yaml exceeded 9,200 B cap"
     assert len(cfg_fv_text.encode("utf-8")) <= 9200, "openspec-config-fv.yaml exceeded 9,200 B cap"
 
-    prompt_v1_text = build_effective_prompt(fv_enabled=False, with_ti=with_ti)
-    prompt_fv_text = build_effective_prompt(fv_enabled=True, with_ti=with_ti)
+    prompt_v1_text = build_effective_prompt(
+        fv_enabled=False, with_ti=with_ti, spec_version=spec_version, implicit_probe=effective_implicit_probe
+    )
+    prompt_fv_text = build_effective_prompt(
+        fv_enabled=True, with_ti=with_ti, spec_version=spec_version, implicit_probe=effective_implicit_probe
+    )
 
     (exec_root / "prompts").mkdir(parents=True)
     (exec_root / "prompts/prompt-v1.txt").write_text(prompt_v1_text, encoding="utf-8")
@@ -537,7 +563,7 @@ def prepare_split_run(
         pr_id = int(row["pr_id"])
         base_sha = row["base_sha"]
 
-        if row.get("v24_status") == "REUSE_SEALED_V24":
+        if spec_version == "v2.4" and row.get("v24_status") == "REUSE_SEALED_V24":
             reused_targets.append({
                 "task_id": tid,
                 "repo": repo,
@@ -561,6 +587,7 @@ def prepare_split_run(
         )
         route = rendered["readiness_score"]["stage1_route"]
         fv_enabled = (route != "1B_SHORT_ANCHORED") if fv_gate_policy == "stage1-route-gated-v1" else True
+        mount_fv_tools = bool(fv_enabled or effective_implicit_probe)
 
         t_dir = output_dir / "tasks" / tid
         ws_dir = t_dir / "workspace"
@@ -600,6 +627,7 @@ def prepare_split_run(
             "base_sha": base_sha,
             "stage1_route": route,
             "fv_enabled": fv_enabled,
+            "mount_fv_tools": mount_fv_tools,
             "task_dir": str(t_dir),
             "task_md_sha256": sha256_file(task_md_path),
             "prompt_sha256": sha256_file(prompt_path),
@@ -609,8 +637,19 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
+    version_tag = (
+        "openspec-routed-v2.4-multirepo-250k"
+        if spec_version == "v2.4"
+        else (
+            "openspec-routed-v3-full-multirepo-250k"
+            if effective_implicit_probe
+            else "openspec-routed-v3-norm-only-multirepo-250k"
+        )
+    )
     plan = {
-        "version": "openspec-routed-v2.4-multirepo-250k",
+        "version": version_tag,
+        "spec_version": spec_version,
+        "implicit_probe": effective_implicit_probe,
         "created_at": now_utc(),
         "split": split_name,
         "with_ti": with_ti,
@@ -679,7 +718,7 @@ try:
     r1 = subprocess.run(["/bin/bash", "-lc", f"openspec new change {cname}"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
     r2 = subprocess.run(["/bin/bash", "-lc", f"openspec instructions proposal --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
     inst = json.loads(r2.stdout)
-    assert "Stage 1: Requirement Completeness Route" in inst["context"]
+    assert ("Stage 1: Requirement Completeness Route" in inst["context"]) or ("Stage-1 Completeness Route" in inst["context"])
 finally:
     if cdir.exists():
         import shutil
@@ -702,15 +741,19 @@ val = contract.validate({"candidates": [{"path": t_path, "symbols": [t_sym], "re
 assert val["structure_valid"] is True and val["identity_valid"] is True, f"contract.validate failed on {first_id}: {val}"
 
 fv_expect = os.environ.get("EXPECT_FV") == "1"
+rc_expect = os.environ.get("EXPECT_REPO_CONSTRAINTS") == "1"
 if fv_expect:
     fv1 = subprocess.run(["python3", "/run/fv-tools/fv.py", "selftest"], cwd="/workspace", capture_output=True, text=True, check=True)
     assert json.loads(fv1.stdout)["ok"] is True
     fv2 = subprocess.run(["python3", "/run/fv-tools/fv.py", "ast-scope", "--repository", "/workspace", "--paths", t_path, "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
     assert json.loads(fv2.stdout)["summary"]["scoped_tests"] > 0
+    if rc_expect:
+        fv3 = subprocess.run(["python3", "/run/fv-tools/fv.py", "repo-constraints", "--repository", "/workspace", "--anchors", "test", "--paths", t_path, "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
+        assert json.loads(fv3.stdout)["ok"] is True
 else:
     assert not pathlib.Path("/run/fv-tools").exists()
 
-print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect}))
+print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect}))
 '''
 
 
@@ -729,6 +772,7 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
     for idx, (repo, t) in enumerate(sorted(by_repo.items()), 1):
         t_dir = Path(t["task_dir"])
         proj = f"probe-{t['task_id'].replace('_', '-')[:40]}"
+        mount_fv = bool(t.get("mount_fv_tools", t["fv_enabled"]))
         compose_doc = render_task_compose(
             project_name=proj,
             task_id=t["task_id"],
@@ -738,8 +782,8 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
             output_dir=t_dir / "output",
             runtime_dir=exec_root / "runtime",
             public_detect_dir=exec_root / "public_detect",
-            fv_tools_dir=(exec_root / "public_fv") if t["fv_enabled"] else None,
-            fv_runtime_dir=FV_RUNTIME_DIR if t["fv_enabled"] else None,
+            fv_tools_dir=(exec_root / "public_fv") if mount_fv else None,
+            fv_runtime_dir=FV_RUNTIME_DIR if mount_fv else None,
             seccomp_path=exec_root / "security/seccomp.json",
             haproxy_cfg_path=exec_root / "security/haproxy.cfg",
             entrypoint_path=exec_root / "security/sdd-stage-entrypoint",
@@ -755,7 +799,10 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
         agent_svc["network_mode"] = "none"
         agent_svc["environment"]["EXPECTED_MASKED_PATHS"] = json.dumps(plan["masked_site_packages"])
         agent_svc["environment"]["EXPECTED_REPO"] = repo
-        agent_svc["environment"]["EXPECT_FV"] = "1" if t["fv_enabled"] else "0"
+        agent_svc["environment"]["EXPECT_FV"] = "1" if mount_fv else "0"
+        agent_svc["environment"]["EXPECT_REPO_CONSTRAINTS"] = (
+            "1" if (plan.get("spec_version") == "v3" and plan.get("implicit_probe")) else "0"
+        )
         compose_doc["services"].pop("openspec-detect-proxy", None)
         compose_doc.pop("networks", None)
 
@@ -893,7 +940,7 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                 return tid, "ABORTED_API_REFUSAL"
             # Clean any partial unsealed remnants if resuming after an external host/daemon restart
             for stale_child in (t_dir / "planning-artifacts").iterdir():
-                if stale_child.name == "archive":
+                if stale_child.name == "archive" or (t.get("preserve_seeded_planning") and stale_child.name == "s-star-spec"):
                     continue
                 if stale_child.is_dir():
                     shutil.rmtree(stale_child, ignore_errors=True)
@@ -904,6 +951,7 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
             with db_lock, sqlite3.connect(db_path) as db:
                 db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)",
                            (tid, "RUNNING", json.dumps({"started_at": now_utc()})))
+            mount_fv = bool(t.get("mount_fv_tools", t["fv_enabled"]))
             compose_doc = render_task_compose(
                 project_name=proj,
                 task_id=tid,
@@ -913,8 +961,8 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                 output_dir=t_dir / "output",
                 runtime_dir=exec_root / "runtime",
                 public_detect_dir=exec_root / "public_detect",
-                fv_tools_dir=(exec_root / "public_fv") if t["fv_enabled"] else None,
-                fv_runtime_dir=FV_RUNTIME_DIR if t["fv_enabled"] else None,
+                fv_tools_dir=(exec_root / "public_fv") if mount_fv else None,
+                fv_runtime_dir=FV_RUNTIME_DIR if mount_fv else None,
                 seccomp_path=exec_root / "security/seccomp.json",
                 haproxy_cfg_path=exec_root / "security/haproxy.cfg",
                 entrypoint_path=exec_root / "security/sdd-stage-entrypoint",
@@ -995,6 +1043,159 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
     return summary
 
 
+def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
+    """Gold-blind aggregate evaluation for grey-box Dev validation & blind Test reporting.
+
+    Strictly forbids emitting per-PR Gold test cases, per-PR TP/FP/FN identities, or diffs.
+    """
+    plan = read_json(output_dir / "plan.json")
+    labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
+    host_labels = labels_doc.get("labels", labels_doc)
+
+    sealed_count = 0
+    failed_count = 0
+    positive_tasks = 0
+    empty_pred_count = 0
+    macro_p_list: list[float] = []
+    macro_r_list: list[float] = []
+    macro_f1_list: list[float] = []
+    tp_sum = fp_sum = fn_sum = 0
+    by_route: dict[str, dict[str, Any]] = defaultdict(lambda: {"n": 0, "empty": 0, "p": [], "r": [], "f1": []})
+    by_repo: dict[str, list[float]] = defaultdict(list)
+
+    tok_totals: list[int] = []
+    pred_sizes: list[int] = []
+    rc_calls = z3_calls = mypy_calls = 0
+
+    for t in plan["targets"]:
+        tid = t["task_id"]
+        repo = t["repo"]
+        route = t["stage1_route"]
+        t_dir = Path(t["task_dir"])
+        seal_file = t_dir / "seal.json"
+        state = read_json(seal_file)["state"] if seal_file.is_file() else "MISSING"
+        if state == "DETECT_SEALED":
+            sealed_count += 1
+        else:
+            failed_count += 1
+
+        draft_file = t_dir / "planning-artifacts/detection-draft.json"
+        pred_set: set[str] = set()
+        if state == "DETECT_SEALED" and draft_file.is_file():
+            dd = read_json(draft_file)
+            for c in dd.get("candidates") or []:
+                p_rel = c.get("path", "")
+                for sym in c.get("symbols") or []:
+                    if p_rel and sym:
+                        pred_set.add(f"{p_rel}::{sym}")
+        pred_sizes.append(len(pred_set))
+
+        gold_set = set(host_labels[tid]["gold_testcases"])
+        tp = len(pred_set & gold_set)
+        fp = len(pred_set - gold_set)
+        fn = len(gold_set - pred_set)
+        tp_sum += tp
+        fp_sum += fp
+        fn_sum += fn
+
+        if gold_set:
+            positive_tasks += 1
+            is_empty = len(pred_set) == 0
+            if is_empty:
+                empty_pred_count += 1
+            p_val = tp / len(pred_set) if pred_set else 0.0
+            r_val = tp / len(gold_set)
+            f1_val = (2 * p_val * r_val / (p_val + r_val)) if (p_val + r_val) > 0 else 0.0
+            macro_p_list.append(p_val)
+            macro_r_list.append(r_val)
+            macro_f1_list.append(f1_val)
+            by_route[route]["n"] += 1
+            by_route[route]["empty"] += int(is_empty)
+            by_route[route]["p"].append(p_val)
+            by_route[route]["r"].append(r_val)
+            by_route[route]["f1"].append(f1_val)
+            by_repo[repo].append(f1_val)
+
+        usage_file = t_dir / "output/token-usage.json"
+        if usage_file.is_file():
+            ud = read_json(usage_file)
+            if isinstance(ud.get("total_tokens"), int):
+                tok_totals.append(ud["total_tokens"])
+        jsonl_file = t_dir / "output/agent.jsonl"
+        if jsonl_file.is_file():
+            jtxt = jsonl_file.read_text(encoding="utf-8", errors="ignore")
+            cmd_chunks = [
+                ln for ln in jtxt.splitlines()
+                if '"command_execution"' in ln or '"command":' in ln
+            ]
+            cmd_blob = "\n".join(cmd_chunks) if cmd_chunks else jtxt
+            if "repo-constraints" in cmd_blob:
+                rc_calls += 1
+            if "z3-verify" in cmd_blob:
+                z3_calls += 1
+            if "mypy-diff" in cmd_blob:
+                mypy_calls += 1
+
+    micro_p = tp_sum / (tp_sum + fp_sum) if (tp_sum + fp_sum) > 0 else 0.0
+    micro_r = tp_sum / (tp_sum + fn_sum) if (tp_sum + fn_sum) > 0 else 0.0
+    micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)) if (micro_p + micro_r) > 0 else 0.0
+    tok_sorted = sorted(tok_totals)
+    med_tok = tok_sorted[len(tok_sorted) // 2] if tok_sorted else 0
+
+    summary = {
+        "schema": "gold-blind-aggregate-metrics-v1",
+        "evaluated_at": now_utc(),
+        "version": plan.get("version"),
+        "spec_version": plan.get("spec_version", "v2.4"),
+        "implicit_probe": bool(plan.get("implicit_probe", False)),
+        "split": plan.get("split"),
+        "active_total": len(plan["targets"]),
+        "sealed_count": sealed_count,
+        "failed_count": failed_count,
+        "positive_tasks": positive_tasks,
+        "empty_prediction_count": empty_pred_count,
+        "empty_prediction_rate": round(empty_pred_count / positive_tasks, 4) if positive_tasks else 0.0,
+        "macro_positive": {
+            "precision": round(sum(macro_p_list) / len(macro_p_list), 4) if macro_p_list else 0.0,
+            "recall": round(sum(macro_r_list) / len(macro_r_list), 4) if macro_r_list else 0.0,
+            "f1": round(sum(macro_f1_list) / len(macro_f1_list), 4) if macro_f1_list else 0.0,
+        },
+        "micro_all": {
+            "tp": tp_sum,
+            "fp": fp_sum,
+            "fn": fn_sum,
+            "precision": round(micro_p, 4),
+            "recall": round(micro_r, 4),
+            "f1": round(micro_f1, 4),
+        },
+        "by_stage1_route": {
+            rt: {
+                "n": d["n"],
+                "empty": d["empty"],
+                "macro_precision": round(sum(d["p"]) / len(d["p"]), 4) if d["p"] else 0.0,
+                "macro_recall": round(sum(d["r"]) / len(d["r"]), 4) if d["r"] else 0.0,
+                "macro_f1": round(sum(d["f1"]) / len(d["f1"]), 4) if d["f1"] else 0.0,
+            }
+            for rt, d in sorted(by_route.items())
+        },
+        "by_repo_macro_f1": {
+            rp: {"n": len(vals), "macro_f1": round(sum(vals) / len(vals), 4)}
+            for rp, vals in sorted(by_repo.items())
+        },
+        "telemetry": {
+            "median_total_tokens": med_tok,
+            "max_total_tokens": max(tok_sorted) if tok_sorted else 0,
+            "over_200k_count": sum(1 for x in tok_sorted if x >= 200_000),
+            "avg_predicted_tests_per_task": round(sum(pred_sizes) / len(pred_sizes), 2) if pred_sizes else 0.0,
+            "repo_constraints_called_tasks": rc_calls,
+            "z3_called_tasks": z3_calls,
+            "mypy_called_tasks": mypy_calls,
+        },
+    }
+    write_json(output_dir / "aggregate-metrics.json", summary)
+    return summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -1004,6 +1205,9 @@ def main() -> int:
     p_prep.add_argument("--split", required=True, choices=("train", "dev", "id_test", "ood_test"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3"))
+    p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
+    p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
 
     p_probe = sub.add_parser("probe")
     p_probe.add_argument("--output", type=Path, required=True)
@@ -1017,6 +1221,10 @@ def main() -> int:
     p_run.add_argument("--authorize-live-models", action="store_true")
     p_run.add_argument("--max-parallel", type=int, default=3)
 
+    p_eval = sub.add_parser("evaluate-aggregate")
+    p_eval.add_argument("--data-root", type=Path, required=True)
+    p_eval.add_argument("--output", type=Path, required=True)
+
     args = parser.parse_args()
     if args.action == "prepare":
         res = prepare_split_run(
@@ -1024,8 +1232,15 @@ def main() -> int:
             split_name=args.split,
             output_dir=args.output,
             with_ti=not args.no_ti,
+            spec_version=args.spec_version,
+            implicit_probe=args.implicit_probe,
         )
-        print(json.dumps({"status": "PREPARED", "pending_runs": res["pending_run_count"], "reused": res["reused_sealed_count"]}))
+        print(json.dumps({
+            "status": "PREPARED",
+            "version": res["version"],
+            "pending_runs": res["pending_run_count"],
+            "reused": res["reused_sealed_count"],
+        }))
         return 0
     if args.action == "probe":
         res = run_offline_probes(args.output)
@@ -1038,6 +1253,10 @@ def main() -> int:
     if args.action == "run":
         res = run_authorized_targets(args.output, authorize_live=args.authorize_live_models, max_parallel=args.max_parallel)
         print(json.dumps(res))
+        return 0
+    if args.action == "evaluate-aggregate":
+        res = evaluate_aggregate(data_root=args.data_root, output_dir=args.output)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     return 2
 
