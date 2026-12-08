@@ -926,7 +926,7 @@ def run_subrun_suite(*, suite_root: Path, authorize_live: bool, max_parallel: in
         if not (auth_file.is_file() and read_json(auth_file).get("formal_execution_authorized") is True):
             authorize_output(sdir, note="Authorized explicitly by user for V4 Flagship evaluation")
         print(f"[run] Executing {sr['key']} ({sr['target_count']} targets, max_parallel={max_parallel}) ...", flush=True)
-        comp = run_authorized_targets(sdir, max_parallel=max_parallel)
+        comp = run_authorized_targets(sdir, authorize_live=authorize_live, max_parallel=max_parallel)
         results.append({"key": sr["key"], **comp})
     out = {"status": "COMPLETE", "finished_at": now_utc(), "subruns": results}
     write_json(suite_root / "suite-completion.json", out)
@@ -935,9 +935,9 @@ def run_subrun_suite(*, suite_root: Path, authorize_live: bool, max_parallel: in
 
 def evaluate_dev_suite(*, data_root: Path, suite_root: Path) -> dict[str, Any]:
     """Gold-blind aggregate evaluation on Full Dev (33 Active + 30 Negative = 63 PRs)."""
-    active_v24 = evaluate_aggregate(data_root=data_root, output_dir=DEV33_V24_SEALED, blind_summary_only=True)
-    active_v3 = evaluate_aggregate(data_root=data_root, output_dir=DEV33_V3_SEALED, blind_summary_only=True)
-    active_v4 = evaluate_aggregate(data_root=data_root, output_dir=suite_root / "dev_active__v4_full", blind_summary_only=True)
+    active_v24 = evaluate_aggregate(data_root=data_root, output_dir=DEV33_V24_SEALED)
+    active_v3 = evaluate_aggregate(data_root=data_root, output_dir=DEV33_V3_SEALED)
+    active_v4 = evaluate_aggregate(data_root=data_root, output_dir=suite_root / "dev_active__v4_full")
     neg_v24 = evaluate_negative_and_placement(data_root=data_root, output_dir=suite_root / "dev_negative__v2_4", blind_summary_only=True)
     neg_v4 = evaluate_negative_and_placement(data_root=data_root, output_dir=suite_root / "dev_negative__v4_full", blind_summary_only=True)
     summary = {
@@ -1003,7 +1003,7 @@ def evaluate_e1_e2_suite(*, data_root: Path, suite_root: Path, m6_sealed_root: P
     per_split_group_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
     per_split_group_agg: dict[tuple[str, str], dict[str, Any]] = {}
     for (sp, grp), sdir in e1_dirs.items():
-        agg = evaluate_aggregate(data_root=data_root, output_dir=sdir, blind_summary_only=False)
+        agg = evaluate_aggregate(data_root=data_root, output_dir=sdir)
         rows = _load_per_task_rows(sdir, host_labels)
         per_split_group_agg[(sp, grp)] = agg
         per_split_group_rows[(sp, grp)] = rows
