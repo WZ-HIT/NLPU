@@ -377,7 +377,7 @@ def _checkpoint(
     return value
 
 
-def _codex_catalog_override(method: str, stage: str, runtime: Path, public_runtime: Path | None = None) -> str:
+def _codex_catalog_override(method: str, stage: str, runtime: Path, public_runtime: Path | None = None, usage_path: str | None = None) -> str:
     """Render the per-attempt Codex mountpoint and audited model catalog."""
     public = (
         f"      - type: bind\n        source: {public_runtime}\n"
@@ -390,6 +390,8 @@ def _codex_catalog_override(method: str, stage: str, runtime: Path, public_runti
         "      PATH: /opt/sdd-tools/bin:/opt/agent/bwrap/bin:/opt/agent/bin:/opt/agent/node/bin:/usr/local/bin:/usr/bin:/bin\n"
         '      SDD_DETECT_DEADLINE_EPOCH: "${SDD_DETECT_DEADLINE_EPOCH:-0}"\n'
     ) if public_runtime is not None else ""
+    if usage_path is not None:
+        environment += '      SDD_TI_USAGE_DIRECTORY: '+json.dumps(usage_path)+'\n'
     return (
         f"services:\n  {method}-{stage}-agent:\n"
         + environment +
@@ -403,12 +405,16 @@ def _codex_catalog_override(method: str, stage: str, runtime: Path, public_runti
     )
 
 
-def _formal_launch(public_environment: bool = True) -> str:
+def _formal_launch(public_environment: bool = True, usage: bool = False, g_iteration: bool = False) -> str:
     """Pinned launcher with explicit public child environment overrides."""
     child_environment = (
         "-c 'shell_environment_policy.set.BASH_ENV=\"/run/sdd-public/shell-env.sh\"' "
         '-c "shell_environment_policy.set.SDD_DETECT_DEADLINE_EPOCH=\\\"$SDD_DETECT_DEADLINE_EPOCH\\\"" '
     ) if public_environment else ""
+    if usage:
+        child_environment += '-c "shell_environment_policy.set.SDD_TI_USAGE_DIRECTORY=\\\"$SDD_TI_USAGE_DIRECTORY\\\"" '
+    if g_iteration:
+        child_environment += "-c 'features.rollout_budget.reminder_at_remaining_tokens=[10000]' "
     return (
         "set -eu; "
         "export CODEX_HOME=/run/sdd-home/.codex-run; "
@@ -439,6 +445,24 @@ def _run_compose_agent(
     if catalog.is_symlink() or not catalog.is_file():
         raise BatchError("MODEL_CATALOG_MISSING", "Pinned model catalog is missing", path=str(catalog))
     public_snapshot = None
+    usage_module = usage_directory = usage_path = None
+    g_enabled = False
+    material_path = task_root/'runs'/method/'detect/workspace/test-intentions/manifest.json'
+    if stage == 'detect' and material_path.is_file():
+        material = json.loads(material_path.read_text())
+        g_enabled = material.get('representation_format') == 'g-menu-iteration-v1'
+        if (material.get('representation_format')=='static-ti-reading-v1'
+                and material.get('reading_mode')=='paged' and material.get('page2_usage',{}).get('enabled')):
+            import importlib.util
+            helper = material_path.parent/'ti_usage.py'
+            spec = importlib.util.spec_from_file_location('_frozen_ti_usage',helper)
+            usage_module = importlib.util.module_from_spec(spec); spec.loader.exec_module(usage_module)
+            usage_directory = task_root/'runs'/method/'detect/planning-artifacts/.ti-usage'/run_id
+            try:
+                usage_module.initialize(usage_directory,{'group':'E','task_id':task_root.name,'method':method,'run_id':run_id})
+            except OSError as error:
+                write_json(output/'ti-page2-usage.json',{'status':'MISSING','page2_expansions':None,'reason':str(error)})
+            usage_path = METHODS[method]['planning_mount_path']+'/.ti-usage/'+run_id
     if stage == "detect":
         # A private host snapshot prevents later edits from changing an active run.
         public_source = bench / 'batch/public_detect'
@@ -449,6 +473,9 @@ def _run_compose_agent(
             raise BatchError('PUBLIC_RUNTIME_EXISTS', 'Refusing to replace a runtime snapshot')
         public_snapshot.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(public_source, public_snapshot, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        publication_context = output / 'publication-context.json'
+        if publication_context.is_file():
+            shutil.copyfile(publication_context, public_snapshot / 'publication-context.json')
         _make_read_only(public_snapshot)
         public_files, public_sha = _file_manifest(public_snapshot)
         from .public_detect.contract import version as contract_version
@@ -459,7 +486,7 @@ def _run_compose_agent(
         env = dict(env, SDD_DETECT_DEADLINE_EPOCH=str(int(time.time()) + 2700))
     catalog_override = output / "codex-catalog.override.yaml"
     catalog_override.write_text(
-        _codex_catalog_override(method, stage, runtime, public_snapshot),
+        _codex_catalog_override(method, stage, runtime, public_snapshot, usage_path),
         encoding="utf-8",
     )
     compose_files += ["-f", str(catalog_override)]
@@ -477,28 +504,77 @@ def _run_compose_agent(
     rendered_sha = sha256_file(rendered_path)
     subprocess.run(base + ["up", "-d", "--wait", "--wait-timeout", "120", proxy], cwd=task_root, env=env, check=True)
     try:
-        launch = _formal_launch(public_environment=stage == 'detect')
-        result = subprocess.run(
-            base + ["run", "--no-deps", agent, "/bin/sh", "-c", launch],
-            cwd=task_root, env=env, input=prompt, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+        launch = _formal_launch(public_environment=stage == 'detect', usage=usage_path is not None, g_iteration=g_enabled)
+        published_delivery = stage == 'detect' and (output / 'publication-context.json').is_file()
+        timed_out = False
+        try:
+            result = subprocess.run(
+                base + ["run", "--no-deps", agent, "/bin/sh", "-c", launch],
+                cwd=task_root, env=env, input=prompt, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                **({'timeout': 2820} if published_delivery else {}),
+            )
+        except subprocess.TimeoutExpired as error:
+            if not published_delivery:
+                raise
+            timed_out = True
+            def decoded(value):
+                return value.decode('utf-8', errors='replace') if isinstance(value, bytes) else value or ''
+            result = subprocess.CompletedProcess(error.cmd, 124, decoded(error.stdout), decoded(error.stderr))
         (output / "agent.jsonl").write_text(result.stdout, encoding="utf-8")
         (output / "agent.stderr.log").write_text(result.stderr, encoding="utf-8")
         from .token_usage import record_usage
         record_usage(output / "agent.jsonl", exit_code=result.returncode)
         if public_snapshot is not None and _file_manifest(public_snapshot)[1] != public_sha:
             raise BatchError('PUBLIC_RUNTIME_CHANGED', 'Public runtime snapshot changed during execution')
-        if result.returncode:
+        from .public_detect.iteration import budget_exhausted
+        if published_delivery:
+            write_json(output / 'agent-process.json', {
+                'returncode': result.returncode, 'timed_out': timed_out or result.returncode == 124,
+                'rollout_exhausted': budget_exhausted(output / 'agent.jsonl'),
+                'turn_completed': _agent_turn_completed(output / 'agent.jsonl'),
+                'acceptance_policy': 'published-result-v1',
+            })
+        if g_enabled:
+            write_json(output/'g-process.json',{'returncode':result.returncode,'rollout_exhausted':budget_exhausted(output/'agent.jsonl')})
+        if result.returncode and not published_delivery and not (g_enabled and budget_exhausted(output/'agent.jsonl')):
             raise BatchError("AGENT_RUN_FAILED", "Formal Agent process failed", returncode=result.returncode)
         return hashlib.sha256(result.stdout.encode()).hexdigest(), rendered_sha
     finally:
-        subprocess.run(base + ["down", "-v", "--remove-orphans"], cwd=task_root, env=env, check=False)
+        cleanup = subprocess.run(base + ["down", "-v", "--remove-orphans"], cwd=task_root, env=env, check=False)
+        if (output / 'publication-context.json').is_file():
+            write_json(output / 'agent-cleanup.json', {
+                'returncode': cleanup.returncode, 'stopped': cleanup.returncode == 0,
+                'context_sha256': canonical_sha256(json.loads((output / 'publication-context.json').read_text())),
+            })
+            if cleanup.returncode:
+                raise BatchError('AGENT_CLEANUP_FAILED', 'Cannot seal while Agent shutdown is unconfirmed', returncode=cleanup.returncode)
+        if usage_module is not None:
+            try:
+                measured = usage_module.summary(usage_directory)
+                log = output/'agent.jsonl'
+                if log.exists():
+                    text = log.read_text()
+                    if 'ti_page2_usage' in text and 'UNRECORDED' in text:
+                        measured.update(status='PARTIAL',reader_reported_missing=True)
+                write_json(output/'ti-page2-usage.json',measured)
+            except (OSError,ValueError) as error:
+                write_json(output/'ti-page2-usage.json',{'status':'MISSING','page2_expansions':None,'reason':str(error)})
 
 
 def detect_prompt(method: str, protocol: str) -> str:
     """Gold-free shared execution contract; keeps all existing SDD phases."""
     planning = METHODS[method]['planning_mount_path']
     phases = ', '.join(METHODS[method]['detect_phases'])
+    publication_rule = (
+        'A successful PUBLISHED response commits the final result permanently. After publication, '
+        'do not revise the draft or publish another list; end the session immediately. '
+        'No additional final answer or repeated validation is needed. '
+    )
+    if protocol == 'testcase-v1':
+        publication_rule += (
+            'The host accepts a valid publication even if the process subsequently exhausts its budget '
+            'or exits abnormally. '
+        )
     prompt = (
         f'Perform only the {method} Detect planning phases ({phases}). Read /task-input/task.md. '
         'Do not run tests and do not modify project code or tests. '
@@ -519,6 +595,7 @@ def detect_prompt(method: str, protocol: str) -> str:
         '[--pending QUESTION] reading JSON from stdin; this saves progress outside the formal output. '
         f'After resolving pending items, use finalize --directory {planning} --repository /workspace '
         f'--protocol {protocol} on the same script, which atomically writes and validates the final draft. '
+        f'{publication_rule}'
         'Do not freeze candidates merely to finish early. Complete required SDD planning artifacts. '
         'Reserve the last 180 seconds and act on native rollout-budget reminders to finish necessary '
         'planning, minimal validation and termination. status reports remaining wall time; token '
@@ -553,7 +630,7 @@ def detect_prompt(method: str, protocol: str) -> str:
     return prompt
 
 
-def matched_material_prompt(group: str) -> str:
+def matched_material_prompt(group: str, investigation_version: int = 1) -> str:
     """Only available material differs; judgment/output rules stay in detect_prompt."""
     if group not in {'B', 'C', 'D'}:
         raise ValueError('Unknown matched material group')
@@ -589,6 +666,27 @@ def matched_material_prompt(group: str) -> str:
             'evidence is unknown, not irrelevance. Static relations/neighbors stay static. '
             'Runtime observations cover test bodies only, not fixture/setup/teardown, scenario '
             'attribution, assertion dependence or proof that edits are required. '
+        )
+    if investigation_version not in (1, 2):
+        raise ValueError('Unknown investigation version')
+    if investigation_version == 2:
+        material += (
+            ' Investigation v2: classify the task as annotation, naming, construction, behavior, mixed or unknown. '
+            'Record task requirement, explicit source scope and static enumeration/skip reason with '
+            '/run/sdd-public/investigation.py record --directory PLAN (JSON on stdin; see TI README examples). '
+            'For annotation/naming/construction maintenance, first enumerate ALL base methods in the '
+            'explicit task scope with scope --kind KIND --path PATTERN, including methods lacking matching syntax; '
+            'inspect sensitive/point/maintenance and source before judging local edits. Dynamic relations supplement this scope. '
+            'PLAN is your existing method planning directory used by decisions.py and contract.py. '
+            'Every TI command must begin python3 test-intentions/read.py --audit-directory PLAN COMMAND. '
+            'Receipts retain time, output hash, IDs and continuation. Record why shared is triggered or skipped '
+            'for each selected/pending investigated method in D. Compact shared lists need --with for bilateral paths; '
+            'trace puts direct edges/key paths first. Record continue/stop reasons for paged shared/scope queries; '
+            'continue requires the actual next page. Record checked/deferred for each displayed shared neighbor; '
+            'checked needs a method-specific decisions.py entry with source_expanded evidence, and deferred '
+            'cannot be selected. Do not automatically select neighbors or equate maintenance membership with edits. '
+            'Run investigation.py check --directory PLAN --group '+group+' before finalization; v2 finalization '
+            'and host sealing require a complete audit. The prediction schema and method-level judgment stay unchanged. '
         )
     return material
 
@@ -634,14 +732,52 @@ def detect_targets(
         verify_trace_workspace(task_root, detect_workspace, task['baseline']['base_sha'])
     workspace_before = _workspace_snapshot(detect_workspace)
     planning_source = task_root / "runs" / method / "detect/planning-artifacts"
+    g_context = None
+    g_material = detect_workspace/'test-intentions'
+    if (g_material/'manifest.json').is_file() and json.loads((g_material/'manifest.json').read_text()).get('representation_format') == 'g-menu-iteration-v1':
+        from .public_detect import iteration
+        if localization_protocol != 'testcase-v1':
+            raise BatchError('G_PROTOCOL_REQUIRED','G requires testcase-v1')
+        g_context = iteration.make_context(g_material,task['task_id'],method,run_id,
+                                           canonical_sha256(workspace_before),sha256_file(task_root/'experiment-inputs/task.md'))
+        iteration.initialize(planning_source,g_context)
+    publication_context = None
+    context_path = execution / 'publication-context.json'
+    if localization_protocol == 'testcase-v1' and g_context is None:
+        task_input = task_root / 'experiment-inputs/task.md'
+        expected_context = {
+            'task_id': task['task_id'], 'method': method, 'base_sha': base,
+            'run_id': run_id, 'attempt': execution.relative_to(expected_parent.resolve()).as_posix(),
+            'localization_protocol': localization_protocol, 'task_manifest_sha256': task_sha,
+            'task_input_sha256': sha256_file(task_input) if task_input.is_file() else None,
+            'workspace_sha256': canonical_sha256(workspace_before),
+        }
+        if recover_existing:
+            if context_path.exists():
+                if context_path.is_symlink() or json.loads(context_path.read_text()) != expected_context:
+                    raise BatchError('PUBLICATION_CONTEXT_MISMATCH', 'Recovery publication belongs to different inputs')
+                publication_context = expected_context
+        else:
+            publication_context = expected_context
+            write_json(context_path, publication_context, refuse_overwrite=True)
     if recover_existing:
         agent_log = execution / "agent.jsonl"
         rendered_path = execution / "rendered-compose.yaml"
-        if not _agent_turn_completed(agent_log) or rendered_path.is_symlink() or not rendered_path.is_file():
+        g_budget = g_context is not None and iteration.budget_exhausted(agent_log)
+        if not (_agent_turn_completed(agent_log) or g_budget or publication_context is not None) or rendered_path.is_symlink() or not rendered_path.is_file() or not agent_log.is_file() or agent_log.is_symlink():
             raise BatchError(
                 "DETECT_RECOVERY_NOT_ELIGIBLE",
-                "Recovery requires an existing completed Agent session and rendered Compose evidence",
+                "Recovery requires session evidence and either a completed turn or committed delivery",
             )
+        if publication_context is not None:
+            cleanup_path = execution / 'agent-cleanup.json'
+            try:
+                cleanup = json.loads(cleanup_path.read_text())
+                stopped = not cleanup_path.is_symlink() and cleanup.get('stopped') is True and cleanup.get('returncode') == 0 and cleanup.get('context_sha256') == canonical_sha256(publication_context)
+            except (OSError, ValueError, AttributeError):
+                stopped = False
+            if not stopped:
+                raise BatchError('AGENT_CLEANUP_FAILED', 'Recovery requires confirmed Agent shutdown for this attempt')
         _verify_initial_detect_workspace(task_root, method, detect_workspace)
         session_sha, rendered_sha = sha256_file(agent_log), sha256_file(rendered_path)
     else:
@@ -670,8 +806,15 @@ def detect_targets(
             verify_bundle(bundle_manifest, task['baseline']['base_sha'])
             bundle_metadata = json.loads(bundle_manifest.read_text())
             representation_format = bundle_metadata.get('representation_format')
-            if representation_format in {'matched-intention-v1', 'dynamic-intention-v1'}:
-                prompt += matched_material_prompt(bundle_metadata.get('material_group'))
+            if representation_format == 'g-menu-iteration-v1':
+                from .g_iteration import prompt as g_prompt
+                prompt = g_prompt(method,METHODS[method]['planning_mount_path'],', '.join(METHODS[method]['detect_phases']))
+            elif representation_format == 'static-ti-reading-v1':
+                from .test_intention import static_ti_material_prompt
+                prompt += static_ti_material_prompt(bundle_metadata.get('reading_mode'))
+            elif representation_format in {'matched-intention-v1', 'dynamic-intention-v1', 'matched-intention-v2', 'dynamic-intention-v2'}:
+                prompt += matched_material_prompt(bundle_metadata.get('material_group'),
+                                                  2 if representation_format.endswith('-v2') else 1)
             elif representation_format in {'compact-intention-v3','compact-intention-v4','compact-intention-v5','compact-intention-v6'}:
                 prompt += (
                     ' Compact base-derived intentions are available at /workspace/test-intentions/README.md. '
@@ -735,9 +878,18 @@ def detect_targets(
             "DETECT_CODE_MODIFIED", "Detect changed project files; refusing to seal",
             changed_paths=changed,
         )
+    g_delivery = None
+    if g_context is not None:
+        from .g_iteration import finish as finish_g
+        try:
+            g_delivery = finish_g(planning_source,g_material,execution,detect_workspace,g_context,
+                                  canonical_sha256(workspace_after))
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            write_json(execution/'g-delivery.json',{'status':'FAILED','reason':str(error)})
+            raise BatchError('G_DELIVERY_FAILED','No valid G delivery',reason=str(error)) from error
     draft, draft_path = _read_detection_draft(execution, planning_source)
     progress = planning_source / '.detect-progress/progress.json'
-    if progress.exists():
+    if progress.exists() and g_context is None:
         if progress.is_symlink():
             raise BatchError('DETECTION_PROGRESS_UNFINISHED', 'Progress may not be a symlink')
         try:
@@ -753,11 +905,41 @@ def detect_targets(
     if runtime_manifest.exists() and json.loads(runtime_manifest.read_text())['contract'] != contract_version():
         raise BatchError('PUBLIC_CONTRACT_CHANGED', 'Host validator differs from Agent snapshot')
     contract_check = validate(draft, detect_workspace, localization_protocol)
+    material_path = detect_workspace/'test-intentions/manifest.json'
+    if material_path.exists():
+        material = json.loads(material_path.read_text())
+        if material.get('representation_format') in {'matched-intention-v2', 'dynamic-intention-v2'}:
+            from .public_detect.investigation import check as investigation_check
+            audit = investigation_check(planning_source, draft, material['material_group'])
+            write_json(execution/'investigation-check.json', audit)
+            if not audit['complete']:
+                raise BatchError('INVESTIGATION_INCOMPLETE', 'V2 audit incomplete; refusing to seal', errors=audit['errors'])
     write_json(execution / 'draft-validation.json', contract_check)
     if not contract_check['structure_valid']:
         errors = [e for e in contract_check['errors'] if e['layer'] == 'structure']
         code = 'TESTCASE_SYMBOLS_REQUIRED' if any(e['code'] == 'TESTCASE_SYMBOLS_REQUIRED' for e in errors) else 'INVALID_DETECTION_DRAFT'
         raise BatchError(code, 'Shared public draft validation failed', errors=errors)
+    delivery = None
+    if publication_context is not None:
+        from .public_detect.contract import read_publication
+        try:
+            if context_path.is_symlink() or json.loads(context_path.read_text()) != publication_context:
+                raise ValueError('PUBLICATION_CONTEXT_CHANGED')
+            task_input = task_root / 'experiment-inputs/task.md'
+            if (sha256_file(task_manifest) != publication_context['task_manifest_sha256']
+                    or (sha256_file(task_input) if task_input.is_file() else None) != publication_context['task_input_sha256']):
+                raise ValueError('PUBLICATION_INPUT_CHANGED')
+            receipt = read_publication(planning_source, detect_workspace, localization_protocol, publication_context)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise BatchError('INVALID_PUBLICATION', 'No valid committed publication', reason=str(error)) from error
+        if receipt['draft'] != draft:
+            raise BatchError('INVALID_PUBLICATION', 'Selected output differs from committed publication')
+        write_json(execution / 'publication.json', receipt, refuse_overwrite=True)
+        process_path = execution / 'agent-process.json'
+        process = json.loads(process_path.read_text()) if process_path.is_file() else {'status': 'UNKNOWN'}
+        delivery = {'acceptance_policy': receipt['protocol'], 'status': 'ACCEPTED',
+                    'receipt_sha256': receipt['receipt_sha256'], 'process': process}
+        write_json(execution / 'delivery-status.json', delivery, refuse_overwrite=True)
     # Invalid identities stay in the sealed prediction and incur FP as before.
     sealed_root = task_root / "runs" / method / "update/sealed-input"
     if sealed_root.exists():
@@ -793,6 +975,10 @@ def detect_targets(
         "planning_artifacts_sha256": planning_sha,
         "task_manifest_sha256": task_sha,
     }
+    if g_delivery is not None:
+        detect_summary['g_delivery'] = g_delivery
+    if delivery is not None:
+        detect_summary['delivery'] = delivery
     detect_summary["summary_sha256"] = canonical_sha256(detect_summary)
     write_json(execution / "detect-summary.json", detect_summary, refuse_overwrite=True)
     if draft_path != execution / "detection-draft.json":

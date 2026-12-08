@@ -102,8 +102,9 @@ def helper(): pass
         contract.save_draft(self.planning, self.draft, [])
         self.assertEqual(contract.finalize(self.planning, self.repo)['status'], 'PUBLISHED')
         self.assertEqual(json.loads((self.planning / 'detection-draft.json').read_text()), self.draft)
-        contract.save_draft(self.planning, {'candidates': []}, ['Further review'])
-        self.assertEqual(json.loads(contract.progress_file(self.planning).read_text())['phase'], 'INVESTIGATING')
+        with self.assertRaisesRegex(ValueError, 'PUBLICATION_ALREADY_COMMITTED'):
+            contract.save_draft(self.planning, {'candidates': []}, ['Further review'])
+        self.assertEqual(json.loads(contract.progress_file(self.planning).read_text())['phase'], 'PUBLISHED')
 
     def test_interrupted_atomic_replace_keeps_last_complete_json(self):
         path = self.planning / 'progress.json'

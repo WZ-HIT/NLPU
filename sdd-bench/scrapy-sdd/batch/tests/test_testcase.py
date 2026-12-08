@@ -189,7 +189,11 @@ class FakeFlowTests(unittest.TestCase):
                 record_usage(out/'agent.jsonl',exit_code=0)
                 (out/'rendered-compose.yaml').write_text('# fake, no runtime or gold mounts\n')
                 planning=task_root/'runs'/kw['method']/'detect/planning-artifacts'
-                write_json(planning/'detection-draft.json',{'candidates':[candidate()]})
+                from batch.public_detect import contract
+                contract.save_draft(planning, {'candidates': [candidate()]}, [])
+                publication = contract.finalize(planning, task_root/'runs'/kw['method']/'detect/workspace',
+                    context=json.loads((out/'publication-context.json').read_text()))
+                self.assertEqual(publication['status'], 'PUBLISHED')
                 return sha256_file(out/'agent.jsonl'),sha256_file(out/'rendered-compose.yaml')
             targets = []
             for method in ('openspec','speckit','cc-sdd'):
