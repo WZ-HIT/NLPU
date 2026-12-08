@@ -1,0 +1,6 @@
+# Exclude generated SDD task scaffolding, per-image recipes, and vendored templates from GitHub Linguist language stats
+sdd-bench/scrapy-sdd/tasks/** linguist-generated=true
+sdd-bench/scrapy-sdd/tasks/**/.specify/** linguist-vendored=true
+sdd-bench/scrapy-sdd/batch/images/** linguist-generated=true
+sdd-bench/scrapy-sdd/batch/runs/** linguist-generated=true
+research/hithesis-local/** linguist-vendored=true
