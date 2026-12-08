@@ -6,6 +6,8 @@ host inventories, labels, task patches, model requests or test execution.
 from __future__ import annotations
 import argparse
 import ast
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -15,7 +17,8 @@ import time
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
-VERSION = 'public-detect-v1'
+VERSION = 'public-detect-v2'
+PUBLICATION_PROTOCOL = 'published-result-v1'
 MAX_VALIDATIONS = 3  # Initial check plus at most two changed-draft repairs.
 TIME_RESERVE_SECONDS = 180
 _PORTABLE_TEST_RE = re.compile(r'(^|/)tests?/|(^|/)test_[^/]+\.py$|(^|/)[^/]+_test\.py$', re.I)
@@ -155,8 +158,69 @@ def progress_file(directory):
     return Path(directory) / '.detect-progress' / 'progress.json'
 
 
+def publication_file(directory):
+    return Path(directory) / '.detect-progress' / 'publication.json'
+
+
+@contextmanager
+def publication_lock(directory):
+    path = progress_file(directory).parent
+    if any(p.is_symlink() for p in [path, *path.parents]):
+        raise ValueError('SYMLINK_OUTPUT')
+    path.mkdir(parents=True, exist_ok=True)
+    lock = path / 'publication.lock'
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, 'a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def publication_context(repository, protocol, context=None):
+    if context is None:
+        source = Path('/run/sdd-public/publication-context.json')
+        context = json.loads(source.read_text()) if source.is_file() else {
+            'scope': 'standalone', 'localization_protocol': protocol,
+            'repository': str(Path(repository).resolve()),
+        }
+    if not isinstance(context, dict) or context.get('localization_protocol') != protocol:
+        raise ValueError('PUBLICATION_CONTEXT_MISMATCH')
+    return context
+
+
+def read_publication(directory, repository, protocol='testcase-v1', context=None):
+    """Read a committed result; exit status and evaluation labels are irrelevant."""
+    paths = [publication_file(directory), progress_file(directory),
+             Path(directory) / 'detection-draft.json']
+    if any(not p.is_file() or any(q.is_symlink() for q in [p, *p.parents]) for p in paths):
+        raise ValueError('PUBLICATION_INCOMPLETE')
+    receipt, state, draft = [json.loads(p.read_text()) for p in paths]
+    if not isinstance(receipt, dict) or receipt.get('protocol') != PUBLICATION_PROTOCOL:
+        raise ValueError('PUBLICATION_PROTOCOL_INVALID')
+    expected = publication_context(repository, protocol, context)
+    payload = dict(receipt); seal = payload.pop('receipt_sha256', None)
+    if seal != hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest():
+        raise ValueError('PUBLICATION_RECEIPT_CHANGED')
+    if receipt.get('context') != expected or receipt.get('contract') != version():
+        raise ValueError('PUBLICATION_CONTEXT_MISMATCH')
+    if (not isinstance(state, dict) or state.get('phase') != 'PUBLISHED' or state.get('pending')
+            or state.get('draft') != draft or receipt.get('draft') != draft
+            or receipt.get('draft_sha256') != fingerprint(paths[2])):
+        raise ValueError('PUBLICATION_RESULT_CHANGED')
+    check = validate(draft, repository, protocol)
+    if not check['structure_valid'] or check['identity_valid'] is not True:
+        raise ValueError('PUBLICATION_VALIDATION_FAILED')
+    return receipt
+
+
 def save_draft(directory, value, pending):
     """Incomplete draft and pending questions stay outside the formal draft."""
+    with publication_lock(directory):
+        if publication_file(directory).exists():
+            raise ValueError('PUBLICATION_ALREADY_COMMITTED')
+        return _save_draft(directory, value, pending)
+
+
+def _save_draft(directory, value, pending):
     path = progress_file(directory)
     old = json.loads(path.read_text()) if path.exists() else {'validation_count': 0}
     state = {**old, 'draft': value, 'pending': pending, 'phase': 'INVESTIGATING',
@@ -165,7 +229,22 @@ def save_draft(directory, value, pending):
     return {'status': 'DRAFT_SAVED', 'formal_output_written': False}
 
 
-def finalize(directory, repository, protocol='testcase-v1'):
+def finalize(directory, repository, protocol='testcase-v1', context=None):
+    with publication_lock(directory):
+        if publication_file(directory).exists():
+            # Repeated finalization is idempotent, but still checks source identity.
+            try:
+                receipt = read_publication(directory, repository, protocol, context)
+            except ValueError as error:
+                if str(error) == 'PUBLICATION_VALIDATION_FAILED':
+                    return {'status': 'BASE_CHANGED', 'formal_output_written': False}
+                raise
+            return {'status': 'PUBLISHED', 'formal_output_written': True,
+                    'receipt_sha256': receipt['receipt_sha256'], 'already_published': True}
+        return _finalize(directory, repository, protocol, context)
+
+
+def _finalize(directory, repository, protocol, context):
     path = progress_file(directory)
     if not path.is_file() or path.is_symlink():
         raise ValueError('DRAFT_NOT_SAVED')
@@ -188,9 +267,29 @@ def finalize(directory, repository, protocol='testcase-v1'):
     # authorize publishing against changed source (the frozen base is read-only).
     if identity(draft, repository):
         return {'status': 'BASE_CHANGED', 'formal_output_written': False}
-    atomic_json(Path(directory) / 'detection-draft.json', draft)
+    bundle = Path(repository)/'test-intentions/manifest.json'
+    if bundle.is_file():
+        material = json.loads(bundle.read_text())
+        if material.get('representation_format') in ('matched-intention-v2', 'dynamic-intention-v2'):
+            if __package__:
+                from . import investigation
+            else:
+                import investigation
+            audit = investigation.check(directory, draft, material['material_group'])
+            if not audit['complete']:
+                return {'status': 'INVESTIGATION_INCOMPLETE', 'formal_output_written': False, 'audit': audit}
+    context = publication_context(repository, protocol, context)
+    result_path = Path(directory) / 'detection-draft.json'
+    atomic_json(result_path, draft)
     state['phase'] = 'PUBLISHED'; atomic_json(path, state)
-    return {'status': 'PUBLISHED', 'formal_output_written': True, 'validation_count': state['validation_count']}
+    receipt = {'protocol': PUBLICATION_PROTOCOL, 'context': context, 'contract': version(),
+               'draft': draft, 'draft_sha256': fingerprint(result_path),
+               'published_at_epoch': time.time()}
+    receipt['receipt_sha256'] = hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    # The receipt is the final commit marker. A crash before this write is not a publication.
+    atomic_json(publication_file(directory), receipt)
+    return {'status': 'PUBLISHED', 'formal_output_written': True,
+            'validation_count': state['validation_count'], 'receipt_sha256': receipt['receipt_sha256']}
 
 
 def main():
@@ -219,7 +318,7 @@ def main():
     except (ValueError, OSError) as error:
         result = {'status': 'ERROR', 'code': 'JSON_PARSE' if isinstance(error, json.JSONDecodeError) else 'IO_OR_STATE_ERROR', 'message': str(error)}
     print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get('status') not in {'ERROR', 'PENDING_ITEMS', 'VALIDATION_LIMIT', 'VALIDATION_FAILED', 'BASE_CHANGED'} and not result.get('errors') else 2
+    return 0 if result.get('status') not in {'ERROR', 'PENDING_ITEMS', 'VALIDATION_LIMIT', 'VALIDATION_FAILED', 'BASE_CHANGED', 'INVESTIGATION_INCOMPLETE'} and not result.get('errors') else 2
 
 
 if __name__ == '__main__':

@@ -52,3 +52,7 @@ Log/
 # Local third-party thesis checkout; local edits are published as a portable
 # snapshot under research/hithesis-local/ rather than an unconfigured gitlink.
 /hithesis/
+
+# Local paper templates/drafts and intermediate analysis artifacts
+/research-paper/
+/experiment-artifacts/
