@@ -1,0 +1,30 @@
+Identify existing test functions or methods whose contents need to be
+updated for the development task below.
+
+The repository at /workspace is a read-only snapshot of the task's
+base revision. Use only the task description and repository contents
+as evidence.
+
+Investigate using the available local tools. You may write temporary
+static-analysis scripts under /scratch. Do not modify the repository,
+run tests, install dependencies, or access external sources.
+
+Report existing source test functions or methods only. Count each
+parameterized source method once. Exclude helpers, fixtures, newly
+added or deleted tests, and renames or moves of a test itself.
+
+Your final answer must contain only a JSON object in this format:
+{"testcases": ["tests/test_example.py::TestExample.test_method"]}
+
+Use repository-relative paths and exact fully qualified source names.
+For a module-level test function, use:
+tests/test_example.py::test_function
+
+Return {"testcases": []} if no existing test functions or methods
+require updates.
+
+PR title:
+{{PR_TITLE}}
+
+PR body:
+{{PR_BODY}}
