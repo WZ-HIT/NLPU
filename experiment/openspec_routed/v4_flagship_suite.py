@@ -58,8 +58,17 @@ from .multirepo_runner import (
     write_json,
 )
 from .reverse_analyzer import PORTABLE_TEST_RE, RAW_PR_SOURCES
+from .scorer import score_pr_text
 
 DEFAULT_DATA_ROOT = Path("/data2/wangzuohit/NLPU-experiments/ten-repo-data-20261204-v1")
+DEFAULT_NEG_DATA_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v4-negative-data-20261208-v1")
+
+RAW_PR_SOURCES_10: dict[str, Path] = {
+    **RAW_PR_SOURCES,
+    "fastapi/fastapi": Path("/data2/wangzuohit/NLPU-experiments/ood3-collection-20261204-v1/fastapi__fastapi/raw_prs/fastapi__fastapi.jsonl"),
+    "networkx/networkx": Path("/data2/wangzuohit/NLPU-experiments/ood3-collection-20261204-v1/networkx__networkx/raw_prs/networkx__networkx.jsonl"),
+    "pallets/click": Path("/data2/wangzuohit/NLPU-experiments/ood3-collection-20261204-v1/pallets__click/raw_prs/pallets__click.jsonl"),
+}
 TRAIN157_V24_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v2.4-train157-baseline-20261204-v1")
 REV157_ROOT = Path("/data2/wangzuohit/NLPU-experiments/sdd-reverse-analysis-train157-20261204-v1")
 DEV33_V24_SEALED = Path("/data2/wangzuohit/NLPU-experiments/dev33-v2.4-baseline-20261206-v1")
@@ -315,14 +324,14 @@ def run_train_offline_diagnostic(*, data_root: Path, output_path: Path) -> dict[
     return report
 
 
-# ----------------------- Track E2: Negative / Mode-C Placement Evaluator -----------------------
+# ----------------------- Track E2: True Negative Dataset Builder & Evaluator -----------------------
 def _load_ground_truth_added_test_files(needed: list[tuple[str, int]]) -> dict[tuple[str, int], list[str]]:
     by_repo: dict[str, set[int]] = defaultdict(set)
     for rp, pid in needed:
         by_repo[rp].add(pid)
     out: dict[tuple[str, int], list[str]] = {}
     for repo, pids in by_repo.items():
-        src = RAW_PR_SOURCES.get(repo)
+        src = RAW_PR_SOURCES_10.get(repo)
         if not src or not src.is_file():
             continue
         with src.open(encoding="utf-8") as f:
@@ -339,6 +348,290 @@ def _load_ground_truth_added_test_files(needed: list[tuple[str, int]]) -> dict[t
                     )
                     out[(repo, pid)] = tfiles
     return out
+
+
+def build_true_negative_dataset(
+    *,
+    pos_data_root: Path = DEFAULT_DATA_ROOT,
+    neg_data_root: Path = DEFAULT_NEG_DATA_ROOT,
+) -> dict[str, Any]:
+    """Deterministically materialize 110 strictly AST-verified Mode-C Add-Only Negative PRs
+    (`final_status == EXCLUDED_NO_MODIFIED_EXISTING_TEST`, `target_test_count == 0`, `gold_testcases == []`):
+      - 30 Negative Dev + 44 ID-Negative Blind Test (chronological split within 6 ID repos)
+      - 36 OOD-Negative Blind Test (12 per unseen OOD repo: fastapi, networkx, pallets/click)
+    Zero network calls; leaves sealed M1 `ten-repo-data-20261204-v1` untouched."""
+    if (neg_data_root / "split-manifest.json").is_file() and (neg_data_root / "ten-repo-enriched-prs.jsonl").is_file():
+        return read_json(neg_data_root / "split-manifest.json")
+
+    import posixpath
+    from pathlib import PurePosixPath
+    import random
+    import tarfile
+
+    wa_root = Path("/data2/wangzuohit/NLPU-experiments/test-intention/weight-audit-four-repos-20261119-v1")
+    b1_dec = Path("/data2/wangzuohit/NLPU-experiments/multi-repo-screening-20261119-v1/all-pr-decisions.jsonl")
+    b2_dec = Path("/data2/wangzuohit/NLPU-experiments/new-repos-screening-allow-ci-unknown-20261127-v1/all-pr-decisions.jsonl")
+    b2_coll = Path("/data2/wangzuohit/NLPU-experiments/new-repos-closed-pr-20261127-v1")
+    ood_dec = Path("/data2/wangzuohit/NLPU-experiments/ood3-screening-20261204-v1/all-pr-decisions.jsonl")
+    ood_coll = Path("/data2/wangzuohit/NLPU-experiments/ood3-collection-20261204-v1")
+
+    id_quotas = {
+        "django/django": (7, 11),
+        "pandas-dev/pandas": (7, 11),
+        "scikit-learn/scikit-learn": (7, 10),
+        "psf/requests": (4, 6),
+        "ansible/ansible": (4, 4),
+        "matplotlib/matplotlib": (1, 2),
+    }
+    ood_quotas = {
+        "fastapi/fastapi": 12,
+        "networkx/networkx": 12,
+        "pallets/click": 12,
+    }
+
+    neg_decisions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for dec_file in (b1_dec, b2_dec, ood_dec):
+        for ln in dec_file.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if r.get("hard_filter_pass") and r.get("final_status") == "EXCLUDED_NO_MODIFIED_EXISTING_TEST":
+                assert int(r.get("target_test_count") or 0) == 0
+                repo = r["repo"]
+                bsha = r["base_sha"]
+                rkey = repo.replace("/", "__")
+                if repo in ("ansible/ansible", "matplotlib/matplotlib", "pandas-dev/pandas"):
+                    if not (wa_root / "archives" / rkey / f"{bsha}.tar.gz").is_file():
+                        continue
+                elif repo in ("django/django", "psf/requests", "scikit-learn/scikit-learn"):
+                    if not (b2_coll / "base-snapshots" / rkey / bsha).is_dir():
+                        continue
+                neg_decisions[repo].append(r)
+
+    # Load raw PR records for candidate IDs
+    raw_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for repo, cands in neg_decisions.items():
+        want_pids = {int(x["pr_id"]) for x in cands}
+        src = RAW_PR_SOURCES_10[repo]
+        with src.open(encoding="utf-8") as f:
+            for ln in f:
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                pid = int(rec["pr_id"])
+                if pid in want_pids:
+                    raw_by_key[(repo, pid)] = rec
+
+    neg_data_root.mkdir(parents=True, exist_ok=True)
+    snap_out_root = neg_data_root / "full-base-snapshots"
+    snap_out_root.mkdir(parents=True, exist_ok=True)
+
+    def materialize_base_snapshot(repo: str, bsha: str) -> Path:
+        rkey = repo.replace("/", "__")
+        existing_pos = pos_data_root / "full-base-snapshots" / rkey / bsha
+        if existing_pos.is_dir():
+            return existing_pos
+        if repo in ("django/django", "psf/requests", "scikit-learn/scikit-learn"):
+            p = b2_coll / "base-snapshots" / rkey / bsha
+            assert p.is_dir(), f"Missing batch2 snapshot: {p}"
+            return p
+        if repo in ("fastapi/fastapi", "networkx/networkx", "pallets/click"):
+            existing_ood = ood_coll / "base-snapshots" / rkey / bsha
+            if existing_ood.is_dir():
+                return existing_ood
+            dest = snap_out_root / rkey / bsha
+            if dest.is_dir():
+                return dest
+            gcache = ood_coll / "git-cache" / rkey
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".ood-neg-", dir=dest.parent) as tmp:
+                stg = Path(tmp) / "src"
+                stg.mkdir()
+                idx_f = Path(tmp) / "index"
+                env = dict(os.environ, GIT_INDEX_FILE=str(idx_f), GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+                subprocess.run(["git", "-C", str(gcache), "read-tree", bsha], env=env, check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(gcache), "checkout-index", "--all", f"--prefix={stg}/"], env=env, check=True, capture_output=True)
+                stg.rename(dest)
+            return dest
+        # batch1 tar.gz unpack
+        dest = snap_out_root / rkey / bsha
+        stamp = dest.parent / f"{bsha}.complete.json"
+        if dest.is_dir() and stamp.is_file():
+            return dest
+        archive = wa_root / "archives" / rkey / f"{bsha}.tar.gz"
+        assert archive.is_file(), f"Missing archive {archive}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        stg = dest.parent / f".stage-{bsha}"
+        if stg.exists():
+            shutil.rmtree(stg)
+        stg.mkdir(parents=True)
+        links = []
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                parts = PurePosixPath(member.name).parts
+                rel = PurePosixPath(*parts[1:])
+                if not rel.parts:
+                    continue
+                assert not rel.is_absolute() and ".." not in rel.parts
+                out_p = stg / str(rel)
+                if member.isfile():
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    with tar.extractfile(member) as s_f, out_p.open("wb") as d_f:
+                        shutil.copyfileobj(s_f, d_f)
+                    if member.mode & 0o111:
+                        out_p.chmod(0o755)
+                elif member.issym():
+                    norm = posixpath.normpath(posixpath.join(str(rel.parent), member.linkname))
+                    if not member.linkname.startswith("/") and norm != ".." and not norm.startswith("../"):
+                        links.append((str(rel), member.linkname))
+        for r_s, tgt in links:
+            lp = stg / r_s
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            lp.symlink_to(tgt)
+        if dest.exists():
+            shutil.rmtree(dest)
+        stg.rename(dest)
+        stamp.write_text(json.dumps({"repo": repo, "base_sha": bsha}) + "\n", encoding="utf-8")
+        return dest
+
+    selected_records: list[dict[str, Any]] = []
+    enriched_lines: list[str] = []
+    neg_labels: dict[str, Any] = {}
+
+    def build_candidate_rows(repo: str) -> list[dict[str, Any]]:
+        rows = []
+        for dec in neg_decisions[repo]:
+            pid = int(dec["pr_id"])
+            raw = raw_by_key.get((repo, pid))
+            if not raw:
+                continue
+            tfiles = [cf["filename"] for cf in (raw.get("changed_files") or []) if PORTABLE_TEST_RE.search(cf.get("filename", ""))]
+            if not tfiles:
+                continue
+            title = str(raw.get("title") or "")
+            body = str(raw.get("body") or "")
+            created_at = str(raw.get("created_at") or raw.get("merged_at") or "")
+            merged_at = str(raw.get("merged_at") or created_at)
+            sc = score_pr_text(title=title, pr_body=body, inlined_issues=[], skipped_pr_refs=[], skipped_external_refs=[])
+            tid = f"{repo.replace('/', '__')}__pr{pid}"
+            rows.append({
+                "task_id": tid,
+                "repo": repo,
+                "pr_id": pid,
+                "base_sha": raw["base_sha"],
+                "pr_created_at": created_at,
+                "pr_merged_at": merged_at,
+                "pr_author": str(raw.get("author") or "unknown"),
+                "title": title,
+                "body": body,
+                "readiness_score": sc["total_score"],
+                "stage1_route": sc["stage1_route"],
+                "completeness_subtype": sc["completeness_subtype"],
+                "is_bare_missing_backport": bool(sc["metrics"]["is_bare_backport"] and sc["stage1_route"] == "1C_INFO_MISSING"),
+                "added_test_files": sorted(tfiles),
+            })
+        return sorted(rows, key=lambda x: (x["pr_created_at"], x["pr_id"]))
+
+    # 1. ID True Negatives: deterministic sample then chronological split (earlier -> dev, later -> id_test)
+    for repo, (n_dev, n_test) in sorted(id_quotas.items()):
+        pool = build_candidate_rows(repo)
+        need = n_dev + n_test
+        assert len(pool) >= need, f"Insufficient true negatives for {repo}: {len(pool)} < {need}"
+        rng = random.Random(f"v4-neg-20261208::{repo}")
+        non_bare = [r for r in pool if not r["is_bare_missing_backport"]]
+        src_pool = non_bare if len(non_bare) >= need else pool
+        chosen = sorted(rng.sample(src_pool, need), key=lambda x: (x["pr_created_at"], x["pr_id"]))
+        for idx_c, item in enumerate(chosen):
+            sp = "dev" if idx_c < n_dev else "id_test"
+            snap_p = materialize_base_snapshot(repo, item["base_sha"])
+            selected_records.append({
+                "task_id": item["task_id"],
+                "repo": repo,
+                "pr_id": item["pr_id"],
+                "base_sha": item["base_sha"],
+                "pr_created_at": item["pr_created_at"],
+                "pr_merged_at": item["pr_merged_at"],
+                "title": item["title"],
+                "readiness_score": item["readiness_score"],
+                "stage1_route": item["stage1_route"],
+                "completeness_subtype": item["completeness_subtype"],
+                "is_bare_missing_backport": item["is_bare_missing_backport"],
+                "inlined_issue_count": 0,
+                "fit_repo_path": str(snap_p),
+                "base_snapshot_path": str(snap_p),
+                "split": sp,
+                "active": True,
+                "v24_status": "TRUE_NEGATIVE_ADD_ONLY",
+            })
+
+    # 2. OOD True Negatives: 12 per unseen OOD repo
+    for repo, n_ood in sorted(ood_quotas.items()):
+        pool = build_candidate_rows(repo)
+        assert len(pool) >= n_ood, f"Insufficient OOD true negatives for {repo}: {len(pool)} < {n_ood}"
+        rng = random.Random(f"v4-neg-20261208::{repo}")
+        non_bare = [r for r in pool if not r["is_bare_missing_backport"]]
+        src_pool = non_bare if len(non_bare) >= n_ood else pool
+        chosen = sorted(rng.sample(src_pool, n_ood), key=lambda x: (x["pr_created_at"], x["pr_id"]))
+        for item in chosen:
+            snap_p = materialize_base_snapshot(repo, item["base_sha"])
+            selected_records.append({
+                "task_id": item["task_id"],
+                "repo": repo,
+                "pr_id": item["pr_id"],
+                "base_sha": item["base_sha"],
+                "pr_created_at": item["pr_created_at"],
+                "pr_merged_at": item["pr_merged_at"],
+                "title": item["title"],
+                "readiness_score": item["readiness_score"],
+                "stage1_route": item["stage1_route"],
+                "completeness_subtype": item["completeness_subtype"],
+                "is_bare_missing_backport": item["is_bare_missing_backport"],
+                "inlined_issue_count": 0,
+                "fit_repo_path": str(snap_p),
+                "base_snapshot_path": str(snap_p),
+                "split": "ood_test",
+                "active": True,
+                "v24_status": "TRUE_NEGATIVE_ADD_ONLY",
+            })
+
+    # Write ten-repo-enriched-prs.jsonl, host-only labels (all empty gold_testcases=[]), shared TI weights & bundle cache symlink
+    for rec in selected_records:
+        raw = raw_by_key[(rec["repo"], rec["pr_id"])]
+        enriched_lines.append(json.dumps({
+            "task_id": rec["task_id"],
+            "repo": rec["repo"],
+            "pr_id": rec["pr_id"],
+            "base_sha": rec["base_sha"],
+            "pr_created_at": rec["pr_created_at"],
+            "pr_merged_at": rec["pr_merged_at"],
+            "pr_author": str(raw.get("author") or "unknown"),
+            "title": rec["title"],
+            "body": str(raw.get("body") or ""),
+            "enriched_body": str(raw.get("body") or ""),
+            "inlined_issues": [],
+            "skipped_pr_refs": [],
+            "skipped_external_refs": [],
+            "skipped_other_refs": [],
+        }, ensure_ascii=False))
+        neg_labels[rec["task_id"]] = {"gold_testcases": [], "kind": "TRUE_NEGATIVE_ADD_ONLY"}
+
+    (neg_data_root / "ten-repo-enriched-prs.jsonl").write_text("\n".join(enriched_lines) + "\n", encoding="utf-8")
+    shutil.copy2(pos_data_root / "train-only-ti-weights.json", neg_data_root / "train-only-ti-weights.json")
+    ti_link = neg_data_root / "ti-bundles-fast10"
+    if not ti_link.exists():
+        ti_link.symlink_to(pos_data_root / "ti-bundles-fast10")
+    write_json(neg_data_root / "host-only/HOST-ten-repo-labels.json", {"labels": neg_labels})
+
+    split_counts = Counter(r["split"] for r in selected_records)
+    manifest = {
+        "schema_version": "v4-true-negative-add-only-v1",
+        "created_at": now_utc(),
+        "total_prs": len(selected_records),
+        "split_counts": dict(split_counts),
+        "records": selected_records,
+    }
+    write_json(neg_data_root / "split-manifest.json", manifest)
+    return manifest
 
 
 def evaluate_negative_and_placement(*, data_root: Path, output_dir: Path, blind_summary_only: bool = False) -> dict[str, Any]:
@@ -423,6 +716,7 @@ V4_DEV_SUBRUN_SPECS: list[dict[str, Any]] = [
         "key": "dev_active__v4_full",
         "split": "dev",
         "subset_mode": "active",
+        "use_true_negative_data": False,
         "group": "v4_full",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -432,7 +726,8 @@ V4_DEV_SUBRUN_SPECS: list[dict[str, Any]] = [
     {
         "key": "dev_negative__v2_4",
         "split": "dev",
-        "subset_mode": "negative",
+        "subset_mode": "active",
+        "use_true_negative_data": True,
         "group": "v2_4",
         "spec_version": "v2.4",
         "v4_spec_compiler": False,
@@ -442,7 +737,8 @@ V4_DEV_SUBRUN_SPECS: list[dict[str, Any]] = [
     {
         "key": "dev_negative__v4_full",
         "split": "dev",
-        "subset_mode": "negative",
+        "subset_mode": "active",
+        "use_true_negative_data": True,
         "group": "v4_full",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -458,6 +754,7 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "track": "E1_POSITIVE",
         "split": "id_test",
         "subset_mode": "active",
+        "use_true_negative_data": False,
         "group": "v4_no_short_circuit",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -469,6 +766,7 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "track": "E1_POSITIVE",
         "split": "id_test",
         "subset_mode": "active",
+        "use_true_negative_data": False,
         "group": "v4_full",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -480,6 +778,7 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "track": "E1_POSITIVE",
         "split": "ood_test",
         "subset_mode": "active",
+        "use_true_negative_data": False,
         "group": "v4_no_short_circuit",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -491,18 +790,20 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "track": "E1_POSITIVE",
         "split": "ood_test",
         "subset_mode": "active",
+        "use_true_negative_data": False,
         "group": "v4_full",
         "spec_version": "v4",
         "v4_spec_compiler": True,
         "v4_repo_graph": True,
         "v4_short_circuit": True,
     },
-    # Track E2: 80 Brand-New Untouched Negative/Add-Only Blind PRs (44 ID-Neg + 36 OOD-Neg)
+    # Track E2: 80 Brand-New Untouched True Negative/Add-Only Blind PRs (44 ID-Neg + 36 OOD-Neg)
     {
         "key": "id_neg__v2_4",
         "track": "E2_NEGATIVE",
         "split": "id_test",
-        "subset_mode": "negative",
+        "subset_mode": "active",
+        "use_true_negative_data": True,
         "group": "v2_4",
         "spec_version": "v2.4",
         "v4_spec_compiler": False,
@@ -513,7 +814,8 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "key": "id_neg__v4_full",
         "track": "E2_NEGATIVE",
         "split": "id_test",
-        "subset_mode": "negative",
+        "subset_mode": "active",
+        "use_true_negative_data": True,
         "group": "v4_full",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -524,7 +826,8 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "key": "ood_neg__v2_4",
         "track": "E2_NEGATIVE",
         "split": "ood_test",
-        "subset_mode": "negative",
+        "subset_mode": "active",
+        "use_true_negative_data": True,
         "group": "v2_4",
         "spec_version": "v2.4",
         "v4_spec_compiler": False,
@@ -535,7 +838,8 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
         "key": "ood_neg__v4_full",
         "track": "E2_NEGATIVE",
         "split": "ood_test",
-        "subset_mode": "negative",
+        "subset_mode": "active",
+        "use_true_negative_data": True,
         "group": "v4_full",
         "spec_version": "v4",
         "v4_spec_compiler": True,
@@ -545,18 +849,28 @@ V4_E1_E2_SUBRUN_SPECS: list[dict[str, Any]] = [
 ]
 
 
-def prepare_subrun_suite(*, data_root: Path, suite_root: Path, specs: list[dict[str, Any]], schema_name: str) -> dict[str, Any]:
+def prepare_subrun_suite(
+    *,
+    data_root: Path,
+    suite_root: Path,
+    specs: list[dict[str, Any]],
+    schema_name: str,
+    neg_data_root: Path = DEFAULT_NEG_DATA_ROOT,
+) -> dict[str, Any]:
     """Prepare and offline-probe all subruns in `specs` with ZERO model calls and formal_execution_authorized=False."""
+    if any(sp.get("use_true_negative_data") for sp in specs):
+        build_true_negative_dataset(pos_data_root=data_root, neg_data_root=neg_data_root)
     suite_root.mkdir(parents=True, exist_ok=True)
     subruns_meta: list[dict[str, Any]] = []
     total_targets = 0
     total_probes = 0
     for spec in specs:
+        eff_data_root = neg_data_root if spec.get("use_true_negative_data") else data_root
         sub_dir = suite_root / spec["key"]
         if not (sub_dir / "plan.json").is_file():
             print(f"[prepare] Building {spec['key']} ...", flush=True)
             plan = prepare_split_run(
-                data_root=data_root,
+                data_root=eff_data_root,
                 split_name=spec["split"],
                 output_dir=sub_dir,
                 with_ti=True,
@@ -907,7 +1221,7 @@ def prepare_e3_update_suite(
     split_manifest = read_json(data_root / "split-manifest.json")
     scrapy_heldout = [
         r for r in split_manifest["records"]
-        if r["repo"] == "scrapy/scrapy" and r.get("is_active") and r["split"] in ("dev", "id_test")
+        if r["repo"] == "scrapy/scrapy" and r.get("active", r.get("is_active")) and r["split"] in ("dev", "id_test")
     ]
     source_map = {
         ("dev", "v2_4"): DEV33_V24_SEALED,
@@ -1333,6 +1647,10 @@ def main() -> int:
         default=Path("/data2/wangzuohit/NLPU-experiments/v4-train-offline-diagnostic-20261208.json"),
     )
 
+    p_bneg = sub.add_parser("build-true-negative-dataset")
+    p_bneg.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    p_bneg.add_argument("--neg-data-root", type=Path, default=DEFAULT_NEG_DATA_ROOT)
+
     p_neg = sub.add_parser("evaluate-negative")
     p_neg.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_neg.add_argument("--output", type=Path, required=True)
@@ -1383,6 +1701,14 @@ def main() -> int:
     if args.action == "diagnose-train-offline":
         rep = run_train_offline_diagnostic(data_root=args.data_root, output_path=args.output)
         print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "build-true-negative-dataset":
+        rep = build_true_negative_dataset(pos_data_root=args.data_root, neg_data_root=args.neg_data_root)
+        print(json.dumps({
+            "schema_version": rep["schema_version"],
+            "total_prs": rep["total_prs"],
+            "split_counts": rep["split_counts"],
+        }, ensure_ascii=False, indent=2))
         return 0
     if args.action == "evaluate-negative":
         rep = evaluate_negative_and_placement(
