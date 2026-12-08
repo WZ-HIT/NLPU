@@ -30,9 +30,14 @@ import tokenize
 import tomllib
 from typing import Any
 
+if __package__:
+    from . import repo_graph
+else:
+    import repo_graph  # type: ignore[no-redef]
+
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v3.0"
+FV_VERSION = "public-fv-v4.0"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -1609,6 +1614,714 @@ def cmd_repo_constraints(args: argparse.Namespace) -> int:
     return 0
 
 
+# ----------------------------- v4.0 Subcommands -----------------------------
+def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: list[str]) -> dict[str, Any] | None:
+    fpath = repo / rel_path
+    if not fpath.is_file():
+        return None
+    try:
+        with tokenize.open(fpath) as stream:
+            src = stream.read()
+        tree = ast.parse(src)
+    except Exception:
+        return None
+
+    src_lines = src.splitlines()
+    methods: list[dict[str, Any]] = []
+    class_counts: Counter[str] = Counter()
+    inherited_bases: set[str] = set()
+
+    def visit(body: list[ast.stmt], scope: tuple[str, ...] = (), bases: tuple[str, ...] = ()) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                cls_bases = tuple(
+                    b_str
+                    for b in node.bases
+                    for b_str in [repo_graph._dotted_expr(b).split(".")[-1]]
+                    if b_str and b_str not in {"object", "TestCase", "ABC"}
+                )
+                for cb in cls_bases:
+                    inherited_bases.add(cb)
+                visit(node.body, (*scope, node.name), cls_bases)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                decs = [ast.unparse(d) for d in node.decorator_list]
+                if not node.name.startswith("test") or any("fixture" in d for d in decs):
+                    continue
+                if scope:
+                    class_counts[".".join(scope)] += 1
+                sym = ".".join((*scope, node.name))
+                asserts = 0
+                raises_checked: list[str] = []
+                kw_used: set[str] = set()
+                unconstrained_mock = False
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assert):
+                        asserts += 1
+                    elif isinstance(sub, ast.Call):
+                        fn_s = repo_graph._dotted_expr(sub.func).split(".")[-1]
+                        if fn_s.startswith("assert") or fn_s.startswith("check_"):
+                            asserts += 1
+                        for kw in sub.keywords:
+                            if kw.arg and kw.arg not in {"match", "reason", "spec", "spec_set"}:
+                                kw_used.add(kw.arg)
+                        if fn_s in {"raises", "assertRaises", "assertRaisesRegex"}:
+                            exc_lbl = repo_graph._dotted_expr(sub.args[0]).split(".")[-1] if sub.args else "Exc"
+                            m_pat = ""
+                            for kw in sub.keywords:
+                                if kw.arg == "match" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                    m_pat = kw.value.value[:36]
+                            if not m_pat and fn_s == "assertRaisesRegex" and len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant):
+                                m_pat = str(sub.args[1].value)[:36]
+                            raises_checked.append(f"{exc_lbl}({m_pat})" if m_pat else exc_lbl)
+                        if fn_s in {"Mock", "MagicMock", "AsyncMock"}:
+                            kws = {kw.arg for kw in sub.keywords if kw.arg}
+                            if not (kws & {"spec", "spec_set", "autospec"}):
+                                unconstrained_mock = True
+                is_param = any("parametrize" in d for d in decs)
+                param_names = []
+                for d in node.decorator_list:
+                    if isinstance(d, ast.Call) and "parametrize" in ast.unparse(d.func) and d.args:
+                        if isinstance(d.args[0], ast.Constant) and isinstance(d.args[0].value, str):
+                            param_names.append(d.args[0].value)
+                start_ln = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                end_ln = node.end_lineno or node.lineno
+                node_src_low = "\n".join(src_lines[max(0, start_ln - 1) : end_ln]).lower()
+                anchor_hits = sum(1 for a in anchors_low if a and a in (sym.lower() + " " + node_src_low))
+                span = end_ln - start_ln + 1
+                methods.append({
+                    "id": f"{rel_path}::{sym}",
+                    "lines": f"{node.lineno}-{end_ln}",
+                    "span": span,
+                    "is_parametrized": is_param,
+                    "param_names": param_names[:2],
+                    "kw_args": sorted(kw_used)[:6],
+                    "raises": raises_checked[:3],
+                    "assertions": asserts,
+                    "unconstrained_mock": unconstrained_mock,
+                    "anchor_hits": anchor_hits,
+                })
+
+    visit(tree.body)
+    if not methods:
+        return None
+    n_tot = len(methods)
+    n_param = sum(1 for m in methods if m["is_parametrized"])
+    max_cls = max(class_counts.values()) if class_counts else 0
+    mode_b_cap = 1 if (n_tot >= 5 or max_cls >= 4) else 2
+    avg_asserts = round(sum(m["assertions"] for m in methods) / n_tot, 2)
+
+    if n_tot <= 3:
+        idiom = "MODE_B_SINGLE_ENTRY_FILE"
+    elif (n_param / n_tot) >= 0.30:
+        idiom = "MODE_B_PARAMETRIZED_TABLE_DRIVEN"
+    elif avg_asserts >= 3.5:
+        idiom = "MODE_B_AGGREGATE_MULTI_ASSERT"
+    else:
+        idiom = "MIXED_CHECK_CANONICAL_OWNER_OR_MODE_C"
+
+    ranked = sorted(
+        methods,
+        key=lambda m: (m["anchor_hits"], int(m["is_parametrized"]), m["assertions"], m["span"]),
+        reverse=True,
+    )
+    sibling_matrix = [
+        {k: v for k, v in m.items() if k not in {"span", "anchor_hits"} and v not in ([], False)}
+        for m in ranked[:6]
+    ]
+    return {
+        "path": rel_path,
+        "total_tests": n_tot,
+        "max_class_methods": max_cls,
+        "mode_b_cardinality_cap": mode_b_cap,
+        "in_place_idiom": idiom,
+        "inherited_bases": sorted(inherited_bases)[:5],
+        "sibling_matrix": sibling_matrix,
+    }
+
+
+def cmd_compile_spec_card(args: argparse.Namespace) -> int:
+    t0 = time.monotonic()
+    repo = Path(args.repository).resolve()
+    if not repo.is_dir():
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"REPOSITORY_NOT_FOUND: {repo}"}, args.max_bytes)
+        return 1
+
+    anchor_doc: dict[str, Any] = {}
+    if args.anchors_json:
+        aj_path = Path(args.anchors_json)
+        if not aj_path.is_file():
+            _emit_simple({"version": FV_VERSION, "ok": False, "error": f"ANCHORS_JSON_NOT_FOUND: {aj_path}"}, args.max_bytes)
+            return 1
+        try:
+            anchor_doc = json.loads(aj_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            _emit_simple({"version": FV_VERSION, "ok": False, "error": f"ANCHORS_JSON_INVALID: {exc}"}, args.max_bytes)
+            return 1
+
+    prod_symbols: list[str] = list(anchor_doc.get("prod_symbols") or [])
+    if args.prod_symbols:
+        prod_symbols.extend(s.strip() for s in args.prod_symbols.split(",") if s.strip())
+
+    planned_calls: list[str] = list(anchor_doc.get("planned_calls") or [])
+    if args.planned_calls:
+        planned_calls.extend(s.strip() for s in args.planned_calls.split(",") if s.strip())
+
+    raw_anchors: list[str] = [str(x).strip() for x in (anchor_doc.get("config_keys") or []) if str(x).strip()]
+    raw_anchors.extend(str(x).strip() for x in (anchor_doc.get("anchors") or []) if str(x).strip())
+    if args.anchors:
+        raw_anchors.extend(a.strip() for a in args.anchors.split(",") if a.strip())
+
+    direct_scopes: list[str] = list(anchor_doc.get("direct_test_scopes") or [])
+    if args.paths:
+        direct_scopes.extend(p.strip() for p in args.paths.split(",") if p.strip())
+
+    # 1. Production AST Auto-Slicer (Module 2)
+    prod_slice = repo_graph.slice_production_anchors(repo, prod_symbols)
+    for pc in planned_calls:
+        leaf_pc = pc.rsplit(".", 1)[-1]
+        if leaf_pc and leaf_pc not in prod_slice["called_leaf_symbols"]:
+            prod_slice["called_leaf_symbols"].append(leaf_pc)
+        if "." in pc and pc not in prod_slice["called_dotted_symbols"]:
+            prod_slice["called_dotted_symbols"].append(pc)
+
+    generic_stems = {"base", "common", "utils", "util", "core", "helpers", "types", "compat", "misc", "main"}
+    primary_anchors: list[str] = list(raw_anchors)
+    for ps in prod_symbols:
+        if "::" in ps:
+            for part in ps.split("::", 1)[1].split("."):
+                if part and part not in primary_anchors:
+                    primary_anchors.append(part)
+    exc_names = [e["exception"] for e in prod_slice["raised_exceptions"] if isinstance(e, dict) and e.get("exception")]
+    warn_names = [c for w in prod_slice["emitted_warnings"] if isinstance(w, dict) for c in (w.get("categories") or []) if c]
+    for hi_sym in planned_calls + exc_names + warn_names + prod_slice["dotted_modules"]:
+        if hi_sym and hi_sym not in primary_anchors:
+            primary_anchors.append(hi_sym)
+
+    for sym in prod_slice["anchor_symbols"] + [s for s in prod_slice["prod_stems"] if s.lower() not in generic_stems] + prod_slice["plugin_aliases"] + prod_slice["dotted_modules"]:
+        if sym and sym not in raw_anchors:
+            raw_anchors.append(sym)
+
+    primary_low = [a.lower() for a in primary_anchors if len(a) >= 2]
+    anchors_low = [a.lower() for a in raw_anchors if len(a) >= 2]
+    secondary_low = [a for a in anchors_low if a not in set(primary_low)]
+    dotted_anchors = [a for a in raw_anchors if "." in a and not a.replace(".", "").isdigit()]
+    version_tuples = re.findall(r"\b(\d+)\.(\d+)\b", " ".join(raw_anchors))
+
+    gates = _scan_config_and_conftest(repo)
+    all_test_files = iter_test_files(repo)
+    explicit_files = iter_test_files(repo, direct_scopes) if direct_scopes else []
+    explicit_set = set(explicit_files)
+
+    # 2. Repo-wide marker, reflection, and string-path scan
+    marker_tokens = ("xfail", "mark.skip", "pytest.skip", "skiptest", "skipif", "importorskip", "version_info", "str_to_version", "skip_if")
+    reflect_tokens = ("__dict__", "getmembers(")
+    marker_hits: list[dict[str, Any]] = []
+    indirect_couplings: list[dict[str, Any]] = []
+    anchor_file_scores: list[tuple[int, str]] = []
+    ast_candidates: list[tuple[tuple[int, int, int, int, int, int], str, str]] = []
+
+    for rel in all_test_files:
+        try:
+            txt = (repo / rel).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        txt_low = txt.lower()
+        p_hits = sum(1 for a in primary_low if a in txt_low)
+        s_hits = sum(1 for a in secondary_low if a in txt_low)
+        a_score = 3 * p_hits + s_hits
+        if a_score > 0:
+            anchor_file_scores.append((a_score, rel))
+        in_exp = int(rel in explicit_set)
+        ver_hit = int(any((f"{maj}, {mn}" in txt or f"{maj}.{mn}" in txt) for maj, mn in version_tuples))
+        dot_hit = int(any(da in txt for da in dotted_anchors))
+        ref_hit = int(any(rt in txt for rt in reflect_tokens))
+        mk_hit = any(mt in txt_low for mt in marker_tokens)
+        xfail_raises_hit = int("xfail" in txt_low and "raises=" in txt_low and p_hits >= 2)
+        xfail_hit = int("xfail" in txt_low and a_score > 0)
+        if (mk_hit and (in_exp or ver_hit or (not anchors_low and not version_tuples) or a_score > 0)) or dot_hit or (ref_hit and (in_exp or not anchors_low or a_score > 0)):
+            ast_candidates.append(((in_exp, dot_hit, ver_hit, xfail_raises_hit, xfail_hit, a_score), rel, txt))
+
+    ast_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], -item[0][3], -item[0][4], -item[0][5], item[1]))
+    ranked_marker_hits: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
+    for _, rel, txt in ast_candidates[:60]:
+        try:
+            tree = ast.parse(txt)
+        except SyntaxError:
+            continue
+        txt_lines = txt.splitlines()
+
+        def scan_defs(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
+            for node in body:
+                if isinstance(node, ast.ClassDef):
+                    scan_defs(node.body, (*scope, node.name))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if not node.name.startswith("test"):
+                        continue
+                    tid = f"{rel}::{'.'.join((*scope, node.name))}"
+                    decs_str = " | ".join(ast.unparse(d) for d in node.decorator_list)
+                    decs_low = decs_str.lower()
+                    start_ln = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                    end_ln = node.end_lineno or node.lineno
+                    seg = "\n".join(txt_lines[max(0, start_ln - 1) : end_ln])
+                    seg_low = (decs_str + "\n" + seg).lower()
+                    if any(mt in seg_low for mt in marker_tokens):
+                        m_anc = [a for a in raw_anchors if a.lower() in seg_low]
+                        m_ver = [f"{maj}.{mn}" for (maj, mn) in version_tuples if f"{maj}, {mn}" in seg or f"{maj}.{mn}" in seg]
+                        if m_anc or m_ver or (rel in explicit_set and ("xfail" in decs_low or "skip" in decs_low)):
+                            dec_prim = sum(1 for a in primary_low if a in decs_low)
+                            seg_prim = sum(1 for a in primary_low if a in seg_low)
+                            xf_raises_p = int("xfail" in decs_low and "raises=" in decs_low and dec_prim >= 1)
+                            rank_key = (
+                                xf_raises_p,
+                                dec_prim,
+                                len(m_ver),
+                                int(rel in explicit_set),
+                                seg_prim,
+                                len(m_anc),
+                            )
+                            ranked_marker_hits.append((
+                                rank_key,
+                                {
+                                    "id": tid,
+                                    "line": node.lineno,
+                                    "matched": (m_anc + m_ver)[:4],
+                                    "decorator_or_guard": decs_str[:120] if decs_str else "inline_version_or_skip_guard",
+                                },
+                            ))
+                    str_consts = [s.value for s in ast.walk(node) if isinstance(s, ast.Constant) and isinstance(s.value, str)]
+                    m_dot = [da for da in dotted_anchors if any(da in sc for sc in str_consts)]
+                    has_dict = "__dict__" in seg or "getmembers(" in seg
+                    if m_dot or (has_dict and (not anchors_low or any(a in seg_low for a in anchors_low))):
+                        indirect_couplings.append({
+                            "id": tid,
+                            "line": node.lineno,
+                            "kind": "STRING_MODULE_PATH" if m_dot else "NAMESPACE_DICT_INTROSPECTION",
+                            "detail": m_dot[:3] if m_dot else ["__dict__/getmembers"],
+                        })
+
+        scan_defs(tree.body)
+
+    ranked_marker_hits.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], -item[0][3], -item[0][4], -item[0][5], item[1]["id"]))
+    marker_hits = [item[1] for item in ranked_marker_hits]
+
+    # 3. Three-Layer Cross-File RepoTestGraph (Module 1)
+    anchor_file_scores.sort(key=lambda x: (-x[0], x[1]))
+    seed_files: list[str] = list(explicit_files)
+    cross_file_bases: list[dict[str, Any]] = []
+    interception_hazards: list[dict[str, Any]] = []
+    stem_matched_files: list[str] = []
+
+    if not args.no_repo_graph:
+        graph = repo_graph.build_or_load_repo_test_graph(repo)
+        # Prioritize anchor-matched files ahead of broad alphabetical stem buckets
+        for _, af in anchor_file_scores[:6]:
+            if af not in seed_files:
+                seed_files.append(af)
+        stem_map = graph.get("stem_to_files", {})
+        a_score_dict = dict(anchor_file_scores)
+        for st in [s for s in prod_slice["prod_stems"] if s.lower() not in generic_stems] + [pa.lower() for pa in prod_slice["plugin_aliases"]]:
+            ranked_stems = sorted(stem_map.get(st, []), key=lambda f: (-a_score_dict.get(f, 0), f))
+            for mf in ranked_stems[:6]:
+                if mf not in stem_matched_files:
+                    stem_matched_files.append(mf)
+                if mf not in seed_files:
+                    seed_files.append(mf)
+        cross_file_bases = repo_graph.resolve_cross_file_inherited_tests(graph, seed_files[:12], anchors_low)
+        for cfb in cross_file_bases[:3]:
+            bf = cfb["base_file"]
+            if bf not in seed_files:
+                seed_files.insert(0, bf)
+        prio_calls = set(planned_calls) | {p.rsplit(".", 1)[-1] for p in planned_calls}
+        interception_hazards = repo_graph.detect_interception_hazards(
+            graph, prod_slice, set(seed_files[:12]), priority_calls=prio_calls, anchors_low=anchors_low
+        )
+    else:
+        for _, af in anchor_file_scores[:8]:
+            if af not in seed_files:
+                seed_files.append(af)
+
+    file_profiles = []
+    for rel in seed_files[:7]:
+        prof = _profile_file_with_sibling_matrix(repo, rel, anchors_low)
+        if prof is not None:
+            file_profiles.append(prof)
+
+    # 4. Assemble deduplicated must_audit_candidates
+    must_audit: list[dict[str, str]] = []
+    seen_ma: set[str] = set()
+
+    def add_ma(tid: str, src_tag: str) -> None:
+        if tid and tid not in seen_ma and len(must_audit) < 8:
+            seen_ma.add(tid)
+            must_audit.append({"test_id": tid, "source": src_tag})
+
+    for mh in marker_hits[:3]:
+        add_ma(mh["id"], "MARKER_OR_VERSION_GUARD")
+    for ih in interception_hazards[:3]:
+        add_ma(ih["test_id"], "INTERCEPT_HAZARD")
+    for ic in indirect_couplings[:2]:
+        add_ma(ic["id"], ic["kind"])
+    for cfb in cross_file_bases[:2]:
+        for btid in cfb["top_valid_base_test_ids"][:2]:
+            add_ma(btid, "CROSS_FILE_BASE_SUITE")
+    for fp in file_profiles[:3]:
+        if fp["sibling_matrix"]:
+            add_ma(fp["sibling_matrix"][0]["id"], "TOP_CANONICAL_OR_PARAMETRIZED_HOME")
+
+    full_card = {
+        "version": FV_VERSION,
+        "ok": True,
+        "stage1_route": anchor_doc.get("stage1_route", args.stage1_route or "UNKNOWN"),
+        "prod_ast_slice": {
+            "signatures": prod_slice["signatures"][:5],
+            "raised_exceptions": prod_slice["raised_exceptions"][:6],
+            "emitted_warnings": prod_slice["emitted_warnings"][:4],
+            "dotted_modules": prod_slice["dotted_modules"][:6],
+            "plugin_aliases": prod_slice["plugin_aliases"][:6],
+        },
+        "repo_gates": gates,
+        "cross_file_base_suites": cross_file_bases[:5],
+        "interception_hazards": interception_hazards[:6],
+        "stem_isomorphic_files": stem_matched_files[:8],
+        "marker_and_version_guards": marker_hits[:8],
+        "indirect_couplings": indirect_couplings[:8],
+        "candidate_files_and_siblings": file_profiles,
+        "must_audit_candidates": must_audit,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+    }
+    if args.out_card:
+        out_p = Path(args.out_card)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(full_card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    cap = max(MIN_MAX_BYTES, min(args.max_bytes, MAX_BYTES_CEILING))
+    tiers = [(5, 5, 5, 5), (4, 4, 4, 4), (3, 3, 3, 3), (2, 2, 2, 2), (1, 2, 1, 1)]
+    compact: dict[str, Any] = full_card
+    for n_fp, n_sib, n_mk, n_hz in tiers:
+        trim_fp = []
+        for fp in file_profiles[:n_fp]:
+            fpc = dict(fp)
+            fpc["sibling_matrix"] = fp["sibling_matrix"][:n_sib]
+            trim_fp.append(fpc)
+        compact = {
+            **full_card,
+            "cross_file_base_suites": cross_file_bases[:max(1, n_hz - 1)],
+            "interception_hazards": interception_hazards[:n_hz],
+            "marker_and_version_guards": marker_hits[:n_mk],
+            "indirect_couplings": indirect_couplings[:n_mk],
+            "candidate_files_and_siblings": trim_fp,
+            "saved_card_path": str(args.out_card) if args.out_card else None,
+        }
+        if _json_bytes(compact) + 64 <= cap:
+            break
+    _emit_simple(compact, cap)
+    return 0
+
+
+def cmd_verify_assertions(args: argparse.Namespace) -> int:
+    """Tiered de-biased assertion verifier (replaces misleading NO_UPDATE label)."""
+    t0 = time.monotonic()
+    repo = Path(args.repository).resolve()
+    if not repo.is_dir():
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"REPOSITORY_NOT_FOUND: {repo}"}, args.max_bytes)
+        return 1
+
+    gates = _scan_config_and_conftest(repo)
+    test_ids = [t.strip() for t in (args.tests or "").split(",") if t.strip()]
+    results: list[dict[str, Any]] = []
+
+    for tid in test_ids[:16]:
+        if "::" not in tid:
+            results.append({"id": tid, "verdict": "INVALID_TEST_ID"})
+            continue
+        rel_path, qual_sym = tid.split("::", 1)
+        fpath = repo / rel_path
+        if not fpath.is_file():
+            results.append({"id": tid, "verdict": "FILE_NOT_FOUND"})
+            continue
+        try:
+            with tokenize.open(fpath) as stream:
+                src = stream.read()
+            tree = ast.parse(src)
+        except Exception as exc:
+            results.append({"id": tid, "verdict": "PARSE_ERROR", "detail": str(exc)[:80]})
+            continue
+
+        target_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+
+        def locate(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
+            nonlocal target_node
+            for node in body:
+                if isinstance(node, ast.ClassDef):
+                    locate(node.body, (*scope, node.name))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if ".".join((*scope, node.name)) == qual_sym:
+                        target_node = node
+
+        locate(tree.body)
+        if target_node is None:
+            results.append({"id": tid, "verdict": "SYMBOL_NOT_FOUND"})
+            continue
+
+        raises_list: list[dict[str, str]] = []
+        warns_list: list[str] = []
+        kw_args_seen: set[str] = set()
+        called_funcs: set[str] = set()
+        unconstrained_mocks = False
+
+        for sub in ast.walk(target_node):
+            if isinstance(sub, ast.Call):
+                fn_d = repo_graph._dotted_expr(sub.func)
+                fn_l = fn_d.rsplit(".", 1)[-1]
+                if fn_l:
+                    called_funcs.add(fn_l)
+                for kw in sub.keywords:
+                    if kw.arg:
+                        kw_args_seen.add(kw.arg)
+                if fn_l in {"raises", "assertRaises", "assertRaisesRegex"}:
+                    exc_t = repo_graph._dotted_expr(sub.args[0]).rsplit(".", 1)[-1] if sub.args else ""
+                    m_str = ""
+                    for kw in sub.keywords:
+                        if kw.arg == "match" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            m_str = kw.value.value
+                    if not m_str and fn_l == "assertRaisesRegex" and len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant):
+                        m_str = str(sub.args[1].value)
+                    raises_list.append({"exception": exc_t, "match": m_str[:80]})
+                elif fn_l in {"warns", "assertWarns", "assertWarnsRegex"}:
+                    w_t = repo_graph._dotted_expr(sub.args[0]).rsplit(".", 1)[-1] if sub.args else "Warning"
+                    warns_list.append(w_t)
+                elif fn_l in {"Mock", "MagicMock", "AsyncMock"}:
+                    kws = {kw.arg for kw in sub.keywords if kw.arg}
+                    if not (kws & {"spec", "spec_set", "autospec"}):
+                        unconstrained_mocks = True
+
+        conflict_reasons: list[str] = []
+        if args.expect_exception and raises_list:
+            for r_item in raises_list:
+                if r_item["exception"] and r_item["exception"] != args.expect_exception:
+                    conflict_reasons.append(f"ASSERTS_OLD_EXCEPTION:{r_item['exception']}!=expected:{args.expect_exception}")
+        if args.sample_new_error_message and raises_list:
+            for r_item in raises_list:
+                pat = r_item.get("match", "")
+                if pat:
+                    try:
+                        if not re.search(pat, args.sample_new_error_message):
+                            conflict_reasons.append(f"REGEX_MISMATCH_ON_NEW_MESSAGE:match={pat!r}")
+                    except re.error:
+                        if pat not in args.sample_new_error_message:
+                            conflict_reasons.append(f"SUBSTR_MISMATCH_ON_NEW_MESSAGE:match={pat!r}")
+        if args.changed_param and args.changed_param in kw_args_seen:
+            conflict_reasons.append(f"PASSES_CHANGED_KEYWORD_ARG:{args.changed_param}")
+        if args.new_warning and gates.get("filterwarnings_error") and not warns_list:
+            if not args.target_call or args.target_call in called_funcs:
+                conflict_reasons.append(f"UNCAUGHT_NEW_WARNING_UNDER_FILTERWARNINGS_ERROR:{args.new_warning}")
+        if args.new_mock_attr and unconstrained_mocks:
+            conflict_reasons.append(f"UNCONSTRAINED_MOCK_TRUTHY_HAZARD_ON_ATTR:{args.new_mock_attr}")
+
+        verdict = (
+            "DIRECT_CONFLICT_MODE_A"
+            if conflict_reasons
+            else "LEGACY_ASSERTIONS_PASS__CHECK_MODE_B_IF_CLAUSE_UNCOVERED"
+        )
+        results.append({
+            "id": tid,
+            "verdict": verdict,
+            "conflict_reasons": conflict_reasons,
+            "raises_checked": raises_list[:4],
+            "warns_checked": warns_list[:3],
+            "kw_args_seen": sorted(kw_args_seen)[:10],
+            "unconstrained_mock": unconstrained_mocks,
+        })
+
+    payload = {
+        "version": FV_VERSION,
+        "ok": True,
+        "filterwarnings_error_gate": gates.get("filterwarnings_error", False),
+        "results": results,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+    }
+    _emit_simple(payload, args.max_bytes)
+    return 0
+
+
+def _validate_single_test_identity(repo: Path, test_id: str) -> str | None:
+    if "::" not in test_id:
+        return "MISSING_DOUBLE_COLON"
+    rel_path, sym = test_id.split("::", 1)
+    if not _PORTABLE_TEST_RE.search(rel_path) or not rel_path.endswith(".py") or ".." in Path(rel_path).parts:
+        return "INVALID_TEST_PATH"
+    fpath = repo / rel_path
+    if not fpath.is_file() or fpath.is_symlink():
+        return "TEST_FILE_NOT_FOUND"
+    defs = collect_test_defs(repo, rel_path)
+    cnt = sum(1 for d in defs if d["symbol"] == sym)
+    if cnt == 0:
+        return "SOURCE_TEST_NOT_FOUND"
+    if cnt > 1:
+        return "SOURCE_TEST_AMBIGUOUS"
+    return None
+
+
+def cmd_audit_draft(args: argparse.Namespace) -> int:
+    """Deterministic pre-finalize audit enforcing Clause Short-Circuit (S1), Mode-B 1-Home Cap (S2),
+    and Must-Audit Empty-List / Mode-C New-Test Placement verification (S3)."""
+    repo = Path(args.repository).resolve()
+    ledger_path = Path(args.ledger)
+    if not ledger_path.is_file():
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"LEDGER_NOT_FOUND: {ledger_path}"}, args.max_bytes)
+        return 1
+    try:
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"LEDGER_JSON_INVALID: {exc}"}, args.max_bytes)
+        return 1
+
+    spec_card: dict[str, Any] = {}
+    if args.spec_card and Path(args.spec_card).is_file():
+        try:
+            spec_card = json.loads(Path(args.spec_card).read_text(encoding="utf-8"))
+        except Exception:
+            spec_card = {}
+
+    stage1_route = str(ledger.get("stage1_route") or spec_card.get("stage1_route") or "1A_FULL_PROSE")
+    raw_selected = list(ledger.get("selected") or [])
+    excluded_map = {
+        str(x.get("test_id", "")): str(x.get("reason", ""))
+        for x in (ledger.get("excluded_must_audit") or [])
+        if isinstance(x, dict) and x.get("test_id")
+    }
+
+    violations: list[dict[str, Any]] = []
+    pruned_by_s1: list[str] = []
+
+    # Step 0: Verify source identities first (protects contract.py MAX_VALIDATIONS=3)
+    valid_selected: list[dict[str, str]] = []
+    seen_sel: set[str] = set()
+    for item in raw_selected:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("test_id", "")).strip()
+        if not tid or tid in seen_sel:
+            continue
+        seen_sel.add(tid)
+        err = _validate_single_test_identity(repo, tid)
+        if err:
+            violations.append({"rule": "IDENTITY_CHECK", "test_id": tid, "error": err})
+            continue
+        mode = str(item.get("mode", "MODE_A")).upper()
+        if mode not in {"MODE_A", "MODE_B"}:
+            mode = "MODE_A"
+        valid_selected.append({
+            "test_id": tid,
+            "clause_id": str(item.get("clause_id", "C1")).strip() or "C1",
+            "mode": mode,
+            "reason": str(item.get("reason", "verified against contract")).strip() or "verified against contract",
+        })
+
+    # Rule S1: Clause-Level Conflict-First Short-Circuit on 1A_FULL_PROSE
+    if not args.no_short_circuit and stage1_route == "1A_FULL_PROSE":
+        mode_a_clauses = {it["clause_id"] for it in valid_selected if it["mode"] == "MODE_A"}
+        kept_after_s1: list[dict[str, str]] = []
+        for it in valid_selected:
+            if it["mode"] == "MODE_B" and it["clause_id"] in mode_a_clauses:
+                if args.auto_prune_s1:
+                    pruned_by_s1.append(it["test_id"])
+                    continue
+                violations.append({
+                    "rule": "RULE_S1_SHORT_CIRCUIT_MODE_B_ON_COVERED_1A_CLAUSE",
+                    "test_id": it["test_id"],
+                    "clause_id": it["clause_id"],
+                    "fix": f"Clause {it['clause_id']} already has direct MODE_A conflict coverage on 1A_FULL_PROSE; drop redundant MODE_B sibling expansion (or pass --auto-prune-s1).",
+                })
+            kept_after_s1.append(it)
+        valid_selected = kept_after_s1
+
+    # Rule S2: Mode-B Large-Class / Large-File 1-Home Cardinality Cap
+    if not args.no_short_circuit:
+        file_cap_cache: dict[str, int] = {}
+        by_clause_file: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for it in valid_selected:
+            if it["mode"] == "MODE_B":
+                rel_p = it["test_id"].split("::", 1)[0]
+                by_clause_file[(it["clause_id"], rel_p)].append(it["test_id"])
+        for (cid, rel_p), tids in by_clause_file.items():
+            if rel_p not in file_cap_cache:
+                prof = _profile_file_with_sibling_matrix(repo, rel_p, [])
+                file_cap_cache[rel_p] = prof["mode_b_cardinality_cap"] if prof else 1
+            cap_n = file_cap_cache[rel_p]
+            if len(tids) > cap_n:
+                violations.append({
+                    "rule": "RULE_S2_MODE_B_CARDINALITY_CAP_EXCEEDED",
+                    "clause_id": cid,
+                    "path": rel_p,
+                    "cap": cap_n,
+                    "selected_mode_b_siblings": tids,
+                    "fix": f"Keep ONLY the single best canonical/@parametrize/coverage-gap home in {rel_p} for backward-compatible clause {cid} (unless siblings directly fail under MODE_A).",
+                })
+
+    # Rule S3: Must-Audit Empty-List Guard & Mode-C New-Test Placement Sidecar
+    placement = ledger.get("new_test_placement")
+    if not valid_selected and not violations:
+        high_prio_sources = {"MARKER_OR_VERSION_GUARD", "INTERCEPT_HAZARD", "STRING_MODULE_PATH", "NAMESPACE_DICT_INTROSPECTION", "CROSS_FILE_BASE_SUITE", "TOP_CANONICAL_OR_PARAMETRIZE_HOME", "TOP_CANONICAL_OR_PARAMETRIZED_HOME"}
+        for ma in (spec_card.get("must_audit_candidates") or [])[:4]:
+            ma_id = ma.get("test_id", "")
+            if ma_id and ma.get("source") in high_prio_sources and ma_id not in excluded_map:
+                violations.append({
+                    "rule": "RULE_S3_UNAUDITED_MUST_AUDIT_CANDIDATE",
+                    "test_id": ma_id,
+                    "source": ma.get("source"),
+                    "fix": f"Inspect {ma_id} ({ma.get('source')}) before returning an empty list: either select it or record an explicit exclusion reason in excluded_must_audit.",
+                })
+
+    ok = len(violations) == 0
+    by_path_syms: dict[str, list[str]] = defaultdict(list)
+    by_path_reasons: dict[str, list[str]] = defaultdict(list)
+    for it in valid_selected:
+        p_rel, sym = it["test_id"].split("::", 1)
+        by_path_syms[p_rel].append(sym)
+        tag_r = f"[{it['clause_id']}:{it['mode']}] {it['reason']}"
+        if tag_r not in by_path_reasons[p_rel]:
+            by_path_reasons[p_rel].append(tag_r)
+
+    draft_doc = {
+        "candidates": [
+            {
+                "path": p_rel,
+                "symbols": by_path_syms[p_rel],
+                "reason": "; ".join(by_path_reasons[p_rel])[:280],
+            }
+            for p_rel in sorted(by_path_syms.keys())
+        ]
+    }
+
+    if ok and args.out_draft:
+        od = Path(args.out_draft)
+        od.parent.mkdir(parents=True, exist_ok=True)
+        od.write_text(json.dumps(draft_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    placement_written = None
+    if ok and not valid_selected and isinstance(placement, dict) and placement.get("target_file") and args.planning_dir:
+        pdir = Path(args.planning_dir)
+        if pdir.is_dir() and os.access(pdir, os.W_OK):
+            pl_file = pdir / "new-test-placement.json"
+            pl_file.write_text(json.dumps(placement, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            placement_written = str(pl_file)
+
+    result = {
+        "version": FV_VERSION,
+        "ok": ok,
+        "status": "AUDIT_PASS" if ok else "AUDIT_VIOLATIONS",
+        "stage1_route": stage1_route,
+        "selected_count": len(valid_selected),
+        "pruned_by_s1": pruned_by_s1,
+        "violations": violations,
+        "out_draft": str(args.out_draft) if (ok and args.out_draft) else None,
+        "new_test_placement_written": placement_written,
+    }
+    _emit_simple(result, args.max_bytes)
+    return 0 if ok else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--runtime", default=argparse.SUPPRESS, help="Path to offline fv-runtime site-packages")
@@ -1664,6 +2377,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_rc.add_argument("--anchors", default="", help="Comma-separated target symbols, dotted modules, or version numbers")
     p_rc.add_argument("--paths", default=None, help="Optional comma-separated candidate test paths or globs")
 
+    p_csc = sub.add_parser("compile-spec-card", parents=[common])
+    p_csc.add_argument("--repository", required=True)
+    p_csc.add_argument("--anchors-json", default=None, help="Path to /tmp/anchors.json")
+    p_csc.add_argument("--prod-symbols", default=None, help="Comma-separated path::symbol or path production anchors")
+    p_csc.add_argument("--planned-calls", default=None, help="Optional comma-separated newly introduced syscalls/collaborators")
+    p_csc.add_argument("--anchors", default="", help="Optional comma-separated extra keywords/config keys/versions")
+    p_csc.add_argument("--paths", default=None, help="Optional comma-separated candidate test paths or globs")
+    p_csc.add_argument("--stage1-route", default=None)
+    p_csc.add_argument("--out-card", default="/tmp/compiled_spec_card.json")
+    p_csc.add_argument("--no-repo-graph", action="store_true", help="Ablation flag disabling 3-layer cross-file RepoTestGraph")
+
+    p_va = sub.add_parser("verify-assertions", parents=[common])
+    p_va.add_argument("--repository", required=True)
+    p_va.add_argument("--tests", required=True, help="Comma-separated path::symbol test identities")
+    p_va.add_argument("--expect-exception", default=None)
+    p_va.add_argument("--sample-new-error-message", default=None)
+    p_va.add_argument("--changed-param", default=None)
+    p_va.add_argument("--new-warning", default=None)
+    p_va.add_argument("--target-call", default=None)
+    p_va.add_argument("--new-mock-attr", default=None)
+
+    p_ad = sub.add_parser("audit-draft", parents=[common])
+    p_ad.add_argument("--repository", required=True)
+    p_ad.add_argument("--ledger", required=True, help="Path to /tmp/clause_ledger.json")
+    p_ad.add_argument("--spec-card", default="/tmp/compiled_spec_card.json")
+    p_ad.add_argument("--out-draft", default="/tmp/audited_draft.json")
+    p_ad.add_argument("--planning-dir", default="/workspace/openspec/changes")
+    p_ad.add_argument("--auto-prune-s1", action="store_true")
+    p_ad.add_argument("--no-short-circuit", action="store_true", help="Ablation flag disabling Rule S1 & S2 short-circuit gates")
+
     return parser
 
 
@@ -1681,6 +2424,9 @@ def main() -> int:
         "mypy-diff": cmd_mypy_diff,
         "z3-verify": cmd_z3_verify,
         "repo-constraints": cmd_repo_constraints,
+        "compile-spec-card": cmd_compile_spec_card,
+        "verify-assertions": cmd_verify_assertions,
+        "audit-draft": cmd_audit_draft,
     }
     return dispatch[args.command](args)
 

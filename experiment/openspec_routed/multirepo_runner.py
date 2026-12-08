@@ -36,6 +36,7 @@ import yaml
 from .issue_enrichment import load_verified_issue_cache, render_task_markdown
 from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
 from .openspec_v3_overlay import render_openspec_v3_config_yaml, render_v3_prompt_overlay
+from .openspec_v4_overlay import render_openspec_v4_config_yaml, render_v4_prompt_overlay
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -102,6 +103,9 @@ def build_effective_prompt(
     with_ti: bool = True,
     spec_version: str = "v2.4",
     implicit_probe: bool = True,
+    v4_spec_compiler: bool = True,
+    v4_repo_graph: bool = True,
+    v4_short_circuit: bool = True,
 ) -> str:
     if str(BENCH) not in sys.path:
         sys.path.insert(0, str(BENCH))
@@ -110,7 +114,14 @@ def build_effective_prompt(
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    if spec_version == "v3":
+    if spec_version == "v4":
+        base += render_v4_prompt_overlay(
+            fv_tools=fv_enabled,
+            spec_compiler=v4_spec_compiler,
+            repo_graph_on=v4_repo_graph,
+            short_circuit=v4_short_circuit,
+        )
+    elif spec_version == "v3":
         base += render_v3_prompt_overlay(fv_tools=fv_enabled, implicit_probe=implicit_probe)
     elif spec_version == "v2.4":
         base += render_routed_prompt_overlay(fv_tools=fv_enabled)
@@ -475,9 +486,15 @@ def prepare_split_run(
     fv_gate_policy: str = "stage1-route-gated-v1",
     spec_version: str = "v2.4",
     implicit_probe: bool = True,
+    subset_mode: str = "active",
+    v4_spec_compiler: bool = True,
+    v4_repo_graph: bool = True,
+    v4_short_circuit: bool = True,
 ) -> dict[str, Any]:
-    if spec_version not in {"v2.4", "v3"}:
+    if spec_version not in {"v2.4", "v3", "v4"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
+    if subset_mode not in {"active", "negative", "full"}:
+        raise ValueError(f"Unsupported subset_mode: {subset_mode}")
     if output_dir.exists():
         raise ValueError(f"Output directory already exists: {output_dir}")
     split_manifest = read_json(data_root / "split-manifest.json")
@@ -487,9 +504,14 @@ def prepare_split_run(
 
     active_rows = [
         r for r in split_manifest["records"]
-        if r["split"] == split_name and r["active"] is True
+        if r["split"] == split_name
+        and (
+            (subset_mode == "active" and r["active"] is True)
+            or (subset_mode == "negative" and r["active"] is False)
+            or (subset_mode == "full")
+        )
     ]
-    assert active_rows, f"No active rows found for split={split_name}"
+    assert active_rows, f"No rows found for split={split_name}, subset_mode={subset_mode}"
 
     output_dir.mkdir(parents=True)
     exec_root = output_dir / "execution-root"
@@ -531,7 +553,18 @@ def prepare_split_run(
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
     effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
-    if spec_version == "v3":
+    eff_v4_compiler = bool(v4_spec_compiler) if spec_version == "v4" else False
+    eff_v4_graph = bool(v4_repo_graph) if spec_version == "v4" else False
+    eff_v4_short = bool(v4_short_circuit) if spec_version == "v4" else False
+
+    if spec_version == "v4":
+        cfg_v1_text = render_openspec_v4_config_yaml(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph, short_circuit=eff_v4_short
+        )
+        cfg_fv_text = render_openspec_v4_config_yaml(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph, short_circuit=eff_v4_short
+        )
+    elif spec_version == "v3":
         cfg_v1_text = render_openspec_v3_config_yaml(fv_tools=False, implicit_probe=effective_implicit_probe)
         cfg_fv_text = render_openspec_v3_config_yaml(fv_tools=True, implicit_probe=effective_implicit_probe)
     else:
@@ -541,10 +574,22 @@ def prepare_split_run(
     assert len(cfg_fv_text.encode("utf-8")) <= 9200, "openspec-config-fv.yaml exceeded 9,200 B cap"
 
     prompt_v1_text = build_effective_prompt(
-        fv_enabled=False, with_ti=with_ti, spec_version=spec_version, implicit_probe=effective_implicit_probe
+        fv_enabled=False,
+        with_ti=with_ti,
+        spec_version=spec_version,
+        implicit_probe=effective_implicit_probe,
+        v4_spec_compiler=eff_v4_compiler,
+        v4_repo_graph=eff_v4_graph,
+        v4_short_circuit=eff_v4_short,
     )
     prompt_fv_text = build_effective_prompt(
-        fv_enabled=True, with_ti=with_ti, spec_version=spec_version, implicit_probe=effective_implicit_probe
+        fv_enabled=True,
+        with_ti=with_ti,
+        spec_version=spec_version,
+        implicit_probe=effective_implicit_probe,
+        v4_spec_compiler=eff_v4_compiler,
+        v4_repo_graph=eff_v4_graph,
+        v4_short_circuit=eff_v4_short,
     )
 
     (exec_root / "prompts").mkdir(parents=True)
@@ -587,7 +632,7 @@ def prepare_split_run(
         )
         route = rendered["readiness_score"]["stage1_route"]
         fv_enabled = (route != "1B_SHORT_ANCHORED") if fv_gate_policy == "stage1-route-gated-v1" else True
-        mount_fv_tools = bool(fv_enabled or effective_implicit_probe)
+        mount_fv_tools = bool(fv_enabled or effective_implicit_probe or eff_v4_compiler or eff_v4_short)
 
         t_dir = output_dir / "tasks" / tid
         ws_dir = t_dir / "workspace"
@@ -637,19 +682,26 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
-    version_tag = (
-        "openspec-routed-v2.4-multirepo-250k"
-        if spec_version == "v2.4"
-        else (
+    if spec_version == "v4":
+        version_tag = (
+            f"openspec-routed-v4-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-s{int(eff_v4_short)}-250k"
+        )
+    elif spec_version == "v2.4":
+        version_tag = "openspec-routed-v2.4-multirepo-250k"
+    else:
+        version_tag = (
             "openspec-routed-v3-full-multirepo-250k"
             if effective_implicit_probe
             else "openspec-routed-v3-norm-only-multirepo-250k"
         )
-    )
     plan = {
         "version": version_tag,
         "spec_version": spec_version,
+        "subset_mode": subset_mode,
         "implicit_probe": effective_implicit_probe,
+        "v4_spec_compiler": eff_v4_compiler,
+        "v4_repo_graph": eff_v4_graph,
+        "v4_short_circuit": eff_v4_short,
         "created_at": now_utc(),
         "split": split_name,
         "with_ti": with_ti,
@@ -742,6 +794,7 @@ assert val["structure_valid"] is True and val["identity_valid"] is True, f"contr
 
 fv_expect = os.environ.get("EXPECT_FV") == "1"
 rc_expect = os.environ.get("EXPECT_REPO_CONSTRAINTS") == "1"
+csc_expect = os.environ.get("EXPECT_COMPILE_SPEC_CARD") == "1"
 if fv_expect:
     fv1 = subprocess.run(["python3", "/run/fv-tools/fv.py", "selftest"], cwd="/workspace", capture_output=True, text=True, check=True)
     assert json.loads(fv1.stdout)["ok"] is True
@@ -750,10 +803,18 @@ if fv_expect:
     if rc_expect:
         fv3 = subprocess.run(["python3", "/run/fv-tools/fv.py", "repo-constraints", "--repository", "/workspace", "--anchors", "test", "--paths", t_path, "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
         assert json.loads(fv3.stdout)["ok"] is True
+    if csc_expect:
+        fv4 = subprocess.run(["python3", "/run/fv-tools/fv.py", "compile-spec-card", "--repository", "/workspace", "--anchors", "test", "--paths", t_path, "--out-card", "/tmp/probe_card.json", "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
+        assert json.loads(fv4.stdout)["ok"] is True
+        fv5 = subprocess.run(["python3", "/run/fv-tools/fv.py", "verify-assertions", "--repository", "/workspace", "--tests", first_id, "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
+        assert json.loads(fv5.stdout)["ok"] is True
+        pathlib.Path("/tmp/probe_ledger.json").write_text(json.dumps({"stage1_route": "1A_FULL_PROSE", "selected": [{"test_id": first_id, "clause_id": "C1", "mode": "MODE_A", "reason": "probe check"}]}), encoding="utf-8")
+        fv6 = subprocess.run(["python3", "/run/fv-tools/fv.py", "audit-draft", "--repository", "/workspace", "--ledger", "/tmp/probe_ledger.json", "--spec-card", "/tmp/probe_card.json", "--out-draft", "/tmp/probe_draft.json"], cwd="/workspace", capture_output=True, text=True, check=True)
+        assert json.loads(fv6.stdout)["ok"] is True
 else:
     assert not pathlib.Path("/run/fv-tools").exists()
 
-print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect}))
+print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect, "compile_spec_card_checked": csc_expect}))
 '''
 
 
@@ -802,6 +863,9 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
         agent_svc["environment"]["EXPECT_FV"] = "1" if mount_fv else "0"
         agent_svc["environment"]["EXPECT_REPO_CONSTRAINTS"] = (
             "1" if (plan.get("spec_version") == "v3" and plan.get("implicit_probe")) else "0"
+        )
+        agent_svc["environment"]["EXPECT_COMPILE_SPEC_CARD"] = (
+            "1" if (plan.get("spec_version") == "v4" and plan.get("v4_spec_compiler")) else "0"
         )
         compose_doc["services"].pop("openspec-detect-proxy", None)
         compose_doc.pop("networks", None)
@@ -1055,6 +1119,9 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
     sealed_count = 0
     failed_count = 0
     positive_tasks = 0
+    negative_tasks = 0
+    negative_true_empty_count = 0
+    new_test_placement_count = 0
     empty_pred_count = 0
     macro_p_list: list[float] = []
     macro_r_list: list[float] = []
@@ -1065,7 +1132,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
 
     tok_totals: list[int] = []
     pred_sizes: list[int] = []
-    rc_calls = z3_calls = mypy_calls = 0
+    rc_calls = csc_calls = ad_calls = z3_calls = mypy_calls = 0
 
     for t in plan["targets"]:
         tid = t["task_id"]
@@ -1080,6 +1147,8 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             failed_count += 1
 
         draft_file = t_dir / "planning-artifacts/detection-draft.json"
+        if (t_dir / "planning-artifacts/new-test-placement.json").is_file():
+            new_test_placement_count += 1
         pred_set: set[str] = set()
         if state == "DETECT_SEALED" and draft_file.is_file():
             dd = read_json(draft_file)
@@ -1115,6 +1184,10 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             by_route[route]["r"].append(r_val)
             by_route[route]["f1"].append(f1_val)
             by_repo[repo].append(f1_val)
+        else:
+            negative_tasks += 1
+            if not pred_set:
+                negative_true_empty_count += 1
 
         usage_file = t_dir / "output/token-usage.json"
         if usage_file.is_file():
@@ -1131,6 +1204,10 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             cmd_blob = "\n".join(cmd_chunks) if cmd_chunks else jtxt
             if "repo-constraints" in cmd_blob:
                 rc_calls += 1
+            if "compile-spec-card" in cmd_blob:
+                csc_calls += 1
+            if "audit-draft" in cmd_blob:
+                ad_calls += 1
             if "z3-verify" in cmd_blob:
                 z3_calls += 1
             if "mypy-diff" in cmd_blob:
@@ -1147,12 +1224,17 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
         "evaluated_at": now_utc(),
         "version": plan.get("version"),
         "spec_version": plan.get("spec_version", "v2.4"),
+        "subset_mode": plan.get("subset_mode", "active"),
         "implicit_probe": bool(plan.get("implicit_probe", False)),
         "split": plan.get("split"),
         "active_total": len(plan["targets"]),
         "sealed_count": sealed_count,
         "failed_count": failed_count,
         "positive_tasks": positive_tasks,
+        "negative_tasks": negative_tasks,
+        "negative_true_empty_count": negative_true_empty_count,
+        "negative_specificity": round(negative_true_empty_count / negative_tasks, 4) if negative_tasks else None,
+        "new_test_placement_count": new_test_placement_count,
         "empty_prediction_count": empty_pred_count,
         "empty_prediction_rate": round(empty_pred_count / positive_tasks, 4) if positive_tasks else 0.0,
         "macro_positive": {
@@ -1188,6 +1270,8 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             "over_200k_count": sum(1 for x in tok_sorted if x >= 200_000),
             "avg_predicted_tests_per_task": round(sum(pred_sizes) / len(pred_sizes), 2) if pred_sizes else 0.0,
             "repo_constraints_called_tasks": rc_calls,
+            "compile_spec_card_called_tasks": csc_calls,
+            "audit_draft_called_tasks": ad_calls,
             "z3_called_tasks": z3_calls,
             "mypy_called_tasks": mypy_calls,
         },
@@ -1203,11 +1287,18 @@ def main() -> int:
     p_prep = sub.add_parser("prepare")
     p_prep.add_argument("--data-root", type=Path, required=True)
     p_prep.add_argument("--split", required=True, choices=("train", "dev", "id_test", "ood_test"))
+    p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
-    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3"))
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4"))
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
+    p_prep.add_argument("--v4-spec-compiler", dest="v4_spec_compiler", action="store_true", default=True)
+    p_prep.add_argument("--no-v4-spec-compiler", dest="v4_spec_compiler", action="store_false")
+    p_prep.add_argument("--v4-repo-graph", dest="v4_repo_graph", action="store_true", default=True)
+    p_prep.add_argument("--no-v4-repo-graph", dest="v4_repo_graph", action="store_false")
+    p_prep.add_argument("--v4-short-circuit", dest="v4_short_circuit", action="store_true", default=True)
+    p_prep.add_argument("--no-v4-short-circuit", dest="v4_short_circuit", action="store_false")
 
     p_probe = sub.add_parser("probe")
     p_probe.add_argument("--output", type=Path, required=True)
@@ -1234,6 +1325,10 @@ def main() -> int:
             with_ti=not args.no_ti,
             spec_version=args.spec_version,
             implicit_probe=args.implicit_probe,
+            subset_mode=args.subset_mode,
+            v4_spec_compiler=args.v4_spec_compiler,
+            v4_repo_graph=args.v4_repo_graph,
+            v4_short_circuit=args.v4_short_circuit,
         )
         print(json.dumps({
             "status": "PREPARED",
