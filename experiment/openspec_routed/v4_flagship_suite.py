@@ -654,11 +654,12 @@ def evaluate_negative_and_placement(*, data_root: Path, output_dir: Path, blind_
         t_dir = Path(t["task_dir"])
         seal_file = t_dir / "seal.json"
         sealed = seal_file.is_file() and read_json(seal_file).get("state") == "DETECT_SEALED"
-        if sealed:
-            n_sealed += 1
+        if not sealed:
+            continue
+        n_sealed += 1
         draft_file = t_dir / "planning-artifacts/detection-draft.json"
         preds: set[str] = set()
-        if sealed and draft_file.is_file():
+        if draft_file.is_file():
             dd = read_json(draft_file)
             for c in dd.get("candidates") or []:
                 for s in c.get("symbols") or []:
@@ -684,6 +685,7 @@ def evaluate_negative_and_placement(*, data_root: Path, output_dir: Path, blind_
                     if any(str(Path(gf).parent.as_posix()) == pred_dir for gf in gt_tfiles):
                         n_same_dir_hit += 1
 
+    denom = n_sealed if n_sealed else 0
     res = {
         "schema": "v4-negative-specificity-and-placement-v1",
         "evaluated_at": now_utc(),
@@ -692,17 +694,17 @@ def evaluate_negative_and_placement(*, data_root: Path, output_dir: Path, blind_
         "total_negative_tasks": n_total,
         "sealed_count": n_sealed,
         "true_empty_count": n_true_empty,
-        "specificity_true_empty_rate": round(n_true_empty / n_total, 4) if n_total else 0.0,
+        "specificity_true_empty_rate": round(n_true_empty / denom, 4) if denom else 0.0,
         "total_false_positive_methods": total_false_positives,
-        "avg_fp_per_negative_pr": round(total_false_positives / n_total, 3) if n_total else 0.0,
+        "avg_fp_per_negative_pr": round(total_false_positives / denom, 3) if denom else 0.0,
         "mode_c_placement": {
             "emitted_count": n_placement_emitted,
             "exact_file_top1_hits": n_exact_file_hit,
             "same_directory_hits": n_same_dir_hit,
             "exact_file_accuracy_over_emitted": round(n_exact_file_hit / n_placement_emitted, 4) if n_placement_emitted else 0.0,
             "same_dir_accuracy_over_emitted": round(n_same_dir_hit / n_placement_emitted, 4) if n_placement_emitted else 0.0,
-            "exact_file_accuracy_over_all_negative": round(n_exact_file_hit / n_total, 4) if n_total else 0.0,
-            "same_dir_accuracy_over_all_negative": round(n_same_dir_hit / n_total, 4) if n_total else 0.0,
+            "exact_file_accuracy_over_all_negative": round(n_exact_file_hit / denom, 4) if denom else 0.0,
+            "same_dir_accuracy_over_all_negative": round(n_same_dir_hit / denom, 4) if denom else 0.0,
         },
     }
     out_name = "negative-aggregate-metrics.json" if blind_summary_only else "negative-evaluation.json"
@@ -1069,6 +1071,7 @@ def evaluate_e1_e2_suite(*, data_root: Path, suite_root: Path, m6_sealed_root: P
         r_id = e2_results["id_neg_44"][grp]
         r_ood = e2_results["ood_neg_36"][grp]
         tot_n = r_id["total_negative_tasks"] + r_ood["total_negative_tasks"]
+        tot_sealed = r_id["sealed_count"] + r_ood["sealed_count"]
         tot_empty = r_id["true_empty_count"] + r_ood["true_empty_count"]
         tot_fp = r_id["total_false_positive_methods"] + r_ood["total_false_positive_methods"]
         tot_em = r_id["mode_c_placement"]["emitted_count"] + r_ood["mode_c_placement"]["emitted_count"]
@@ -1076,18 +1079,19 @@ def evaluate_e1_e2_suite(*, data_root: Path, suite_root: Path, m6_sealed_root: P
         tot_sd = r_id["mode_c_placement"]["same_directory_hits"] + r_ood["mode_c_placement"]["same_directory_hits"]
         combined_80_neg[grp] = {
             "total_negative_tasks": tot_n,
+            "sealed_count": tot_sealed,
             "true_empty_count": tot_empty,
-            "specificity_true_empty_rate": round(tot_empty / tot_n, 4) if tot_n else 0.0,
+            "specificity_true_empty_rate": round(tot_empty / tot_sealed, 4) if tot_sealed else 0.0,
             "total_false_positive_methods": tot_fp,
-            "avg_fp_per_negative_pr": round(tot_fp / tot_n, 3) if tot_n else 0.0,
+            "avg_fp_per_negative_pr": round(tot_fp / tot_sealed, 3) if tot_sealed else 0.0,
             "mode_c_placement": {
                 "emitted_count": tot_em,
                 "exact_file_top1_hits": tot_ex,
                 "same_directory_hits": tot_sd,
                 "exact_file_accuracy_over_emitted": round(tot_ex / tot_em, 4) if tot_em else 0.0,
                 "same_dir_accuracy_over_emitted": round(tot_sd / tot_em, 4) if tot_em else 0.0,
-                "exact_file_accuracy_over_all_negative": round(tot_ex / tot_n, 4) if tot_n else 0.0,
-                "same_dir_accuracy_over_all_negative": round(tot_sd / tot_n, 4) if tot_n else 0.0,
+                "exact_file_accuracy_over_all_negative": round(tot_ex / tot_sealed, 4) if tot_sealed else 0.0,
+                "same_dir_accuracy_over_all_negative": round(tot_sd / tot_sealed, 4) if tot_sealed else 0.0,
             },
         }
     e2_results["combined_neg_80"] = combined_80_neg
@@ -1288,21 +1292,37 @@ def prepare_e3_update_suite(
             in_dir = u_dir / "sealed-input"
             out_dir = u_dir / "output"
             if ws_dir.exists():
+                for p in sorted(ws_dir.rglob("*"), reverse=True):
+                    if p.is_dir() and not p.is_symlink():
+                        os.chmod(p, 0o755)
+                os.chmod(ws_dir, 0o755)
                 shutil.rmtree(ws_dir)
             for d in (in_dir, out_dir):
                 d.mkdir(parents=True, exist_ok=True)
             os.chmod(out_dir, 0o777)
 
-            _hardlink_or_copy_tree(base_snap, ws_dir)
+            shutil.copytree(base_snap, ws_dir, symlinks=True)
+            os.chmod(ws_dir, 0o755)
+            for p in ws_dir.rglob("*"):
+                if p.is_dir() and not p.is_symlink():
+                    os.chmod(p, 0o755)
+                elif p.is_file() and not p.is_symlink():
+                    os.chmod(p, 0o644)
             # Ensure tests/ is writable for user 1007 inside container and initialize clean base git commit for diff extraction
             for p in (ws_dir / "tests").rglob("*"):
-                if p.is_dir():
+                if p.is_dir() and not p.is_symlink():
                     os.chmod(p, 0o777)
                 elif p.is_file() and not p.is_symlink():
                     os.chmod(p, 0o666)
             os.chmod(ws_dir / "tests", 0o777)
             (ws_dir / "openspec/changes").mkdir(parents=True, exist_ok=True)
+            (ws_dir / "openspec/specs").mkdir(parents=True, exist_ok=True)
             (ws_dir / ".codex").mkdir(parents=True, exist_ok=True)
+            src_skills = REFERENCE_SECURITY_TASK / "runs/openspec/detect/workspace/.agents/skills"
+            if src_skills.is_dir():
+                shutil.copytree(src_skills, ws_dir / ".agents/skills", dirs_exist_ok=True)
+            else:
+                (ws_dir / ".agents").mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "init", "-q", str(ws_dir)], check=True)
             subprocess.run(["git", "-C", str(ws_dir), "config", "user.email", "bench@sdd.local"], check=True)
             subprocess.run(["git", "-C", str(ws_dir), "config", "user.name", "sdd-bench"], check=True)
@@ -1498,10 +1518,17 @@ def evaluate_patch_in_scrapy_baseline_container(
     # 1. Test on Base (candidate test patch applied, WITHOUT production fix)
     base_tree = work_dir / "eval_base_tree"
     if base_tree.exists():
+        for p in sorted(base_tree.rglob("*"), reverse=True):
+            if p.is_dir() and not p.is_symlink():
+                os.chmod(p, 0o755)
+        os.chmod(base_tree, 0o755)
         shutil.rmtree(base_tree)
-    _hardlink_or_copy_tree(base_snapshot, base_tree)
+    shutil.copytree(base_snapshot, base_tree, symlinks=True)
+    os.chmod(base_tree, 0o755)
     for p in base_tree.rglob("*"):
-        if p.is_file() and not p.is_symlink():
+        if p.is_dir() and not p.is_symlink():
+            p.chmod(0o755)
+        elif p.is_file() and not p.is_symlink():
             p.chmod(0o644)
     p_file = work_dir / "candidate.patch"
     p_file.write_text(candidate_test_patch, encoding="utf-8")
