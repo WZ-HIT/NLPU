@@ -1966,7 +1966,9 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             add_ma(btid, "CROSS_FILE_BASE_SUITE")
     for fp in file_profiles[:3]:
         if fp["sibling_matrix"]:
-            add_ma(fp["sibling_matrix"][0]["id"], "TOP_CANONICAL_OR_PARAMETRIZED_HOME")
+            top_sm = fp["sibling_matrix"][0]
+            if top_sm.get("is_parametrized") or fp.get("total_tests", 99) <= 2:
+                add_ma(top_sm["id"], "TOP_CANONICAL_OR_PARAMETRIZED_HOME")
 
     full_card = {
         "version": FV_VERSION,
@@ -2262,7 +2264,7 @@ def cmd_audit_draft(args: argparse.Namespace) -> int:
     # Rule S3: Must-Audit Empty-List Guard & Mode-C New-Test Placement Sidecar
     placement = ledger.get("new_test_placement")
     if not valid_selected and not violations:
-        high_prio_sources = {"MARKER_OR_VERSION_GUARD", "INTERCEPT_HAZARD", "STRING_MODULE_PATH", "NAMESPACE_DICT_INTROSPECTION", "CROSS_FILE_BASE_SUITE", "TOP_CANONICAL_OR_PARAMETRIZE_HOME", "TOP_CANONICAL_OR_PARAMETRIZED_HOME"}
+        high_prio_sources = {"MARKER_OR_VERSION_GUARD", "INTERCEPT_HAZARD", "STRING_MODULE_PATH", "NAMESPACE_DICT_INTROSPECTION", "CROSS_FILE_BASE_SUITE"}
         for ma in (spec_card.get("must_audit_candidates") or [])[:4]:
             ma_id = ma.get("test_id", "")
             if ma_id and ma.get("source") in high_prio_sources and ma_id not in excluded_map:
@@ -2300,7 +2302,7 @@ def cmd_audit_draft(args: argparse.Namespace) -> int:
         od.write_text(json.dumps(draft_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     placement_written = None
-    if ok and not valid_selected and isinstance(placement, dict) and placement.get("target_file") and args.planning_dir:
+    if ok and isinstance(placement, dict) and placement.get("target_file") and args.planning_dir:
         pdir = Path(args.planning_dir)
         if pdir.is_dir() and os.access(pdir, os.W_OK):
             pl_file = pdir / "new-test-placement.json"
