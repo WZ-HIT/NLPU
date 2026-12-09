@@ -412,6 +412,59 @@ def resolve_cross_file_inherited_tests(
     return inherited_hits
 
 
+def resolve_inherited_test_identity(
+    graph: dict[str, Any],
+    test_id: str,
+    *,
+    max_hops: int = 5,
+) -> tuple[str | None, str | None]:
+    """Deterministically resolve an un-overridden inherited `ChildFile::ChildClass.test_*`
+    identity to its physical ancestor definition `BaseFile::BaseClass.test_*` via MRO."""
+    if "::" not in test_id:
+        return None, None
+    rel_path, qual_sym = test_id.split("::", 1)
+    if "." not in qual_sym:
+        return None, None
+    cls_qual, method_name = qual_sym.rsplit(".", 1)
+    if not method_name.startswith("test"):
+        return None, None
+
+    class_defs = graph.get("class_defs", {})
+    cls_key = f"{rel_path}::{cls_qual}"
+    if cls_key not in class_defs:
+        return None, None
+    if test_id in set(class_defs[cls_key].get("direct_tests", [])):
+        return test_id, None
+
+    visited: set[str] = {cls_key}
+    frontier: list[str] = [cls_key]
+    for _hop in range(max_hops):
+        next_frontier: list[str] = []
+        for ck in frontier:
+            c_meta = class_defs.get(ck)
+            if not c_meta:
+                continue
+            for base_ck in c_meta.get("resolved_bases", []):
+                b_meta = class_defs.get(base_ck)
+                if not b_meta:
+                    continue
+                cand_tid = f"{b_meta['file']}::{b_meta['qualname']}.{method_name}"
+                if cand_tid in set(b_meta.get("direct_tests", [])):
+                    kind = (
+                        "CROSS_FILE_BASE_MRO"
+                        if b_meta["file"] != rel_path
+                        else "SAME_FILE_BASE_MRO"
+                    )
+                    return cand_tid, kind
+                if base_ck not in visited:
+                    visited.add(base_ck)
+                    next_frontier.append(base_ck)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return None, None
+
+
 def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[str, Any]:
     """Deterministically slice Base production AST for declared `path::symbol` or `path` anchors,
     following 1-hop intra-file helper calls to extract signatures, defaults, raised exceptions,

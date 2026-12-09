@@ -37,6 +37,7 @@ from .issue_enrichment import load_verified_issue_cache, render_task_markdown
 from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
 from .openspec_v3_overlay import render_openspec_v3_config_yaml, render_v3_prompt_overlay
 from .openspec_v4_overlay import render_openspec_v4_config_yaml, render_v4_prompt_overlay
+from .openspec_v41_overlay import render_openspec_v41_config_yaml, render_v41_prompt_overlay
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -114,7 +115,13 @@ def build_effective_prompt(
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    if spec_version == "v4":
+    if spec_version == "v4.1":
+        base += render_v41_prompt_overlay(
+            fv_tools=fv_enabled,
+            spec_compiler=v4_spec_compiler,
+            repo_graph_on=v4_repo_graph,
+        )
+    elif spec_version == "v4":
         base += render_v4_prompt_overlay(
             fv_tools=fv_enabled,
             spec_compiler=v4_spec_compiler,
@@ -491,7 +498,7 @@ def prepare_split_run(
     v4_repo_graph: bool = True,
     v4_short_circuit: bool = True,
 ) -> dict[str, Any]:
-    if spec_version not in {"v2.4", "v3", "v4"}:
+    if spec_version not in {"v2.4", "v3", "v4", "v4.1"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
     if subset_mode not in {"active", "negative", "full"}:
         raise ValueError(f"Unsupported subset_mode: {subset_mode}")
@@ -553,11 +560,18 @@ def prepare_split_run(
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
     effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
-    eff_v4_compiler = bool(v4_spec_compiler) if spec_version == "v4" else False
-    eff_v4_graph = bool(v4_repo_graph) if spec_version == "v4" else False
+    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1"} else False
+    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1"} else False
     eff_v4_short = bool(v4_short_circuit) if spec_version == "v4" else False
 
-    if spec_version == "v4":
+    if spec_version == "v4.1":
+        cfg_v1_text = render_openspec_v41_config_yaml(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        cfg_fv_text = render_openspec_v41_config_yaml(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif spec_version == "v4":
         cfg_v1_text = render_openspec_v4_config_yaml(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph, short_circuit=eff_v4_short
         )
@@ -682,7 +696,11 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
-    if spec_version == "v4":
+    if spec_version == "v4.1":
+        version_tag = (
+            f"openspec-routed-v4.1-detect-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
+        )
+    elif spec_version == "v4":
         version_tag = (
             f"openspec-routed-v4-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-s{int(eff_v4_short)}-250k"
         )
@@ -1126,13 +1144,15 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
     macro_p_list: list[float] = []
     macro_r_list: list[float] = []
     macro_f1_list: list[float] = []
+    macro_f2_list: list[float] = []
     tp_sum = fp_sum = fn_sum = 0
-    by_route: dict[str, dict[str, Any]] = defaultdict(lambda: {"n": 0, "empty": 0, "p": [], "r": [], "f1": []})
+    by_route: dict[str, dict[str, Any]] = defaultdict(lambda: {"n": 0, "empty": 0, "p": [], "r": [], "f1": [], "f2": []})
     by_repo: dict[str, list[float]] = defaultdict(list)
+    by_repo_f2: dict[str, list[float]] = defaultdict(list)
 
     tok_totals: list[int] = []
     pred_sizes: list[int] = []
-    rc_calls = csc_calls = ad_calls = z3_calls = mypy_calls = 0
+    rc_calls = csc_calls = ad_calls = rd_calls = z3_calls = mypy_calls = 0
 
     for t in plan["targets"]:
         tid = t["task_id"]
@@ -1175,15 +1195,19 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             p_val = tp / len(pred_set) if pred_set else 0.0
             r_val = tp / len(gold_set)
             f1_val = (2 * p_val * r_val / (p_val + r_val)) if (p_val + r_val) > 0 else 0.0
+            f2_val = (5 * p_val * r_val / (4 * p_val + r_val)) if (4 * p_val + r_val) > 0 else 0.0
             macro_p_list.append(p_val)
             macro_r_list.append(r_val)
             macro_f1_list.append(f1_val)
+            macro_f2_list.append(f2_val)
             by_route[route]["n"] += 1
             by_route[route]["empty"] += int(is_empty)
             by_route[route]["p"].append(p_val)
             by_route[route]["r"].append(r_val)
             by_route[route]["f1"].append(f1_val)
+            by_route[route]["f2"].append(f2_val)
             by_repo[repo].append(f1_val)
+            by_repo_f2[repo].append(f2_val)
         else:
             negative_tasks += 1
             if not pred_set:
@@ -1208,6 +1232,8 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
                 csc_calls += 1
             if "audit-draft" in cmd_blob:
                 ad_calls += 1
+            if "resolve-draft" in cmd_blob:
+                rd_calls += 1
             if "z3-verify" in cmd_blob:
                 z3_calls += 1
             if "mypy-diff" in cmd_blob:
@@ -1216,6 +1242,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
     micro_p = tp_sum / (tp_sum + fp_sum) if (tp_sum + fp_sum) > 0 else 0.0
     micro_r = tp_sum / (tp_sum + fn_sum) if (tp_sum + fn_sum) > 0 else 0.0
     micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)) if (micro_p + micro_r) > 0 else 0.0
+    micro_f2 = (5 * micro_p * micro_r / (4 * micro_p + micro_r)) if (4 * micro_p + micro_r) > 0 else 0.0
     tok_sorted = sorted(tok_totals)
     med_tok = tok_sorted[len(tok_sorted) // 2] if tok_sorted else 0
 
@@ -1241,6 +1268,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             "precision": round(sum(macro_p_list) / len(macro_p_list), 4) if macro_p_list else 0.0,
             "recall": round(sum(macro_r_list) / len(macro_r_list), 4) if macro_r_list else 0.0,
             "f1": round(sum(macro_f1_list) / len(macro_f1_list), 4) if macro_f1_list else 0.0,
+            "f2": round(sum(macro_f2_list) / len(macro_f2_list), 4) if macro_f2_list else 0.0,
         },
         "micro_all": {
             "tp": tp_sum,
@@ -1249,6 +1277,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             "precision": round(micro_p, 4),
             "recall": round(micro_r, 4),
             "f1": round(micro_f1, 4),
+            "f2": round(micro_f2, 4),
         },
         "by_stage1_route": {
             rt: {
@@ -1257,11 +1286,16 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
                 "macro_precision": round(sum(d["p"]) / len(d["p"]), 4) if d["p"] else 0.0,
                 "macro_recall": round(sum(d["r"]) / len(d["r"]), 4) if d["r"] else 0.0,
                 "macro_f1": round(sum(d["f1"]) / len(d["f1"]), 4) if d["f1"] else 0.0,
+                "macro_f2": round(sum(d["f2"]) / len(d["f2"]), 4) if d["f2"] else 0.0,
             }
             for rt, d in sorted(by_route.items())
         },
         "by_repo_macro_f1": {
-            rp: {"n": len(vals), "macro_f1": round(sum(vals) / len(vals), 4)}
+            rp: {
+                "n": len(vals),
+                "macro_f1": round(sum(vals) / len(vals), 4),
+                "macro_f2": round(sum(by_repo_f2[rp]) / len(by_repo_f2[rp]), 4),
+            }
             for rp, vals in sorted(by_repo.items())
         },
         "telemetry": {
@@ -1272,6 +1306,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             "repo_constraints_called_tasks": rc_calls,
             "compile_spec_card_called_tasks": csc_calls,
             "audit_draft_called_tasks": ad_calls,
+            "resolve_draft_called_tasks": rd_calls,
             "z3_called_tasks": z3_calls,
             "mypy_called_tasks": mypy_calls,
         },
@@ -1290,7 +1325,7 @@ def main() -> int:
     p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
-    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4"))
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1"))
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
     p_prep.add_argument("--v4-spec-compiler", dest="v4_spec_compiler", action="store_true", default=True)

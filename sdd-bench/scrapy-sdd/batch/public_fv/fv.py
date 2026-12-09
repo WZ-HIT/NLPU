@@ -37,7 +37,7 @@ else:
 
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v4.0"
+FV_VERSION = "public-fv-v4.1"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -1614,8 +1614,15 @@ def cmd_repo_constraints(args: argparse.Namespace) -> int:
     return 0
 
 
-# ----------------------------- v4.0 Subcommands -----------------------------
-def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: list[str]) -> dict[str, Any] | None:
+# ----------------------------- v4.0 / v4.1 Subcommands -----------------------------
+def _profile_file_with_sibling_matrix(
+    repo: Path,
+    rel_path: str,
+    anchors_low: list[str],
+    primary_low: list[str] | None = None,
+    *,
+    include_legacy_cap: bool = False,
+) -> dict[str, Any] | None:
     fpath = repo / rel_path
     if not fpath.is_file():
         return None
@@ -1630,6 +1637,7 @@ def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: li
     methods: list[dict[str, Any]] = []
     class_counts: Counter[str] = Counter()
     inherited_bases: set[str] = set()
+    prim_terms = [p for p in (primary_low or anchors_low) if len(p) >= 3]
 
     def visit(body: list[ast.stmt], scope: tuple[str, ...] = (), bases: tuple[str, ...] = ()) -> None:
         for node in body:
@@ -1652,6 +1660,7 @@ def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: li
                 sym = ".".join((*scope, node.name))
                 asserts = 0
                 raises_checked: list[str] = []
+                warns_checked: list[str] = []
                 kw_used: set[str] = set()
                 unconstrained_mock = False
                 for sub in ast.walk(node):
@@ -1669,10 +1678,13 @@ def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: li
                             m_pat = ""
                             for kw in sub.keywords:
                                 if kw.arg == "match" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                                    m_pat = kw.value.value[:36]
+                                    m_pat = kw.value.value[:44]
                             if not m_pat and fn_s == "assertRaisesRegex" and len(sub.args) >= 2 and isinstance(sub.args[1], ast.Constant):
-                                m_pat = str(sub.args[1].value)[:36]
+                                m_pat = str(sub.args[1].value)[:44]
                             raises_checked.append(f"{exc_lbl}({m_pat})" if m_pat else exc_lbl)
+                        elif fn_s in {"warns", "assertWarns", "assertWarnsRegex"}:
+                            w_lbl = repo_graph._dotted_expr(sub.args[0]).split(".")[-1] if sub.args else "Warning"
+                            warns_checked.append(w_lbl)
                         if fn_s in {"Mock", "MagicMock", "AsyncMock"}:
                             kws = {kw.arg for kw in sub.keywords if kw.arg}
                             if not (kws & {"spec", "spec_set", "autospec"}):
@@ -1686,18 +1698,22 @@ def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: li
                 start_ln = min([node.lineno, *(d.lineno for d in node.decorator_list)])
                 end_ln = node.end_lineno or node.lineno
                 node_src_low = "\n".join(src_lines[max(0, start_ln - 1) : end_ln]).lower()
-                anchor_hits = sum(1 for a in anchors_low if a and a in (sym.lower() + " " + node_src_low))
+                sym_low = sym.lower()
+                sym_name_hits = sum(1 for p in prim_terms if p in sym_low)
+                anchor_hits = sum(1 for a in anchors_low if a and a in (sym_low + " " + node_src_low))
                 span = end_ln - start_ln + 1
                 methods.append({
                     "id": f"{rel_path}::{sym}",
                     "lines": f"{node.lineno}-{end_ln}",
                     "span": span,
                     "is_parametrized": is_param,
-                    "param_names": param_names[:2],
-                    "kw_args": sorted(kw_used)[:6],
+                    "param_names": param_names[:3],
+                    "kw_args": sorted(kw_used)[:8],
                     "raises": raises_checked[:3],
+                    "warns": warns_checked[:3],
                     "assertions": asserts,
                     "unconstrained_mock": unconstrained_mock,
+                    "sym_name_hits": sym_name_hits,
                     "anchor_hits": anchor_hits,
                 })
 
@@ -1707,8 +1723,22 @@ def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: li
     n_tot = len(methods)
     n_param = sum(1 for m in methods if m["is_parametrized"])
     max_cls = max(class_counts.values()) if class_counts else 0
-    mode_b_cap = 1 if (n_tot >= 5 or max_cls >= 4) else 2
     avg_asserts = round(sum(m["assertions"] for m in methods) / n_tot, 2)
+
+    for m in methods:
+        if m["is_parametrized"] and (m["sym_name_hits"] > 0 or m["anchor_hits"] > 0):
+            role = "PARAMETRIZED_CONTRACT_TABLE"
+        elif m["sym_name_hits"] > 0:
+            role = "DIRECT_SYMBOL_OWNER"
+        elif m["raises"] or m["warns"]:
+            role = "EXCEPTION_OR_WARNING_CONTRACT"
+        elif n_tot <= 3:
+            role = "COHESIVE_SMALL_FILE_TEST"
+        elif m["anchor_hits"] > 0 and not m["kw_args"]:
+            role = "CALLER_WITH_DEFAULT_ARGS__VERIFY_Q3B"
+        else:
+            role = "SIBLING_CANDIDATE"
+        m["caller_role"] = role
 
     if n_tot <= 3:
         idiom = "MODE_B_SINGLE_ENTRY_FILE"
@@ -1717,26 +1747,35 @@ def _profile_file_with_sibling_matrix(repo: Path, rel_path: str, anchors_low: li
     elif avg_asserts >= 3.5:
         idiom = "MODE_B_AGGREGATE_MULTI_ASSERT"
     else:
-        idiom = "MIXED_CHECK_CANONICAL_OWNER_OR_MODE_C"
+        idiom = "COHESIVE_CLASS_OR_OWNER_METHODS"
 
     ranked = sorted(
         methods,
-        key=lambda m: (m["anchor_hits"], int(m["is_parametrized"]), m["assertions"], m["span"]),
+        key=lambda m: (
+            int(m["sym_name_hits"] > 0),
+            m["anchor_hits"],
+            int(m["is_parametrized"]),
+            int(bool(m["raises"] or m["warns"])),
+            m["assertions"],
+            m["span"],
+        ),
         reverse=True,
     )
     sibling_matrix = [
-        {k: v for k, v in m.items() if k not in {"span", "anchor_hits"} and v not in ([], False)}
-        for m in ranked[:6]
+        {k: v for k, v in m.items() if k not in {"span", "anchor_hits", "sym_name_hits"} and v not in ([], False)}
+        for m in ranked[:10]
     ]
-    return {
+    prof_out: dict[str, Any] = {
         "path": rel_path,
         "total_tests": n_tot,
         "max_class_methods": max_cls,
-        "mode_b_cardinality_cap": mode_b_cap,
         "in_place_idiom": idiom,
         "inherited_bases": sorted(inherited_bases)[:5],
         "sibling_matrix": sibling_matrix,
     }
+    if include_legacy_cap:
+        prof_out["mode_b_cardinality_cap"] = 1 if (n_tot >= 5 or max_cls >= 4) else 2
+    return prof_out
 
 
 def cmd_compile_spec_card(args: argparse.Namespace) -> int:
@@ -1775,6 +1814,16 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
     if args.paths:
         direct_scopes.extend(p.strip() for p in args.paths.split(",") if p.strip())
 
+    literal_phrases: list[str] = [str(x).strip() for x in (anchor_doc.get("literal_phrases") or []) if str(x).strip()]
+    if getattr(args, "literal_phrases", None):
+        sep = "|" if "|" in args.literal_phrases else ","
+        literal_phrases.extend(s.strip() for s in args.literal_phrases.split(sep) if s.strip())
+    # Preserve original user-supplied anchors before AST expansion for exact case-sensitive needle scan
+    user_supplied_terms: list[str] = []
+    for term in literal_phrases + raw_anchors:
+        if len(term) >= 3 and term not in user_supplied_terms:
+            user_supplied_terms.append(term)
+
     # 1. Production AST Auto-Slicer (Module 2)
     prod_slice = repo_graph.slice_production_anchors(repo, prod_symbols)
     for pc in planned_calls:
@@ -1801,8 +1850,8 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         if sym and sym not in raw_anchors:
             raw_anchors.append(sym)
 
-    primary_low = [a.lower() for a in primary_anchors if len(a) >= 2]
-    anchors_low = [a.lower() for a in raw_anchors if len(a) >= 2]
+    primary_low = list(dict.fromkeys(a.lower() for a in primary_anchors if len(a) >= 2))
+    anchors_low = list(dict.fromkeys(a.lower() for a in raw_anchors if len(a) >= 2))
     secondary_low = [a for a in anchors_low if a not in set(primary_low)]
     dotted_anchors = [a for a in raw_anchors if "." in a and not a.replace(".", "").isdigit()]
     version_tuples = re.findall(r"\b(\d+)\.(\d+)\b", " ".join(raw_anchors))
@@ -1812,13 +1861,13 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
     explicit_files = iter_test_files(repo, direct_scopes) if direct_scopes else []
     explicit_set = set(explicit_files)
 
-    # 2. Repo-wide marker, reflection, and string-path scan
-    marker_tokens = ("xfail", "mark.skip", "pytest.skip", "skiptest", "skipif", "importorskip", "version_info", "str_to_version", "skip_if")
-    reflect_tokens = ("__dict__", "getmembers(")
-    marker_hits: list[dict[str, Any]] = []
-    indirect_couplings: list[dict[str, Any]] = []
-    anchor_file_scores: list[tuple[int, str]] = []
-    ast_candidates: list[tuple[tuple[int, int, int, int, int, int], str, str]] = []
+    # 2. Pre-scan document frequencies to reward high-specificity / case-sensitive matches
+    #    and eliminate 200-way alphabetical ties on common lowercase words (e.g. "a HTTP" vs "a HttpResponse").
+    file_texts: list[tuple[str, str, str]] = []
+    df_exact: Counter[str] = Counter()
+    df_low: Counter[str] = Counter()
+    exact_terms = [t for t in dict.fromkeys(literal_phrases + primary_anchors) if len(t) >= 3]
+    all_low_terms = list(dict.fromkeys(primary_low + secondary_low))
 
     for rel in all_test_files:
         try:
@@ -1826,11 +1875,90 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         except OSError:
             continue
         txt_low = txt.lower()
-        p_hits = sum(1 for a in primary_low if a in txt_low)
-        s_hits = sum(1 for a in secondary_low if a in txt_low)
-        a_score = 3 * p_hits + s_hits
+        file_texts.append((rel, txt, txt_low))
+        for et in exact_terms:
+            if et in txt:
+                df_exact[et] += 1
+        for lt in all_low_terms:
+            if lt in txt_low:
+                df_low[lt] += 1
+
+    # Pinpoint exact literal/phrase hits across test code, docstrings, comments, and string literals
+    rare_exact_needles = [
+        t for t in user_supplied_terms
+        if 1 <= df_exact[t] <= 20 and (t in literal_phrases or any(c.isupper() for c in t) or " " in t or "." in t or "_" in t or df_exact[t] <= 8)
+    ]
+    exact_phrase_hits: list[dict[str, Any]] = []
+
+    marker_tokens = ("xfail", "mark.skip", "pytest.skip", "skiptest", "skipif", "importorskip", "version_info", "str_to_version", "skip_if")
+    reflect_tokens = ("__dict__", "getmembers(")
+    marker_hits: list[dict[str, Any]] = []
+    indirect_couplings: list[dict[str, Any]] = []
+    anchor_file_scores: list[tuple[int, str]] = []
+    ast_candidates: list[tuple[tuple[int, int, int, int, int, int], str, str]] = []
+
+    def _low_weight(term_l: str, is_primary: bool) -> int:
+        df = df_low[term_l]
+        if df == 0 or df > 200:
+            return 0
+        if is_primary:
+            return 8 if df <= 12 else (4 if df <= 50 else 2)
+        return 3 if df <= 20 else 1
+
+    for rel, txt, txt_low in file_texts:
+        rel_low = rel.lower()
+        path_bonus = sum(10 for a in primary_low if len(a) >= 3 and a in rel_low)
+        exact_bonus = 0
+        matched_rare: list[str] = []
+        for et in exact_terms:
+            if et in txt:
+                dfe = df_exact[et]
+                if dfe <= 5:
+                    exact_bonus += 24
+                elif dfe <= 20:
+                    exact_bonus += 12
+                elif dfe <= 60:
+                    exact_bonus += 5
+                if et in rare_exact_needles:
+                    matched_rare.append(et)
+        p_w = sum(_low_weight(a, True) for a in primary_low if a in txt_low)
+        s_w = sum(_low_weight(a, False) for a in secondary_low if a in txt_low)
+        a_score = path_bonus + exact_bonus + p_w + s_w
         if a_score > 0:
             anchor_file_scores.append((a_score, rel))
+
+        if matched_rare and len(exact_phrase_hits) < 16:
+            try:
+                tree_ep = ast.parse(txt)
+                ep_lines = txt.splitlines()
+
+                def scan_exact_spans(body: list[ast.stmt], scope: tuple[str, ...] = ()) -> None:
+                    for node in body:
+                        if isinstance(node, ast.ClassDef):
+                            scan_exact_spans(node.body, (*scope, node.name))
+                        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                            s_ln = max(1, min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 2)
+                            e_ln = node.end_lineno or node.lineno
+                            chunk = "\n".join(ep_lines[s_ln - 1 : e_ln])
+                            hits_here = [nd for nd in matched_rare if nd in chunk]
+                            if hits_here:
+                                hit_ln = node.lineno
+                                for off, raw_ln in enumerate(ep_lines[s_ln - 1 : e_ln], s_ln):
+                                    if any(nd in raw_ln for nd in hits_here):
+                                        hit_ln = off
+                                        break
+                                exact_phrase_hits.append({
+                                    "id": f"{rel}::{'.'.join((*scope, node.name))}",
+                                    "line": hit_ln,
+                                    "matched_phrases": hits_here[:3],
+                                    "min_repo_df": min(df_exact[h] for h in hits_here),
+                                })
+
+                scan_exact_spans(tree_ep.body)
+            except SyntaxError:
+                pass
+
+        p_hits = sum(1 for a in primary_low if a in txt_low and df_low[a] <= 200)
         in_exp = int(rel in explicit_set)
         ver_hit = int(any((f"{maj}, {mn}" in txt or f"{maj}.{mn}" in txt) for maj, mn in version_tuples))
         dot_hit = int(any(da in txt for da in dotted_anchors))
@@ -1840,6 +1968,8 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         xfail_hit = int("xfail" in txt_low and a_score > 0)
         if (mk_hit and (in_exp or ver_hit or (not anchors_low and not version_tuples) or a_score > 0)) or dot_hit or (ref_hit and (in_exp or not anchors_low or a_score > 0)):
             ast_candidates.append(((in_exp, dot_hit, ver_hit, xfail_raises_hit, xfail_hit, a_score), rel, txt))
+
+    exact_phrase_hits.sort(key=lambda x: (x["min_repo_df"], -len(x["matched_phrases"]), x["id"]))
 
     ast_candidates.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], -item[0][3], -item[0][4], -item[0][5], item[1]))
     ranked_marker_hits: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
@@ -1911,6 +2041,12 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
     interception_hazards: list[dict[str, Any]] = []
     stem_matched_files: list[str] = []
 
+    # Ensure files with rare exact phrase hits are seeded right after explicit files
+    for eph in exact_phrase_hits[:4]:
+        ef = eph["id"].split("::", 1)[0]
+        if ef not in seed_files:
+            seed_files.append(ef)
+
     if not args.no_repo_graph:
         graph = repo_graph.build_or_load_repo_test_graph(repo)
         # Prioritize anchor-matched files ahead of broad alphabetical stem buckets
@@ -1920,7 +2056,10 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         stem_map = graph.get("stem_to_files", {})
         a_score_dict = dict(anchor_file_scores)
         for st in [s for s in prod_slice["prod_stems"] if s.lower() not in generic_stems] + [pa.lower() for pa in prod_slice["plugin_aliases"]]:
-            ranked_stems = sorted(stem_map.get(st, []), key=lambda f: (-a_score_dict.get(f, 0), f))
+            ranked_stems = sorted(
+                [f for f in stem_map.get(st, []) if a_score_dict.get(f, 0) > 0 or len(stem_map.get(st, [])) <= 6],
+                key=lambda f: (-a_score_dict.get(f, 0), f),
+            )
             for mf in ranked_stems[:6]:
                 if mf not in stem_matched_files:
                     stem_matched_files.append(mf)
@@ -1941,8 +2080,8 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
                 seed_files.append(af)
 
     file_profiles = []
-    for rel in seed_files[:7]:
-        prof = _profile_file_with_sibling_matrix(repo, rel, anchors_low)
+    for rel in seed_files[:8]:
+        prof = _profile_file_with_sibling_matrix(repo, rel, anchors_low, primary_low)
         if prof is not None:
             file_profiles.append(prof)
 
@@ -1951,10 +2090,12 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
     seen_ma: set[str] = set()
 
     def add_ma(tid: str, src_tag: str) -> None:
-        if tid and tid not in seen_ma and len(must_audit) < 8:
+        if tid and tid not in seen_ma and len(must_audit) < 10:
             seen_ma.add(tid)
             must_audit.append({"test_id": tid, "source": src_tag})
 
+    for eph in exact_phrase_hits[:3]:
+        add_ma(eph["id"], "EXACT_LITERAL_OR_PHRASE_HIT")
     for mh in marker_hits[:3]:
         add_ma(mh["id"], "MARKER_OR_VERSION_GUARD")
     for ih in interception_hazards[:3]:
@@ -1973,13 +2114,14 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         "ok": True,
         "stage1_route": anchor_doc.get("stage1_route", args.stage1_route or "UNKNOWN"),
         "prod_ast_slice": {
-            "signatures": prod_slice["signatures"][:5],
+            "signatures": prod_slice["signatures"][:6],
             "raised_exceptions": prod_slice["raised_exceptions"][:6],
             "emitted_warnings": prod_slice["emitted_warnings"][:4],
             "dotted_modules": prod_slice["dotted_modules"][:6],
             "plugin_aliases": prod_slice["plugin_aliases"][:6],
         },
         "repo_gates": gates,
+        "exact_phrase_hits": exact_phrase_hits[:8],
         "cross_file_base_suites": cross_file_bases[:5],
         "interception_hazards": interception_hazards[:6],
         "stem_isomorphic_files": stem_matched_files[:8],
@@ -1994,8 +2136,11 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(full_card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    cap = max(MIN_MAX_BYTES, min(args.max_bytes, MAX_BYTES_CEILING))
-    tiers = [(5, 5, 5, 5), (4, 4, 4, 4), (3, 3, 3, 3), (2, 2, 2, 2), (1, 2, 1, 1)]
+    eff_max_bytes = getattr(args, "max_bytes", None)
+    if eff_max_bytes is None or eff_max_bytes == DEFAULT_MAX_BYTES:
+        eff_max_bytes = 8192
+    cap = max(MIN_MAX_BYTES, min(eff_max_bytes, MAX_BYTES_CEILING))
+    tiers = [(6, 8, 5, 5), (5, 7, 4, 4), (4, 6, 4, 4), (3, 5, 3, 3), (2, 3, 2, 2), (1, 2, 1, 1)]
     compact: dict[str, Any] = full_card
     for n_fp, n_sib, n_mk, n_hz in tiers:
         trim_fp = []
@@ -2005,6 +2150,7 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             trim_fp.append(fpc)
         compact = {
             **full_card,
+            "exact_phrase_hits": exact_phrase_hits[:max(2, n_mk)],
             "cross_file_base_suites": cross_file_bases[:max(1, n_hz - 1)],
             "interception_hazards": interception_hazards[:n_hz],
             "marker_and_version_guards": marker_hits[:n_mk],
@@ -2246,7 +2392,7 @@ def cmd_audit_draft(args: argparse.Namespace) -> int:
                 by_clause_file[(it["clause_id"], rel_p)].append(it["test_id"])
         for (cid, rel_p), tids in by_clause_file.items():
             if rel_p not in file_cap_cache:
-                prof = _profile_file_with_sibling_matrix(repo, rel_p, [])
+                prof = _profile_file_with_sibling_matrix(repo, rel_p, [], include_legacy_cap=True)
                 file_cap_cache[rel_p] = prof["mode_b_cardinality_cap"] if prof else 1
             cap_n = file_cap_cache[rel_p]
             if len(tids) > cap_n:
@@ -2322,6 +2468,176 @@ def cmd_audit_draft(args: argparse.Namespace) -> int:
     return 0 if ok else 2
 
 
+def cmd_resolve_draft(args: argparse.Namespace) -> int:
+    """v4.1 Detect-dedicated pre-save draft validator & cross-file Base* MRO auto-resolver.
+
+    Accepts standard `contract.py` draft JSON (`{"candidates": [{"path": "...", "symbols": [...], "reason": "..."}]}`)
+    with zero custom ledger schema friction:
+    1. Deterministically resolves inherited `ChildFile::ChildClass.test_*` -> `BaseFile::BaseClass.test_*` via RepoTestGraph MRO.
+    2. Deterministically resolves unambiguous bare-function vs single-class scope mismatches within a valid test file.
+    3. Protects `contract.py`'s 3-strike validation budget against typos and guards empty `[]` drafts against un-inspected `must_audit_candidates`.
+    """
+    repo = Path(args.repository).resolve()
+    in_path = Path(args.in_draft)
+    if not in_path.is_file():
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"DRAFT_NOT_FOUND: {in_path}"}, args.max_bytes)
+        return 1
+    try:
+        raw_doc = json.loads(in_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _emit_simple({"version": FV_VERSION, "ok": False, "error": f"DRAFT_JSON_INVALID: {exc}"}, args.max_bytes)
+        return 1
+
+    if not isinstance(raw_doc, dict) or not isinstance(raw_doc.get("candidates"), list):
+        _emit_simple(
+            {
+                "version": FV_VERSION,
+                "ok": False,
+                "error": "DRAFT_SCHEMA_ERROR: expected {\"candidates\": [{\"path\": \"...\", \"symbols\": [\"...\"], \"reason\": \"...\"}]}",
+            },
+            args.max_bytes,
+        )
+        return 1
+
+    graph: dict[str, Any] | None = None
+    auto_resolved: list[dict[str, str]] = []
+    unresolved_invalid: list[dict[str, str]] = []
+    by_path_syms: dict[str, list[str]] = defaultdict(list)
+    by_path_reasons: dict[str, list[str]] = defaultdict(list)
+    seen_ids: set[str] = set()
+
+    for entry in raw_doc["candidates"]:
+        if isinstance(entry, str) and "::" in entry:
+            items = [(entry.split("::", 1)[0].strip(), entry.split("::", 1)[1].strip(), "verified against contract")]
+        elif isinstance(entry, dict):
+            p_raw = str(entry.get("path", "")).strip()
+            r_raw = str(entry.get("reason", "verified against contract")).strip() or "verified against contract"
+            syms_raw = entry.get("symbols")
+            if isinstance(syms_raw, list):
+                items = []
+                for s in syms_raw:
+                    s_str = str(s).strip()
+                    if not s_str:
+                        continue
+                    if "::" in s_str:
+                        sp, ss = s_str.split("::", 1)
+                        items.append((sp.strip(), ss.strip(), r_raw))
+                    else:
+                        items.append((p_raw, s_str, r_raw))
+            else:
+                unresolved_invalid.append({"test_id": p_raw, "error": "MISSING_SYMBOLS_LIST"})
+                continue
+        else:
+            continue
+
+        for rel_p, sym, reason in items:
+            orig_tid = f"{rel_p}::{sym}"
+            err = _validate_single_test_identity(repo, orig_tid)
+            final_p, final_sym = rel_p, sym
+
+            if err == "SOURCE_TEST_NOT_FOUND":
+                if graph is None:
+                    graph = repo_graph.build_or_load_repo_test_graph(repo)
+                mro_tid, mro_kind = repo_graph.resolve_inherited_test_identity(graph, orig_tid)
+                if mro_tid and _validate_single_test_identity(repo, mro_tid) is None:
+                    final_p, final_sym = mro_tid.split("::", 1)
+                    auto_resolved.append({"from": orig_tid, "to": mro_tid, "resolution": mro_kind or "BASE_MRO"})
+                    err = None
+                elif "." not in sym and (repo / rel_p).is_file():
+                    defs = collect_test_defs(repo, rel_p)
+                    leaf_matches = [d["symbol"] for d in defs if d["symbol"].rsplit(".", 1)[-1] == sym]
+                    if len(leaf_matches) == 1:
+                        cand_tid = f"{rel_p}::{leaf_matches[0]}"
+                        if _validate_single_test_identity(repo, cand_tid) is None:
+                            final_sym = leaf_matches[0]
+                            auto_resolved.append({"from": orig_tid, "to": cand_tid, "resolution": "UNIQUE_CLASS_SCOPE_IN_FILE"})
+                            err = None
+                elif "." in sym and (repo / rel_p).is_file():
+                    bare_leaf = sym.rsplit(".", 1)[-1]
+                    defs = collect_test_defs(repo, rel_p)
+                    exact_bare = [d["symbol"] for d in defs if d["symbol"] == bare_leaf]
+                    all_leaf = [d["symbol"] for d in defs if d["symbol"].rsplit(".", 1)[-1] == bare_leaf]
+                    if len(exact_bare) == 1 and len(all_leaf) == 1:
+                        cand_tid = f"{rel_p}::{bare_leaf}"
+                        if _validate_single_test_identity(repo, cand_tid) is None:
+                            final_sym = bare_leaf
+                            auto_resolved.append({"from": orig_tid, "to": cand_tid, "resolution": "UNIQUE_TOPLEVEL_FUNCTION_IN_FILE"})
+                            err = None
+
+            if err is not None:
+                unresolved_invalid.append({"test_id": orig_tid, "error": err})
+                continue
+
+            final_tid = f"{final_p}::{final_sym}"
+            if final_tid not in seen_ids:
+                seen_ids.add(final_tid)
+                by_path_syms[final_p].append(final_sym)
+            if reason and reason not in by_path_reasons[final_p]:
+                by_path_reasons[final_p].append(reason)
+
+    must_audit_uninspected: list[dict[str, str]] = []
+    if not seen_ids and not unresolved_invalid and not args.allow_empty_after_audit:
+        spec_card: dict[str, Any] = {}
+        if args.spec_card and Path(args.spec_card).is_file():
+            try:
+                spec_card = json.loads(Path(args.spec_card).read_text(encoding="utf-8"))
+            except Exception:
+                spec_card = {}
+        high_prio = {
+            "EXACT_LITERAL_OR_PHRASE_HIT",
+            "MARKER_OR_VERSION_GUARD",
+            "INTERCEPT_HAZARD",
+            "STRING_MODULE_PATH",
+            "NAMESPACE_DICT_INTROSPECTION",
+            "CROSS_FILE_BASE_SUITE",
+        }
+        for ma in (spec_card.get("must_audit_candidates") or [])[:4]:
+            if isinstance(ma, dict) and ma.get("test_id") and ma.get("source") in high_prio:
+                must_audit_uninspected.append({"test_id": ma["test_id"], "source": ma["source"]})
+
+    ok = (len(unresolved_invalid) == 0) and (len(must_audit_uninspected) == 0)
+    out_doc = {
+        "candidates": [
+            {
+                "path": p_rel,
+                "symbols": by_path_syms[p_rel],
+                "reason": "; ".join(by_path_reasons[p_rel])[:280] or "verified against contract",
+            }
+            for p_rel in sorted(by_path_syms.keys())
+        ]
+    }
+    if ok and args.out_draft:
+        od = Path(args.out_draft)
+        od.parent.mkdir(parents=True, exist_ok=True)
+        od.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    status = "RESOLVED_OK"
+    if unresolved_invalid:
+        status = "INVALID_TEST_IDENTITIES"
+    elif must_audit_uninspected:
+        status = "EMPTY_DRAFT_CHECK_MUST_AUDIT_FIRST"
+
+    _emit_simple(
+        {
+            "version": FV_VERSION,
+            "ok": ok,
+            "status": status,
+            "selected_count": len(seen_ids),
+            "auto_resolved": auto_resolved,
+            "unresolved_invalid_ids": unresolved_invalid,
+            "must_audit_before_empty": must_audit_uninspected,
+            "fix_hint": (
+                "Re- inspect must_audit_before_empty in Base tests; if all are genuinely unrelated downstream callers, re-run with --allow-empty-after-audit."
+                if must_audit_uninspected
+                else ("Fix or drop unresolved_invalid_ids before contract.py save." if unresolved_invalid else None)
+            ),
+            "out_draft": str(args.out_draft) if (ok and args.out_draft) else None,
+        },
+        args.max_bytes,
+    )
+    return 0 if ok else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--runtime", default=argparse.SUPPRESS, help="Path to offline fv-runtime site-packages")
@@ -2383,6 +2699,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_csc.add_argument("--prod-symbols", default=None, help="Comma-separated path::symbol or path production anchors")
     p_csc.add_argument("--planned-calls", default=None, help="Optional comma-separated newly introduced syscalls/collaborators")
     p_csc.add_argument("--anchors", default="", help="Optional comma-separated extra keywords/config keys/versions")
+    p_csc.add_argument("--literal-phrases", default="", help="Optional |- or ,-separated exact case-sensitive literal phrases/messages to scan across tests")
     p_csc.add_argument("--paths", default=None, help="Optional comma-separated candidate test paths or globs")
     p_csc.add_argument("--stage1-route", default=None)
     p_csc.add_argument("--out-card", default="/tmp/compiled_spec_card.json")
@@ -2407,6 +2724,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--auto-prune-s1", action="store_true")
     p_ad.add_argument("--no-short-circuit", action="store_true", help="Ablation flag disabling Rule S1 & S2 short-circuit gates")
 
+    p_rd = sub.add_parser("resolve-draft", parents=[common])
+    p_rd.add_argument("--repository", required=True)
+    p_rd.add_argument("--in-draft", required=True, help="Input contract.py-format draft JSON")
+    p_rd.add_argument("--out-draft", default="/tmp/resolved_draft.json", help="Validated & MRO-resolved draft JSON")
+    p_rd.add_argument("--spec-card", default="/tmp/compiled_spec_card.json")
+    p_rd.add_argument("--allow-empty-after-audit", action="store_true")
+
     return parser
 
 
@@ -2427,6 +2751,7 @@ def main() -> int:
         "compile-spec-card": cmd_compile_spec_card,
         "verify-assertions": cmd_verify_assertions,
         "audit-draft": cmd_audit_draft,
+        "resolve-draft": cmd_resolve_draft,
     }
     return dispatch[args.command](args)
 
