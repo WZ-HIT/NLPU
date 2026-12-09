@@ -1506,11 +1506,15 @@ def evaluate_patch_in_scrapy_baseline_container(
     def run_pytest_on_tree(tree_dir: Path) -> tuple[int, str]:
         cmd = [
             "docker", "run", "--rm", "--network", "none",
-            "-v", f"{tree_dir}:/testbed:rw",
-            "-w", "/testbed",
-            "--entrypoint", "pytest",
+            "--cpus", "2", "--memory", "4g",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+            "--mount", f"type=bind,src={tree_dir},dst=/workspace",
+            "--workdir", "/workspace",
+            "--env", "PYTHONDONTWRITEBYTECODE=1",
             image,
-            "-q", "--tb=short", *target_test_files,
+            "python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--basetemp=/tmp/pytest-evaluation",
+            *target_test_files,
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         return proc.returncode, (proc.stdout + "\n" + proc.stderr)[-1200:]
@@ -1548,39 +1552,49 @@ def evaluate_patch_in_scrapy_baseline_container(
         shutil.rmtree(head_tree)
     shutil.copytree(base_tree, head_tree, symlinks=True)
 
-    # Reconstruct unified diff for production files from GitHub changed_files patches
+    # Reconstruct unified diff for production files from GitHub changed_files patches (preserve trailing space on blank diff lines!)
     prod_diff_chunks: list[str] = []
     for cf in prod_changed_files:
         fn = cf.get("filename", "")
+        prev_fn = cf.get("previous_filename") or fn
         pt = cf.get("patch")
         st = cf.get("status", "modified")
         if not fn or not pt:
             continue
+        pt_clean = pt.rstrip("\r\n")
         if st == "added":
-            prod_diff_chunks.append(f"diff --git a/{fn} b/{fn}\nnew file mode 100644\n--- /dev/null\n+++ b/{fn}\n{pt.rstrip()}\n")
+            prod_diff_chunks.append(f"diff --git a/{fn} b/{fn}\nnew file mode 100644\n--- /dev/null\n+++ b/{fn}\n{pt_clean}\n")
         elif st == "removed":
-            prod_diff_chunks.append(f"diff --git a/{fn} b/{fn}\ndeleted file mode 100644\n--- a/{fn}\n+++ /dev/null\n{pt.rstrip()}\n")
+            prod_diff_chunks.append(f"diff --git a/{fn} b/{fn}\ndeleted file mode 100644\n--- a/{fn}\n+++ /dev/null\n{pt_clean}\n")
         else:
-            prod_diff_chunks.append(f"diff --git a/{fn} b/{fn}\n--- a/{fn}\n+++ b/{fn}\n{pt.rstrip()}\n")
+            prod_diff_chunks.append(f"diff --git a/{prev_fn} b/{fn}\n--- a/{prev_fn}\n+++ b/{fn}\n{pt_clean}\n")
 
+    is_test_only_pr = (len(prod_changed_files) == 0)
     if prod_diff_chunks:
         prod_patch_file = work_dir / "prod_head.patch"
         prod_patch_file.write_text("".join(prod_diff_chunks), encoding="utf-8")
-        ap_head = subprocess.run(["git", "apply", "--whitespace=nowarn", str(prod_patch_file)], cwd=head_tree, capture_output=True, text=True)
+        ap_head = subprocess.run(["git", "apply", "--whitespace=nowarn", "--recount", str(prod_patch_file)], cwd=head_tree, capture_output=True, text=True)
         if ap_head.returncode != 0:
-            return {
-                "has_nonempty_patch": True,
-                "head_pass": False,
-                "base_fail_head_pass": False,
-                "detail": f"PROD_PATCH_APPLY_FAILED: {ap_head.stderr[:300]}",
-            }
+            ap_head2 = subprocess.run(["patch", "-p1", "--batch", "--forward", "-i", str(prod_patch_file)], cwd=head_tree, capture_output=True, text=True)
+            if ap_head2.returncode != 0:
+                return {
+                    "has_nonempty_patch": True,
+                    "is_test_only_pr": is_test_only_pr,
+                    "head_pass": False,
+                    "base_fail_head_pass": False,
+                    "detail": f"PROD_PATCH_APPLY_FAILED: {ap_head.stderr[:200]} | {ap_head2.stdout[:200]}",
+                }
+        rc_head, out_head = run_pytest_on_tree(head_tree)
+    else:
+        # TEST_ONLY_PR: production tree on Head is identical to Base
+        rc_head, out_head = rc_base, out_base
 
-    rc_head, out_head = run_pytest_on_tree(head_tree)
     shutil.rmtree(base_tree, ignore_errors=True)
     shutil.rmtree(head_tree, ignore_errors=True)
 
     return {
         "has_nonempty_patch": True,
+        "is_test_only_pr": is_test_only_pr,
         "base_pytest_rc": rc_base,
         "head_pytest_rc": rc_head,
         "head_pass": rc_head == 0,
@@ -1598,8 +1612,7 @@ def evaluate_e3_update_suite(*, data_root: Path, e3_root: Path) -> dict[str, Any
     pr_ids = {int(t["pr_id"]) for t in plan["targets"]}
     prod_patches = _load_scrapy_prod_patches(pr_ids)
 
-    by_group_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for t in plan["targets"]:
+    def eval_single_target(t: dict[str, Any]) -> dict[str, Any]:
         rk = t["run_key"]
         grp = t["group"]
         tid = t["task_id"]
@@ -1610,46 +1623,78 @@ def evaluate_e3_update_suite(*, data_root: Path, e3_root: Path) -> dict[str, Any
         cand_files = list(t["candidate_paths"])
         union_files = sorted(set(cand_files) | set(gold_files))
 
-        # Check subset-of-sealed-candidates policy compliance
         modified_files: list[str] = []
         for ln in patch_text.splitlines():
             if ln.startswith("+++ b/"):
                 modified_files.append(ln[6:].strip())
         in_scope = bool(modified_files) and set(modified_files).issubset(set(cand_files))
+        touches_gold_file = bool(set(modified_files) & set(gold_files))
+        p_cfs = prod_patches.get(int(t["pr_id"]), [])
+        is_test_only = (len(p_cfs) == 0)
 
         eval_dir = u_dir / "pytest-eval"
         eval_dir.mkdir(parents=True, exist_ok=True)
+        # Match official scrapy-sdd evaluator.py: run pytest on modified_files (`patch_paths`) mounted at `/workspace`
+        pytest_targets = modified_files if modified_files else union_files
         res_union = evaluate_patch_in_scrapy_baseline_container(
             base_sha=t["base_sha"],
             base_snapshot=Path(t["base_snapshot_path"]),
-            prod_changed_files=prod_patches.get(int(t["pr_id"]), []),
+            prod_changed_files=p_cfs,
             candidate_test_patch=patch_text,
-            target_test_files=union_files,
+            target_test_files=pytest_targets,
             work_dir=eval_dir,
         )
-        row_out = {
+        strict_mixed_pass = bool(in_scope and res_union.get("base_fail_head_pass"))
+        unified_pass = bool(
+            (in_scope and touches_gold_file and res_union.get("head_pass"))
+            if is_test_only
+            else strict_mixed_pass
+        )
+        return {
             "run_key": rk,
             "task_id": tid,
             "split": t["split"],
             "group": grp,
+            "pr_kind": "TEST_ONLY_PR" if is_test_only else "MIXED_CODE_AND_TEST_PR",
             "in_scope_patch": in_scope,
+            "touches_gold_file": touches_gold_file,
             "modified_files": modified_files,
             "union_test_files": union_files,
             **res_union,
-            "strict_sdd_pass_at_1": bool(in_scope and res_union.get("base_fail_head_pass")),
+            "strict_sdd_pass_at_1": strict_mixed_pass,
+            "unified_executable_pass_at_1": unified_pass,
         }
-        by_group_rows[grp].append(row_out)
+
+    all_eval_rows: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(eval_single_target, t) for t in plan["targets"]]
+        for f in as_completed(futs):
+            all_eval_rows.append(f.result())
+
+    by_group_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in sorted(all_eval_rows, key=lambda x: (x["split"], x["task_id"])):
+        by_group_rows[r["group"]].append(r)
 
     group_summaries: dict[str, Any] = {}
-    for grp, rows in by_group_rows.items():
+    for grp in ("v2_4", "v3_full", "v4_full"):
+        rows = by_group_rows[grp]
         n = len(rows)
+        mixed_rows = [r for r in rows if r["pr_kind"] == "MIXED_CODE_AND_TEST_PR"]
+        test_only_rows = [r for r in rows if r["pr_kind"] == "TEST_ONLY_PR"]
+        n_m = len(mixed_rows)
+        n_to = len(test_only_rows)
         group_summaries[grp] = {
             "total_prs": n,
+            "mixed_code_and_test_prs": n_m,
+            "test_only_prs": n_to,
             "nonempty_in_scope_patches": sum(1 for r in rows if r["in_scope_patch"]),
             "head_pass_count": sum(1 for r in rows if r["in_scope_patch"] and r.get("head_pass")),
-            "base_fail_head_pass_count": sum(1 for r in rows if r["strict_sdd_pass_at_1"]),
             "head_pass_rate": round(sum(1 for r in rows if r["in_scope_patch"] and r.get("head_pass")) / n, 4) if n else 0.0,
-            "strict_sdd_pass_at_1_rate": round(sum(1 for r in rows if r["strict_sdd_pass_at_1"]) / n, 4) if n else 0.0,
+            "mixed_pr_base_fail_head_pass_count": sum(1 for r in mixed_rows if r["strict_sdd_pass_at_1"]),
+            "mixed_pr_base_fail_head_pass_rate": round(sum(1 for r in mixed_rows if r["strict_sdd_pass_at_1"]) / n_m, 4) if n_m else 0.0,
+            "test_only_pr_pass_count": sum(1 for r in test_only_rows if r["unified_executable_pass_at_1"]),
+            "unified_executable_pass_at_1_count": sum(1 for r in rows if r["unified_executable_pass_at_1"]),
+            "unified_executable_pass_at_1_rate": round(sum(1 for r in rows if r["unified_executable_pass_at_1"]) / n, 4) if n else 0.0,
         }
 
     out = {
