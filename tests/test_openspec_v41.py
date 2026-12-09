@@ -26,7 +26,9 @@ from batch.public_fv import fv, repo_graph
 from experiment.openspec_routed.multirepo_runner import build_effective_prompt, ti_toolkit_material_prompt
 from experiment.openspec_routed.openspec_v41_overlay import (
     render_openspec_v41_config_yaml,
+    render_openspec_v42_config_yaml,
     render_v41_prompt_overlay,
+    render_v42_prompt_overlay,
 )
 
 
@@ -271,6 +273,97 @@ class TestOpenSpecV41Detect(unittest.TestCase):
                 check=True,
             )
             self.assertTrue(json.loads(p_empty_ok.stdout)["ok"])
+
+    def test_v42_word_boundary_canonical_empty_guard_and_mass_sweep_guard(self) -> None:
+        # 1. Verify v4.2 YAML budget & zero repo literals
+        for fv_on in (False, True):
+            cfg42 = render_openspec_v42_config_yaml(fv_tools=fv_on, spec_compiler=True, repo_graph_on=True)
+            self.assertLessEqual(len(cfg42.encode("utf-8")), 9200)
+        p42 = build_effective_prompt(fv_enabled=True, with_ti=True, spec_version="v4.2")
+        self.assertIn("OpenSpec-Routed v4.2", p42)
+        for token in ("scrapy", "pandas", "matplotlib", "ansible", "django", "scikit", "sklearn", "fastapi", "networkx", "pallets", "click."):
+            self.assertNotIn(token, (cfg42 + "\n" + p42).lower())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "tests").mkdir()
+            # "via HTTP" must NOT match exact word-bounded "a HTTP", while "a HTTP method" MUST match!
+            (repo / "tests/test_proxy.py").write_text(
+                "def test_via_http_header():\n"
+                "    '''Forwards request via HTTP proxy.'''\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            (repo / "tests/test_view.py").write_text(
+                "def test_a_http_article():\n"
+                "    '''Rejects a HTTP method name.'''\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            card_out = repo / "card.json"
+            subprocess.run(
+                [
+                    sys.executable, str(fv.__file__), "compile-spec-card",
+                    "--repository", str(repo),
+                    "--anchors", "a HTTP",
+                    "--out-card", str(card_out),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            card_doc = json.loads(card_out.read_text(encoding="utf-8"))
+            eph_ids = [x["id"] for x in card_doc["exact_phrase_hits"]]
+            self.assertEqual(eph_ids, ["tests/test_view.py::test_a_http_article"])
+
+            # 2. Verify TOP_CANONICAL_OR_PARAMETRIZED_HOME blocks premature empty [] drafts in v4.2!
+            canon_card = repo / "canon_card.json"
+            canon_card.write_text(
+                json.dumps({
+                    "must_audit_candidates": [
+                        {"test_id": "tests/test_view.py::test_a_http_article", "source": "TOP_CANONICAL_OR_PARAMETRIZED_HOME"}
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            empty_in = repo / "empty.json"
+            empty_in.write_text(json.dumps({"candidates": []}), encoding="utf-8")
+            p_canon = subprocess.run(
+                [
+                    sys.executable, str(fv.__file__), "resolve-draft",
+                    "--repository", str(repo),
+                    "--in-draft", str(empty_in),
+                    "--spec-card", str(canon_card),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_canon.returncode, 2)
+            self.assertEqual(json.loads(p_canon.stdout)["status"], "EMPTY_DRAFT_CHECK_MUST_AUDIT_FIRST")
+
+            # 3. Verify 35-method multi-callsite draft PASSES, while >45 (e.g. 55-method dump) triggers MASS_SWEEP_SANITY_CHECK!
+            funcs = "\n".join(f"def test_case_{i}():\n    assert {i} == {i}\n" for i in range(60))
+            (repo / "tests/test_bulk.py").write_text(funcs, encoding="utf-8")
+
+            d35 = repo / "d35.json"
+            d35.write_text(
+                json.dumps({"candidates": [{"path": "tests/test_bulk.py", "symbols": [f"test_case_{i}" for i in range(35)], "reason": "r"}]}),
+                encoding="utf-8",
+            )
+            p35 = subprocess.run(
+                [sys.executable, str(fv.__file__), "resolve-draft", "--repository", str(repo), "--in-draft", str(d35)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(p35.stdout)["ok"])
+
+            d55 = repo / "d55.json"
+            d55.write_text(
+                json.dumps({"candidates": [{"path": "tests/test_bulk.py", "symbols": [f"test_case_{i}" for i in range(55)], "reason": "r"}]}),
+                encoding="utf-8",
+            )
+            p55 = subprocess.run(
+                [sys.executable, str(fv.__file__), "resolve-draft", "--repository", str(repo), "--in-draft", str(d55)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p55.returncode, 2)
+            self.assertEqual(json.loads(p55.stdout)["status"], "MASS_SWEEP_SANITY_CHECK")
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ else:
 
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v4.1"
+FV_VERSION = "public-fv-v4.2"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -1862,11 +1862,17 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
     explicit_set = set(explicit_files)
 
     # 2. Pre-scan document frequencies to reward high-specificity / case-sensitive matches
-    #    and eliminate 200-way alphabetical ties on common lowercase words (e.g. "a HTTP" vs "a HttpResponse").
+    #    and eliminate 200-way alphabetical ties on common lowercase words (e.g. "a HTTP" vs "a HttpResponse" or "via HTTP").
+    def _compile_exact_term_regex(term: str) -> re.Pattern[str]:
+        prefix = r"(?<![0-9A-Za-z_])" if (term and (term[0].isalnum() or term[0] == "_")) else ""
+        suffix = r"(?![0-9A-Za-z_])" if (term and (term[-1].isalnum() or term[-1] == "_")) else ""
+        return re.compile(prefix + re.escape(term) + suffix)
+
     file_texts: list[tuple[str, str, str]] = []
     df_exact: Counter[str] = Counter()
     df_low: Counter[str] = Counter()
     exact_terms = [t for t in dict.fromkeys(literal_phrases + primary_anchors) if len(t) >= 3]
+    exact_term_re = {et: _compile_exact_term_regex(et) for et in exact_terms}
     all_low_terms = list(dict.fromkeys(primary_low + secondary_low))
 
     for rel in all_test_files:
@@ -1877,7 +1883,7 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         txt_low = txt.lower()
         file_texts.append((rel, txt, txt_low))
         for et in exact_terms:
-            if et in txt:
+            if et in txt and exact_term_re[et].search(txt) is not None:
                 df_exact[et] += 1
         for lt in all_low_terms:
             if lt in txt_low:
@@ -1911,7 +1917,7 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         exact_bonus = 0
         matched_rare: list[str] = []
         for et in exact_terms:
-            if et in txt:
+            if et in txt and exact_term_re[et].search(txt) is not None:
                 dfe = df_exact[et]
                 if dfe <= 5:
                     exact_bonus += 24
@@ -1940,11 +1946,14 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
                             s_ln = max(1, min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 2)
                             e_ln = node.end_lineno or node.lineno
                             chunk = "\n".join(ep_lines[s_ln - 1 : e_ln])
-                            hits_here = [nd for nd in matched_rare if nd in chunk]
+                            hits_here = [
+                                nd for nd in matched_rare
+                                if nd in chunk and exact_term_re[nd].search(chunk) is not None
+                            ]
                             if hits_here:
                                 hit_ln = node.lineno
                                 for off, raw_ln in enumerate(ep_lines[s_ln - 1 : e_ln], s_ln):
-                                    if any(nd in raw_ln for nd in hits_here):
+                                    if any(nd in raw_ln and exact_term_re[nd].search(raw_ln) is not None for nd in hits_here):
                                         hit_ln = off
                                         break
                                 exact_phrase_hits.append({
@@ -2590,12 +2599,47 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
             "STRING_MODULE_PATH",
             "NAMESPACE_DICT_INTROSPECTION",
             "CROSS_FILE_BASE_SUITE",
+            "TOP_CANONICAL_OR_PARAMETRIZED_HOME",
+            "TOP_CANONICAL_OR_PARAMETRIZE_HOME",
         }
-        for ma in (spec_card.get("must_audit_candidates") or [])[:4]:
+        seen_ma_guard: set[str] = set()
+        for ma in (spec_card.get("must_audit_candidates") or [])[:5]:
             if isinstance(ma, dict) and ma.get("test_id") and ma.get("source") in high_prio:
-                must_audit_uninspected.append({"test_id": ma["test_id"], "source": ma["source"]})
+                tid_ma = str(ma["test_id"])
+                if tid_ma not in seen_ma_guard:
+                    seen_ma_guard.add(tid_ma)
+                    must_audit_uninspected.append({"test_id": tid_ma, "source": str(ma["source"])})
+        for fp in (spec_card.get("candidate_files_and_siblings") or [])[:3]:
+            for sm in (fp.get("sibling_matrix") or [])[:2]:
+                tid_sm = str(sm.get("id", ""))
+                role_sm = str(sm.get("caller_role", ""))
+                if (
+                    tid_sm
+                    and tid_sm not in seen_ma_guard
+                    and role_sm in {"DIRECT_SYMBOL_OWNER", "PARAMETRIZED_CONTRACT_TABLE"}
+                    and len(must_audit_uninspected) < 5
+                ):
+                    seen_ma_guard.add(tid_sm)
+                    must_audit_uninspected.append({"test_id": tid_sm, "source": role_sm})
 
-    ok = (len(unresolved_invalid) == 0) and (len(must_audit_uninspected) == 0)
+    mass_sweep_warning: dict[str, Any] | None = None
+    max_default_selected = 45
+    if not unresolved_invalid and not getattr(args, "allow_mass_sweep", False) and len(seen_ids) > max_default_selected:
+        top_files = sorted(
+            ((len(syms), p_rel) for p_rel, syms in by_path_syms.items()),
+            reverse=True,
+        )[:5]
+        mass_sweep_warning = {
+            "selected_count": len(seen_ids),
+            "threshold": max_default_selected,
+            "largest_files": [{"path": p_rel, "count": cnt} for cnt, p_rel in top_files],
+        }
+
+    ok = (
+        (len(unresolved_invalid) == 0)
+        and (len(must_audit_uninspected) == 0)
+        and (mass_sweep_warning is None)
+    )
     out_doc = {
         "candidates": [
             {
@@ -2612,10 +2656,25 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
         od.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     status = "RESOLVED_OK"
+    fix_hint = None
     if unresolved_invalid:
         status = "INVALID_TEST_IDENTITIES"
+        fix_hint = "Fix or drop unresolved_invalid_ids before contract.py save."
     elif must_audit_uninspected:
         status = "EMPTY_DRAFT_CHECK_MUST_AUDIT_FIRST"
+        fix_hint = (
+            "Empty draft blocked: inspect must_audit_before_empty in Base tests. "
+            "Remember Mode-B & 2-T1: legacy assertions passing NEVER justifies [] when an existing "
+            "DIRECT_SYMBOL_OWNER, PARAMETRIZED_CONTRACT_TABLE, Base* suite, or exact-phrase docstring test "
+            "covers the target symbol! Re-run with --allow-empty-after-audit ONLY if every listed candidate is genuinely unrelated."
+        )
+    elif mass_sweep_warning is not None:
+        status = "MASS_SWEEP_SANITY_CHECK"
+        fix_hint = (
+            f"Selected {len(seen_ids)} methods (> {max_default_selected}), indicating an unfiltered whole-file/suite dump. "
+            "Prune /tmp/draft.json down to ONLY methods that directly call, configure, or assert the changed symbol/contract "
+            "(exclude unrelated sibling tests in those files), or pass --allow-mass-sweep ONLY if every single method has a verified direct AST breakage."
+        )
 
     _emit_simple(
         {
@@ -2626,11 +2685,8 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
             "auto_resolved": auto_resolved,
             "unresolved_invalid_ids": unresolved_invalid,
             "must_audit_before_empty": must_audit_uninspected,
-            "fix_hint": (
-                "Re- inspect must_audit_before_empty in Base tests; if all are genuinely unrelated downstream callers, re-run with --allow-empty-after-audit."
-                if must_audit_uninspected
-                else ("Fix or drop unresolved_invalid_ids before contract.py save." if unresolved_invalid else None)
-            ),
+            "mass_sweep_warning": mass_sweep_warning,
+            "fix_hint": fix_hint,
             "out_draft": str(args.out_draft) if (ok and args.out_draft) else None,
         },
         args.max_bytes,
@@ -2730,6 +2786,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--out-draft", default="/tmp/resolved_draft.json", help="Validated & MRO-resolved draft JSON")
     p_rd.add_argument("--spec-card", default="/tmp/compiled_spec_card.json")
     p_rd.add_argument("--allow-empty-after-audit", action="store_true")
+    p_rd.add_argument("--allow-mass-sweep", action="store_true")
 
     return parser
 

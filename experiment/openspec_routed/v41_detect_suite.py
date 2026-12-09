@@ -42,47 +42,61 @@ from .v4_flagship_suite import (
     run_subrun_suite,
 )
 
-DEFAULT_V41_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-dev33-20261209-v1")
+DEFAULT_V41_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-dev33-20261209-r2")
 DEFAULT_V41_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-blind93-20261209-v1")
+DEFAULT_V42_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-dev33-20261209-v1")
+DEFAULT_V42_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-blind93-20261209-v1")
 
-V41_DEV33_SPECS: list[dict[str, Any]] = [
-    {
-        "key": "dev_active__v41_detect",
-        "split": "dev",
-        "subset_mode": "active",
-        "use_true_negative_data": False,
-        "group": "v4_1_detect",
-        "spec_version": "v4.1",
-        "v4_spec_compiler": True,
-        "v4_repo_graph": True,
-        "v4_short_circuit": False,
-    }
-]
 
-V41_BLIND93_SPECS: list[dict[str, Any]] = [
-    {
-        "key": "id_test__v41_detect",
-        "split": "id_test",
-        "subset_mode": "active",
-        "use_true_negative_data": False,
-        "group": "v4_1_detect",
-        "spec_version": "v4.1",
-        "v4_spec_compiler": True,
-        "v4_repo_graph": True,
-        "v4_short_circuit": False,
-    },
-    {
-        "key": "ood_test__v41_detect",
-        "split": "ood_test",
-        "subset_mode": "active",
-        "use_true_negative_data": False,
-        "group": "v4_1_detect",
-        "spec_version": "v4.1",
-        "v4_spec_compiler": True,
-        "v4_repo_graph": True,
-        "v4_short_circuit": False,
-    },
-]
+def _make_dev33_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
+    tag = spec_version.replace(".", "")
+    grp = f"v{spec_version.replace('.', '_')}_detect"
+    return [
+        {
+            "key": f"dev_active__{tag}_detect",
+            "split": "dev",
+            "subset_mode": "active",
+            "use_true_negative_data": False,
+            "group": grp,
+            "spec_version": spec_version,
+            "v4_spec_compiler": True,
+            "v4_repo_graph": True,
+            "v4_short_circuit": False,
+        }
+    ]
+
+
+def _make_blind93_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
+    tag = spec_version.replace(".", "")
+    grp = f"v{spec_version.replace('.', '_')}_detect"
+    return [
+        {
+            "key": f"id_test__{tag}_detect",
+            "split": "id_test",
+            "subset_mode": "active",
+            "use_true_negative_data": False,
+            "group": grp,
+            "spec_version": spec_version,
+            "v4_spec_compiler": True,
+            "v4_repo_graph": True,
+            "v4_short_circuit": False,
+        },
+        {
+            "key": f"ood_test__{tag}_detect",
+            "split": "ood_test",
+            "subset_mode": "active",
+            "use_true_negative_data": False,
+            "group": grp,
+            "spec_version": spec_version,
+            "v4_spec_compiler": True,
+            "v4_repo_graph": True,
+            "v4_short_circuit": False,
+        },
+    ]
+
+
+V41_DEV33_SPECS = _make_dev33_specs("v4.1")
+V41_BLIND93_SPECS = _make_blind93_specs("v4.1")
 
 
 def _f2(p: float, r: float) -> float:
@@ -272,81 +286,100 @@ def run_v41_train_diagnostic(*, data_root: Path, output_path: Path) -> dict[str,
 def evaluate_dev33_comparison(
     *,
     data_root: Path,
-    v41_dev_root: Path,
+    suite_root: Path,
+    spec_version: str = "v4.2",
     v4_dev_root: Path = DEFAULT_V4_DEV_ROOT,
+    v41_sealed_dev_root: Path = DEFAULT_V41_DEV_ROOT,
 ) -> dict[str, Any]:
-    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, and v4.1-Detect."""
+    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, and current candidate."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
 
-    dirs = {
+    tag = spec_version.replace(".", "")
+    cand_grp = f"v{spec_version.replace('.', '_')}_detect"
+    dirs: dict[str, Path] = {
         "v2_4": DEV33_V24_SEALED,
         "v3_full": DEV33_V3_SEALED,
         "v4_full": v4_dev_root / "dev_active__v4_full",
-        "v4_1_detect": v41_dev_root / "dev_active__v41_detect",
     }
+    if spec_version != "v4.1" and (v41_sealed_dev_root / "dev_active__v41_detect/plan.json").is_file():
+        dirs["v4_1_detect"] = v41_sealed_dev_root / "dev_active__v41_detect"
+    dirs[cand_grp] = suite_root / f"dev_active__{tag}_detect"
+
     aggs: dict[str, Any] = {}
     rows_map: dict[str, list[dict[str, Any]]] = {}
     for grp, d in dirs.items():
         aggs[grp] = evaluate_aggregate(data_root=data_root, output_dir=d)
         rows_map[grp] = _load_per_task_rows_f1_f2(d, host_labels)
 
-    tids = sorted(r["task_id"] for r in rows_map["v4_1_detect"])
+    tids = sorted(r["task_id"] for r in rows_map[cand_grp])
     sig_f1 = {}
     sig_f2 = {}
-    for base_grp in ("v2_4", "v3_full", "v4_full"):
-        m_new_f1 = {r["task_id"]: r["f1"] for r in rows_map["v4_1_detect"]}
+    for base_grp in [g for g in dirs if g != cand_grp]:
+        m_new_f1 = {r["task_id"]: r["f1"] for r in rows_map[cand_grp]}
         m_base_f1 = {r["task_id"]: r["f1"] for r in rows_map[base_grp]}
-        m_new_f2 = {r["task_id"]: r["f2"] for r in rows_map["v4_1_detect"]}
+        m_new_f2 = {r["task_id"]: r["f2"] for r in rows_map[cand_grp]}
         m_base_f2 = {r["task_id"]: r["f2"] for r in rows_map[base_grp]}
-        sig_f1[f"v4_1_vs_{base_grp}"] = paired_significance([m_new_f1[t] for t in tids], [m_base_f1[t] for t in tids])
-        sig_f2[f"v4_1_vs_{base_grp}"] = paired_significance([m_new_f2[t] for t in tids], [m_base_f2[t] for t in tids])
+        sig_f1[f"{cand_grp}_vs_{base_grp}"] = paired_significance([m_new_f1[t] for t in tids], [m_base_f1[t] for t in tids])
+        sig_f2[f"{cand_grp}_vs_{base_grp}"] = paired_significance([m_new_f2[t] for t in tids], [m_base_f2[t] for t in tids])
 
-    v41_f1 = aggs["v4_1_detect"]["macro_positive"]["f1"]
-    v41_f2 = aggs["v4_1_detect"]["macro_positive"]["f2"]
+    cand_f1 = aggs[cand_grp]["macro_positive"]["f1"]
+    cand_f2 = aggs[cand_grp]["macro_positive"]["f2"]
     beats_v3_and_v4 = (
-        v41_f1 > max(aggs["v3_full"]["macro_positive"]["f1"], aggs["v4_full"]["macro_positive"]["f1"])
-        and v41_f2 > max(aggs["v3_full"]["macro_positive"]["f2"], aggs["v4_full"]["macro_positive"]["f2"])
+        cand_f1 > max(aggs["v3_full"]["macro_positive"]["f1"], aggs["v4_full"]["macro_positive"]["f1"])
+        and cand_f2 > max(aggs["v3_full"]["macro_positive"]["f2"], aggs["v4_full"]["macro_positive"]["f2"])
     )
 
     out = {
-        "schema": "v4.1-dev33-gold-blind-comparison-v1",
+        "schema": f"{spec_version}-dev33-gold-blind-comparison-v1",
         "evaluated_at": now_utc(),
+        "candidate_group": cand_grp,
         "beats_v3_full_and_v4_full_on_f1_and_f2": beats_v3_and_v4,
         "groups": aggs,
         "paired_significance_macro_f1": sig_f1,
         "paired_significance_macro_f2": sig_f2,
     }
-    write_json(v41_dev_root / "dev33-v41-comparison.json", out)
+    write_json(suite_root / f"dev33-{tag}-comparison.json", out)
     return out
 
 
 def evaluate_blind93_comparison(
     *,
     data_root: Path,
-    v41_blind_root: Path,
+    suite_root: Path,
+    spec_version: str = "v4.2",
+    v41_sealed_blind_root: Path = DEFAULT_V41_BLIND_ROOT,
     v4_e1_root: Path = DEFAULT_V4_E1_E2_ROOT,
     m6_sealed_root: Path = M6_SEALED_ROOT,
 ) -> dict[str, Any]:
-    """Complete 6-way paired evaluation on 93 Positive Blind PRs (48 ID-Test + 45 OOD-Test) with F1 & F2."""
+    """Complete 7-way paired evaluation on 93 Positive Blind PRs (48 ID-Test + 45 OOD-Test) with F1 & F2."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
 
-    all_groups = ("v2_4", "v3_norm_only", "v3_full", "v4_no_short_circuit", "v4_full", "v4_1_detect")
-    dir_map = {
+    tag = spec_version.replace(".", "")
+    cand_grp = f"v{spec_version.replace('.', '_')}_detect"
+    base_groups = ["v2_4", "v3_norm_only", "v3_full", "v4_no_short_circuit", "v4_full"]
+    if spec_version != "v4.1" and (v41_sealed_blind_root / "id_test__v41_detect/plan.json").is_file():
+        base_groups.append("v4_1_detect")
+    all_groups = tuple(base_groups + [cand_grp])
+
+    dir_map: dict[tuple[str, str], Path] = {
         ("id_test", "v2_4"): m6_sealed_root / "id_test__v2_4",
         ("id_test", "v3_norm_only"): m6_sealed_root / "id_test__v3_norm_only",
         ("id_test", "v3_full"): m6_sealed_root / "id_test__v3_full",
         ("id_test", "v4_no_short_circuit"): v4_e1_root / "id_test__v4_no_short_circuit",
         ("id_test", "v4_full"): v4_e1_root / "id_test__v4_full",
-        ("id_test", "v4_1_detect"): v41_blind_root / "id_test__v41_detect",
         ("ood_test", "v2_4"): m6_sealed_root / "ood_test__v2_4",
         ("ood_test", "v3_norm_only"): m6_sealed_root / "ood_test__v3_norm_only",
         ("ood_test", "v3_full"): m6_sealed_root / "ood_test__v3_full",
         ("ood_test", "v4_no_short_circuit"): v4_e1_root / "ood_test__v4_no_short_circuit",
         ("ood_test", "v4_full"): v4_e1_root / "ood_test__v4_full",
-        ("ood_test", "v4_1_detect"): v41_blind_root / "ood_test__v41_detect",
     }
+    if "v4_1_detect" in base_groups:
+        dir_map[("id_test", "v4_1_detect")] = v41_sealed_blind_root / "id_test__v41_detect"
+        dir_map[("ood_test", "v4_1_detect")] = v41_sealed_blind_root / "ood_test__v41_detect"
+    dir_map[("id_test", cand_grp)] = suite_root / f"id_test__{tag}_detect"
+    dir_map[("ood_test", cand_grp)] = suite_root / f"ood_test__{tag}_detect"
 
     per_split_agg: dict[tuple[str, str], dict[str, Any]] = {}
     per_split_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -382,12 +415,7 @@ def evaluate_blind93_comparison(
             "fn": fn,
         }
 
-    contrasts = [
-        ("v4_1_detect_vs_v2_4", "v4_1_detect", "v2_4"),
-        ("v4_1_detect_vs_v3_norm_only", "v4_1_detect", "v3_norm_only"),
-        ("v4_1_detect_vs_v3_full", "v4_1_detect", "v3_full"),
-        ("v4_1_detect_vs_v4_full", "v4_1_detect", "v4_full"),
-    ]
+    contrasts = [(f"{cand_grp}_vs_{bg}", cand_grp, bg) for bg in base_groups]
     sig_f1: dict[str, dict[str, Any]] = {}
     sig_f2: dict[str, dict[str, Any]] = {}
     for sp in ("id_test", "ood_test", "combined_93"):
@@ -409,15 +437,16 @@ def evaluate_blind93_comparison(
             sig_f2[sp][cname] = paired_significance([mn2[t] for t in tids], [mb2[t] for t in tids])
 
     out = {
-        "schema": "v4.1-detect-blind93-evaluation-v1",
+        "schema": f"{spec_version}-detect-blind93-evaluation-v1",
         "evaluated_at": now_utc(),
+        "candidate_group": cand_grp,
         "id_test_48": {grp: per_split_agg[("id_test", grp)] for grp in all_groups},
         "ood_test_45": {grp: per_split_agg[("ood_test", grp)] for grp in all_groups},
         "combined_93": combined_93,
         "paired_significance_macro_f1": sig_f1,
         "paired_significance_macro_f2": sig_f2,
     }
-    write_json(v41_blind_root / "v41-blind93-evaluation.json", out)
+    write_json(suite_root / f"{tag}-blind93-evaluation.json", out)
     return out
 
 
@@ -431,29 +460,33 @@ def main() -> int:
 
     p_pd = sub.add_parser("prepare-dev33")
     p_pd.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V41_DEV_ROOT)
+    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
+    p_pd.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
 
     p_rd = sub.add_parser("run-dev33")
-    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V41_DEV_ROOT)
+    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
     p_rd.add_argument("--authorize-live-models", action="store_true")
     p_rd.add_argument("--max-parallel", type=int, default=6)
 
     p_ed = sub.add_parser("eval-dev33")
     p_ed.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V41_DEV_ROOT)
+    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
+    p_ed.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
 
     p_pb = sub.add_parser("prepare-blind93")
     p_pb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V41_BLIND_ROOT)
+    p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
+    p_pb.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
 
     p_rb = sub.add_parser("run-blind93")
-    p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V41_BLIND_ROOT)
+    p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
     p_rb.add_argument("--authorize-live-models", action="store_true")
     p_rb.add_argument("--max-parallel", type=int, default=6)
 
     p_eb = sub.add_parser("eval-blind93")
     p_eb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V41_BLIND_ROOT)
+    p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
+    p_eb.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
 
     args = parser.parse_args()
     if args.action == "train-diagnostic":
@@ -464,8 +497,8 @@ def main() -> int:
         res = prepare_subrun_suite(
             data_root=args.data_root,
             suite_root=args.suite_root,
-            specs=V41_DEV33_SPECS,
-            schema_name="v4.1-detect-dev33-suite-v1",
+            specs=_make_dev33_specs(args.spec_version),
+            schema_name=f"{args.spec_version}-detect-dev33-suite-v1",
         )
         print(json.dumps({"status": "PREPARED", "total_runs": res["total_runs"], "probes": res["total_offline_container_probes"]}))
         return 0
@@ -474,15 +507,15 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.action == "eval-dev33":
-        res = evaluate_dev33_comparison(data_root=args.data_root, v41_dev_root=args.suite_root)
+        res = evaluate_dev33_comparison(data_root=args.data_root, suite_root=args.suite_root, spec_version=args.spec_version)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.action == "prepare-blind93":
         res = prepare_subrun_suite(
             data_root=args.data_root,
             suite_root=args.suite_root,
-            specs=V41_BLIND93_SPECS,
-            schema_name="v4.1-detect-blind93-suite-v1",
+            specs=_make_blind93_specs(args.spec_version),
+            schema_name=f"{args.spec_version}-detect-blind93-suite-v1",
         )
         print(json.dumps({"status": "PREPARED", "total_runs": res["total_runs"], "probes": res["total_offline_container_probes"]}))
         return 0
@@ -491,7 +524,7 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.action == "eval-blind93":
-        res = evaluate_blind93_comparison(data_root=args.data_root, v41_blind_root=args.suite_root)
+        res = evaluate_blind93_comparison(data_root=args.data_root, suite_root=args.suite_root, spec_version=args.spec_version)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     return 2

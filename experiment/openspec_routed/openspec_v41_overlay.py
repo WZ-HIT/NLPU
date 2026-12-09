@@ -156,3 +156,60 @@ def render_v41_prompt_overlay(
             "- Call `contract.py finalize` BEFORE summarizing and **STOP immediately** once `finalize` succeeds."
         )
     return "\n".join(lines)
+
+
+OPENSPEC_V42_CONTEXT_CORE = OPENSPEC_V41_CONTEXT_CORE.replace(
+    "(for literal wording/acronym fixes, match ONLY the exact target phrase/case rule without speculative expansion)",
+    "(for editorial/typo/acronym PRs, word-bounded matches in test docstrings/comments/literals ARE valid in-scope targets alongside docs)",
+).replace(
+    "- **Dedicated Owner Sufficiency**: When an edge-case fix, validation error, or option is already owned by **one dedicated contract method** in the target file (e.g., an argument-validation / error-contract test or `@parametrize` table), select **that dedicated owner alone** — do NOT drag in positive rendering/feature siblings or interfaces outside the declared PR scope!",
+    "- **Per-Symbol Dedicated Owner**: Select the dedicated `DIRECT_SYMBOL_OWNER` / `@parametrize` owner for **each** modified production symbol/method (when a single dedicated method in a file already owns that symbol's validation/error/option contract, do NOT drag in non-owner rendering/feature siblings or out-of-scope interfaces)!",
+)
+
+
+def render_openspec_v42_config_yaml(
+    *,
+    fv_tools: bool = True,
+    spec_compiler: bool = True,
+    repo_graph_on: bool = True,
+) -> str:
+    ctx = OPENSPEC_V42_CONTEXT_CORE.rstrip()
+    tool_ctx = _v41_tool_context(
+        fv_tools=fv_tools,
+        spec_compiler=spec_compiler,
+        repo_graph_on=repo_graph_on,
+    )
+    if tool_ctx:
+        ctx += "\n\n" + tool_ctx
+    doc = {
+        "schema": "spec-driven",
+        "context": ctx + "\n",
+        "rules": {k: list(v) for k, v in OPENSPEC_V41_RULES.items()},
+    }
+    rendered = yaml.safe_dump(doc, sort_keys=False, allow_unicode=False, width=100)
+    assert len(rendered.encode("utf-8")) <= 9200, f"v4.2 config.yaml exceeded 9,200 B: {len(rendered.encode('utf-8'))}"
+    return rendered
+
+
+def render_v42_prompt_overlay(
+    *,
+    fv_tools: bool = True,
+    spec_compiler: bool = True,
+    repo_graph_on: bool = True,
+) -> str:
+    base = render_v41_prompt_overlay(
+        fv_tools=fv_tools,
+        spec_compiler=spec_compiler,
+        repo_graph_on=repo_graph_on,
+    )
+    return (
+        base.replace("OpenSpec-Routed v4.1", "OpenSpec-Routed v4.2")
+        .replace(
+            "match exact target phrase/case without speculative expansion",
+            "word-bounded matches in test docstrings/comments/literals ARE valid in-scope targets alongside docs",
+        )
+        .replace(
+            "When one dedicated existing method already owns the changed validation/error/option contract, select **that dedicated owner** without dragging in unrelated positive rendering/feature siblings or out-of-scope interfaces.",
+            "Select the dedicated `DIRECT_SYMBOL_OWNER` / `@parametrize` owner for **each** modified production symbol/method; within a file, when one dedicated method already owns that symbol's validation/error/option contract, do not drag in non-owner rendering/feature siblings or out-of-scope interfaces, and never dump entire test files indiscriminately.",
+        )
+    )

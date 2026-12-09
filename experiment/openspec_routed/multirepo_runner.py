@@ -37,7 +37,12 @@ from .issue_enrichment import load_verified_issue_cache, render_task_markdown
 from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
 from .openspec_v3_overlay import render_openspec_v3_config_yaml, render_v3_prompt_overlay
 from .openspec_v4_overlay import render_openspec_v4_config_yaml, render_v4_prompt_overlay
-from .openspec_v41_overlay import render_openspec_v41_config_yaml, render_v41_prompt_overlay
+from .openspec_v41_overlay import (
+    render_openspec_v41_config_yaml,
+    render_openspec_v42_config_yaml,
+    render_v41_prompt_overlay,
+    render_v42_prompt_overlay,
+)
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -115,7 +120,13 @@ def build_effective_prompt(
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    if spec_version == "v4.1":
+    if spec_version == "v4.2":
+        base += render_v42_prompt_overlay(
+            fv_tools=fv_enabled,
+            spec_compiler=v4_spec_compiler,
+            repo_graph_on=v4_repo_graph,
+        )
+    elif spec_version == "v4.1":
         base += render_v41_prompt_overlay(
             fv_tools=fv_enabled,
             spec_compiler=v4_spec_compiler,
@@ -498,7 +509,7 @@ def prepare_split_run(
     v4_repo_graph: bool = True,
     v4_short_circuit: bool = True,
 ) -> dict[str, Any]:
-    if spec_version not in {"v2.4", "v3", "v4", "v4.1"}:
+    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
     if subset_mode not in {"active", "negative", "full"}:
         raise ValueError(f"Unsupported subset_mode: {subset_mode}")
@@ -560,11 +571,18 @@ def prepare_split_run(
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
     effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
-    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1"} else False
-    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1"} else False
+    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2"} else False
+    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2"} else False
     eff_v4_short = bool(v4_short_circuit) if spec_version == "v4" else False
 
-    if spec_version == "v4.1":
+    if spec_version == "v4.2":
+        cfg_v1_text = render_openspec_v42_config_yaml(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        cfg_fv_text = render_openspec_v42_config_yaml(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif spec_version == "v4.1":
         cfg_v1_text = render_openspec_v41_config_yaml(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
@@ -696,7 +714,11 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
-    if spec_version == "v4.1":
+    if spec_version == "v4.2":
+        version_tag = (
+            f"openspec-routed-v4.2-detect-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
+        )
+    elif spec_version == "v4.1":
         version_tag = (
             f"openspec-routed-v4.1-detect-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
         )
@@ -1325,7 +1347,7 @@ def main() -> int:
     p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
-    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1"))
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2"))
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
     p_prep.add_argument("--v4-spec-compiler", dest="v4_spec_compiler", action="store_true", default=True)
