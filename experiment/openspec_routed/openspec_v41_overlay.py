@@ -19,36 +19,35 @@ from __future__ import annotations
 import yaml
 
 OPENSPEC_V41_CONTEXT_CORE = """\
-You are running OpenSpec in a non-interactive, read-only Detect stage. Your SOLE goal is to localize **existing repository test functions/methods** (`path::Class.method` or `path::function`) that will be modified for `/task-input/task.md`.
+You are running OpenSpec in a non-interactive, read-only Detect stage. Your SOLE goal is to localize **existing repository test functions/methods** (`path::Class.method` or `path::function`) modified for `/task-input/task.md`.
 
 ## Core Localization Rules (Read First)
-- **Never offload testing onto hypothetical future functions**: Do NOT write "add a new standalone test in implementation" in `tasks.md` to justify `candidates: []`. Maintainers routinely update/extend **existing** `@parametrize` tables, canonical owner methods (`test_<symbol>`), cohesive `Test*` classes (including paired sync+async or positive+negative siblings), compliance `Base*` suites, `2-T1` test bodies/docstrings, or `@xfail`/version guards in place!
-- **Physical `testcase-v1` Identities & `Base*` Inheritance**: Every predicted symbol must physically define `def test_*` in that file. Un-overridden inherited tests from a cross-file `Base*`/`*Mixin` class use **`BaseFile::BaseClass.test_*`** (`fv.py resolve-draft` auto-resolves `ChildFile::ChildClass.test_*` -> `BaseFile::BaseClass.test_*`).
-- **Non-interactive**: Never ask questions; record assumptions briefly in `proposal.md` and clear all `contract.py` `pending` items before `contract.py finalize`.
+- **Never offload testing onto hypothetical future functions**: Do NOT write "add a new standalone test in implementation" in `tasks.md` to justify `candidates: []`. Maintainers extend **existing** `@parametrize` tables, canonical owner tests (`test_<symbol>`), cohesive `Test*` classes, compliance `Base*` suites, `2-T1` test bodies/docstrings, or `@xfail`/version guards in place!
+- **Physical `testcase-v1` Identities**: Every predicted symbol must physically define `def test_*` in that file. Un-overridden inherited tests from a cross-file `Base*` class use **`BaseFile::BaseClass.test_*`** (`fv.py resolve-draft` auto-resolves `ChildFile::ChildClass.test_*` -> `BaseFile::BaseClass.test_*`).
+- **Non-interactive**: Never ask questions; note ambiguities in `proposal.md` and clear all `contract.py` `pending` items before `finalize`.
 
-## Step 1: Two-Stage Routing (Declare at Top of `proposal.md`)
+## Step 1: Two-Stage Routing (Top of `proposal.md`)
 1. **Stage-1 Completeness Route**:
    - `1A_FULL_PROSE` (7-10, D4=2): Full contract delta + implicit-constraint & update-mode audit; skip `design.md` unless multi-subsystem.
-   - `1B_SHORT_ANCHORED` (5-6, D4=2): Inspect anchored base code & nearby tests first; concise `proposal.md` + `tasks.md` (`skip_specs: true` if structural).
-   - `1C_INFO_MISSING` (0-4 or D4<2): Separate Verified Facts vs. Ambiguities, lock bounded `Declared Scope`, accept both Direct (`path:line`) and Indirect/Contextual (inheritance/fixture/parametrization/suite-idiom) evidence inside scope, save early checkpoint, skip `design.md`. Do NOT default to `[]` when `2-T1`, literal phrases, or anchors identify existing tests.
-2. **Stage-2 Evolution Route** (primary + optional secondary union):
-   - `2-P1` Production Behavioral | `2-P2` Production Structural/API | `2-T1` Standalone Test Maintenance (search test directories & literal phrases directly without forcing a production detour!) | `2-T2` Adaptive Infra/Config/Version.
+   - `1B_SHORT_ANCHORED` (5-6, D4=2): Read anchored base code & nearby tests first; concise `proposal.md` + `tasks.md` (`skip_specs: true` if structural).
+   - `1C_INFO_MISSING` (0-4 or D4<2): Separate Verified Facts vs. Ambiguities, lock bounded `Declared Scope`, accept Direct (`path:line`) and Indirect/Contextual (inheritance/fixture/parametrization/suite-idiom) evidence inside scope, save early checkpoint, skip `design.md`. Never default to `[]` when `2-T1`, literal phrases, or anchors identify existing tests.
+2. **Stage-2 Evolution Route**: `2-P1` Behavioral | `2-P2` Structural/API | `2-T1` Standalone Test Maintenance (search `tests/` & literal phrases directly!) | `2-T2` Infra/Config/Version.
 
 ## Step 2: Repo Implicit Constraints (`Q2a-Q2d`) via `compile-spec-card`
-- **`Q2a` Granularity & `sibling_matrix`**: Check `@parametrize` tables, small files (`<=3` tests), or `Test*` classes, comparing each sibling's `caller_role`, `param_names`, `kw_args`, `raises`, `warns`, and `unconstrained_mock` facts.
-- **`Q2b` Gates & Marker Reversals**: Check `filterwarnings=error`, `xfail_strict`, `mypy` settings, `autouse` fixtures, and `@xfail(reason=...)` / `@skip*` / `version_info` guards matching target symbols or versions.
-- **`Q2c` Cross-File `Base*` Suites, Interception Hazards & Couplings**: Follow cross-file `Base*` inheritance; check `monkeypatch.setattr`/`mock.patch` intercepting collaborators called by modified code; check `.__dict__`/`getmembers`, unconstrained `Mock()`, string module paths (`"pkg.mod..."`), and `exact_phrase_hits` (code/docstrings/comments/strings).
-- **`Q2d` Registries & Stem Suites**: Check aggregate config/registry tests and stem-matched unit + CLI/integration plugin tests.
+- **`Q2a` Granularity & `sibling_matrix`**: Compare `@parametrize` tables, small files (`<=3` tests), or `Test*` classes and each sibling's `caller_role`, `param_names`, `kw_args`, `raises`, `warns`, and `unconstrained_mock`.
+- **`Q2b` Gates & Marker Reversals**: Check `filterwarnings=error`, `xfail_strict`, `mypy`, `autouse` fixtures, and `@xfail(reason=...)` / `@skip*` / `version_info` guards matching target symbols/versions.
+- **`Q2c` `Base*` Suites, Interception Hazards & Couplings**: Follow cross-file `Base*` inheritance; check `monkeypatch.setattr`/`mock.patch` intercepting collaborators called by modified code; check `.__dict__`/`getmembers`, unconstrained `Mock()`, string paths (`"pkg.mod..."`), and `exact_phrase_hits`.
+- **`Q2d` Registries & Stem Suites**: Check aggregate config/registry tests and stem-matched unit + CLI/integration plugin suites.
 
-## Step 3: Three-Mode Decision Matrix (`Mode-A / Mode-B / Mode-C` & Role Precision `Q3a-Q3d`)
-1. **`Mode-A` (Direct Conflict, `2-T1`/Phrase Edit, or Gate/Interception Coupling -> SELECT ALL MATCHING)**:
-   Select **every** existing test method where: (i) an assertion, `raises(..., match=...)` regex, return tuple/signature, or changed default directly conflicts; (ii) **`2-T1` test maintenance** or **`exact_phrase_hits`** directly edits/types/refactors/updates that test body/docstring/string; or (iii) `filterwarnings=error`, obsolete `@xfail`/`@skip`/version guard (`Q2b`), `monkeypatch` interception hazard, unconstrained `Mock()` truthy attribute read, string module path, or `.__dict__` coupling (`Q2c`) fires.
-2. **`Mode-B` (Backward-Compatible In-Place Expansion -> SELECT COMPLETE COHESIVE OWNER GROUP)**:
-   Even when legacy assertions pass (**`Q3a` Iron Rule**: legacy inputs passing or Z3 `NO_UPDATE` NEVER excludes `Mode-B`!), when `2-P1`/`2-P2`/`2-T2` fixes an edge case or adds a supported input/option/dtype/hook/capability AND existing tests cover that contract via `PARAMETRIZED_CONTRACT_TABLE`, `DIRECT_SYMBOL_OWNER` (`test_<symbol>`), `COHESIVE_SMALL_FILE_TEST`, aggregate config/registry tests, inherited `Base*` compliance methods, or cohesive sibling methods in `Test<Target>` (paired sync+async, positive+`EXCEPTION_OR_WARNING_CONTRACT`, unit+CLI), **select ALL cohesive owner/sibling methods exercising that contract dimension** (never cap a multi-method target class or file at 1 method!).
-3. **Role-Based Precision (`Q3b-Q3d`) & `Mode-C` (`candidates: []`)**:
-   - **`Q3b` Downstream Default Callers**: Exclude `CALLER_WITH_DEFAULT_ARGS__VERIFY_Q3B` methods when base source shows they test an unrelated feature while calling the target with unchanged defaults (if defaults change/deprecate, select all affected callers under `Mode-A`).
-   - **`Q3c` Helper Boundary & Historical Bugs**: Stop at shared helpers unless conflict args/assertions sit inline in `test_*`; exclude narrow unrelated historical bug checks (`test_*_issue_123`).
-   - **`Q3d` Symmetry**: Check BOTH positive and `raises`/`warns` negative tests when validation/errors/warnings change. Output `[]` ONLY if `0` `Mode-A` and `0` `Mode-B` owners exist after verifying `must_audit_candidates`.
+## Step 3: Three-Mode Decision Matrix (`Mode-A / Mode-B / Mode-C` & Precision `Q3a-Q3d`)
+1. **`Mode-A` (Direct Conflict, Warning Trigger, `2-T1`/Phrase Edit, or Coupling -> SELECT ALL MATCHING)**:
+   Select **every** existing test method where: (i) an assertion, `raises(..., match=...)` regex, signature/return, or changed default conflicts; (ii) an existing test input or `@parametrize` row triggers a newly added `Warning` (e.g. `DeprecationWarning` on legacy/non-string args) without `pytest.warns` — even via a higher-level caller; (iii) **`2-T1`** or **`exact_phrase_hits`** directly edits/types/refactors/updates that test body/docstring/string (for literal wording/acronym fixes, match ONLY the exact target phrase/case rule without speculative expansion); or (iv) `filterwarnings=error`, obsolete `@xfail`/`@skip`/version guard, `monkeypatch` hazard, unconstrained `Mock()` truthy read, string path, or `.__dict__` coupling fires.
+2. **`Mode-B` (In-Place Expansion & `2-T1` Coverage Gaps -> DEDICATED OWNER FIRST, PARALLEL GROUP WHEN PARTITIONED)**:
+   Legacy assertions passing or Z3 `NO_UPDATE` NEVER excludes `Mode-B` (`Q3a`)!
+   - **Dedicated Owner Sufficiency**: When an edge-case fix, validation error, or option is already owned by **one dedicated contract method** in the target file (e.g., an argument-validation / error-contract test or `@parametrize` table), select **that dedicated owner alone** — do NOT drag in positive rendering/feature siblings or interfaces outside the declared PR scope!
+   - **Parallel Partitioned Group (No 1-Method Cap)**: Select **multiple `Mode-B` methods** in a file/class when no single umbrella method owns the contract and parallel methods symmetrically partition it (e.g., sync+async pairs or baseline functions all covering sync paths while omitting an async counterpart).
+   - **`2-T1` Coverage Improvement (Unchanged Production Code)**: When asked to *improve/expand test coverage* for an existing module, compare its untested methods/branches (e.g. `*_async` or fallback paths) against `tests/` and select the existing canonical tests covering the baseline/sync counterparts — NEVER return `[]` merely because production behavior is unchanged!
+3. **Precision (`Q3b-Q3c`) & `Mode-C` (`[]`)**: Exclude `CALLER_WITH_DEFAULT_ARGS__VERIFY_Q3B` downstream callers keeping unchanged defaults (when triggering no new warning), narrow historical bug checks (`test_*_issue_123`), and out-of-scope interfaces. Output `[]` ONLY if `0` `Mode-A` and `0` `Mode-B` owners exist.
 """
 
 OPENSPEC_V41_RULES: dict[str, list[str]] = {
@@ -138,16 +137,16 @@ def render_v41_prompt_overlay(
             "- Use `fv.py mypy-diff` **STRICTLY on typing/annotation/`mypy`/signature PRs** (1 batched `--paths` call), and `fv.py z3-verify` only to confirm crisp scalar `Mode-A` conflicts (never use Z3 `NO_UPDATE` to exclude `Mode-B` tests)."
         )
     lines.append(
-        "- **Step B — Draft Concise OpenSpec Artifacts & Apply Uncapped `Mode-A / Mode-B` + `caller_role` Precision**: Skip `design.md` on `1B`/`1C`/single-module tasks. Never write 'add a new test in implementation' to dodge existing tests:\n"
-        "  1. `Mode-A`: Select **ALL** conflicting assertions/`raises(match=...)`/signatures/changed-defaults, `2-T1` & `exact_phrase_hits` test edits, and triggered `@xfail`/warning/`monkeypatch`/unconstrained-`Mock`/`__dict__`/string-path couplings.\n"
-        "  2. `Mode-B`: When legacy assertions pass on an edge-case fix or backward-compatible capability/option/protocol change, select **ALL cohesive owner/sibling methods** exercising that contract dimension (`PARAMETRIZED_CONTRACT_TABLE`, `DIRECT_SYMBOL_OWNER`, `COHESIVE_SMALL_FILE_TEST`, aggregate registry/config tests, inherited `Base*` compliance methods, and paired sync+async / positive+`EXCEPTION_OR_WARNING_CONTRACT` / unit+CLI siblings in `Test<Target>` — do NOT truncate multi-method target classes to 1 method!).\n"
-        "  3. `caller_role` Precision (`Q3b`): Exclude `CALLER_WITH_DEFAULT_ARGS__VERIFY_Q3B` downstream callers that test an unrelated feature with unchanged defaults, and narrow historical bug tests (`test_*_issue_123`)."
+        "- **Step B — Draft Concise OpenSpec Artifacts & Apply `Mode-A / Mode-B` + Role Precision**: Skip `design.md` on `1B`/`1C`/single-module tasks. Never write 'add a new test in implementation' to dodge existing tests:\n"
+        "  1. `Mode-A`: Select **ALL** conflicting assertions/`raises(match=...)`/signatures/changed-defaults, tests or `@parametrize` rows whose inputs trigger a newly added `Warning` without `pytest.warns`, `2-T1` & exact-case `exact_phrase_hits` edits (match exact target phrase/case without speculative expansion), and triggered `@xfail`/`monkeypatch`/unconstrained-`Mock`/`__dict__`/string-path couplings.\n"
+        "  2. `Mode-B` (Dedicated Owner First, Parallel Group When Partitioned, `2-T1` Coverage Gaps): When one dedicated existing method already owns the changed validation/error/option contract, select **that dedicated owner** without dragging in unrelated positive rendering/feature siblings or out-of-scope interfaces. Select **multiple `Mode-B` methods** in a file/class when no single umbrella method exists and parallel methods symmetrically partition that contract (e.g. sync+async pairs or baseline functions all omitting an async branch). For `2-T1` test-coverage expansion tasks (unchanged production code), select the existing canonical tests covering the baseline/sync counterparts of the untested module branches — never return `[]` just because production behavior is unchanged!\n"
+        "  3. `caller_role` Precision (`Q3b/Q3c`): Exclude `CALLER_WITH_DEFAULT_ARGS__VERIFY_Q3B` downstream callers keeping unchanged defaults (when triggering no new warning), narrow historical bug tests (`test_*_issue_123`), and interfaces outside the declared PR scope."
     )
     if spec_compiler:
         lines.append(
             "- **Step C — Standard Draft MRO Auto-Resolution & Immediate Finalize**: Write standard `contract.py` JSON (`{\"candidates\": [{\"path\": \"...\", \"symbols\": [\"...\"], \"reason\": \"...\"}]}`) to `/tmp/draft.json`, run:\n"
             "  `python3 /run/fv-tools/fv.py resolve-draft --repository /workspace --in-draft /tmp/draft.json --out-draft /tmp/resolved_draft.json`\n"
-            "  (auto-resolves cross-file `Base*` inherited `ChildFile::ChildClass.test_*` -> `BaseFile::BaseClass.test_*` and verifies AST identities; pass `--allow-empty-after-audit` ONLY if `[]` was verified against `must_audit_before_empty`), then run:\n"
+            "  (auto-resolves cross-file `Base*` inherited `ChildFile::ChildClass.test_*` -> `BaseFile::BaseClass.test_*` and verifies AST identities), then run:\n"
             "  `python3 /run/sdd-public/contract.py save --directory /workspace/openspec/changes < /tmp/resolved_draft.json`\n"
             "  `python3 /run/sdd-public/contract.py finalize --directory /workspace/openspec/changes --repository /workspace`\n"
             "  and **STOP immediately** once `finalize` succeeds!"
