@@ -21,6 +21,7 @@ import tempfile
 from typing import Any
 
 from .m6_final_suite import _draft_to_set, _prf, paired_significance
+from .model_profiles import CLI_MODEL_PROFILE_CHOICES, DEFAULT_MODEL_PROFILE
 from .multirepo_runner import (
     BENCH,
     evaluate_aggregate,
@@ -330,10 +331,13 @@ def evaluate_dev33_comparison(
         and cand_f2 > max(aggs["v3_full"]["macro_positive"]["f2"], aggs["v4_full"]["macro_positive"]["f2"])
     )
 
+    cand_plan = read_json(dirs[cand_grp] / "plan.json")
     out = {
         "schema": f"{spec_version}-dev33-gold-blind-comparison-v1",
         "evaluated_at": now_utc(),
         "candidate_group": cand_grp,
+        "candidate_model_profile": cand_plan.get("model_profile", DEFAULT_MODEL_PROFILE),
+        "candidate_model_slug": cand_plan.get("model_slug"),
         "beats_v3_full_and_v4_full_on_f1_and_f2": beats_v3_and_v4,
         "groups": aggs,
         "paired_significance_macro_f1": sig_f1,
@@ -436,10 +440,13 @@ def evaluate_blind93_comparison(
             sig_f1[sp][cname] = paired_significance([mn1[t] for t in tids], [mb1[t] for t in tids])
             sig_f2[sp][cname] = paired_significance([mn2[t] for t in tids], [mb2[t] for t in tids])
 
+    cand_plan = read_json(dir_map[("id_test", cand_grp)] / "plan.json")
     out = {
         "schema": f"{spec_version}-detect-blind93-evaluation-v1",
         "evaluated_at": now_utc(),
         "candidate_group": cand_grp,
+        "candidate_model_profile": cand_plan.get("model_profile", DEFAULT_MODEL_PROFILE),
+        "candidate_model_slug": cand_plan.get("model_slug"),
         "id_test_48": {grp: per_split_agg[("id_test", grp)] for grp in all_groups},
         "ood_test_45": {grp: per_split_agg[("ood_test", grp)] for grp in all_groups},
         "combined_93": combined_93,
@@ -462,6 +469,7 @@ def main() -> int:
     p_pd.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
     p_pd.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
+    p_pd.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rd = sub.add_parser("run-dev33")
     p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
@@ -477,6 +485,7 @@ def main() -> int:
     p_pb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
     p_pb.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
+    p_pb.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rb = sub.add_parser("run-blind93")
     p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
@@ -499,8 +508,15 @@ def main() -> int:
             suite_root=args.suite_root,
             specs=_make_dev33_specs(args.spec_version),
             schema_name=f"{args.spec_version}-detect-dev33-suite-v1",
+            model_profile=args.model_profile,
         )
-        print(json.dumps({"status": "PREPARED", "total_runs": res["total_runs"], "probes": res["total_offline_container_probes"]}))
+        print(json.dumps({
+            "status": "PREPARED",
+            "model_profile": res["model_profile"],
+            "model_slug": res["model_slug"],
+            "total_runs": res["total_runs"],
+            "probes": res["total_offline_container_probes"],
+        }))
         return 0
     if args.action == "run-dev33":
         res = run_subrun_suite(suite_root=args.suite_root, authorize_live=args.authorize_live_models, max_parallel=args.max_parallel)
@@ -516,8 +532,15 @@ def main() -> int:
             suite_root=args.suite_root,
             specs=_make_blind93_specs(args.spec_version),
             schema_name=f"{args.spec_version}-detect-blind93-suite-v1",
+            model_profile=args.model_profile,
         )
-        print(json.dumps({"status": "PREPARED", "total_runs": res["total_runs"], "probes": res["total_offline_container_probes"]}))
+        print(json.dumps({
+            "status": "PREPARED",
+            "model_profile": res["model_profile"],
+            "model_slug": res["model_slug"],
+            "total_runs": res["total_runs"],
+            "probes": res["total_offline_container_probes"],
+        }))
         return 0
     if args.action == "run-blind93":
         res = run_subrun_suite(suite_root=args.suite_root, authorize_live=args.authorize_live_models, max_parallel=args.max_parallel)
