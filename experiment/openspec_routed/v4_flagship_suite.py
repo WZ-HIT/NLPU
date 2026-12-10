@@ -26,6 +26,13 @@ from typing import Any
 import yaml
 
 from .m6_final_suite import _draft_to_set, _prf, paired_significance
+from .model_profiles import (
+    CLI_MODEL_PROFILE_CHOICES,
+    DEFAULT_MODEL_PROFILE,
+    resolve_model_profile,
+    resolve_secret_file,
+    verify_profile_bundle,
+)
 from .multirepo_runner import (
     AGENT_IMAGE,
     APPARMOR_PROFILE,
@@ -858,8 +865,10 @@ def prepare_subrun_suite(
     specs: list[dict[str, Any]],
     schema_name: str,
     neg_data_root: Path = DEFAULT_NEG_DATA_ROOT,
+    model_profile: str = DEFAULT_MODEL_PROFILE,
 ) -> dict[str, Any]:
     """Prepare and offline-probe all subruns in `specs` with ZERO model calls and formal_execution_authorized=False."""
+    m_spec = resolve_model_profile(model_profile)
     if any(sp.get("use_true_negative_data") for sp in specs):
         build_true_negative_dataset(pos_data_root=data_root, neg_data_root=neg_data_root)
     suite_root.mkdir(parents=True, exist_ok=True)
@@ -870,7 +879,7 @@ def prepare_subrun_suite(
         eff_data_root = neg_data_root if spec.get("use_true_negative_data") else data_root
         sub_dir = suite_root / spec["key"]
         if not (sub_dir / "plan.json").is_file():
-            print(f"[prepare] Building {spec['key']} ...", flush=True)
+            print(f"[prepare] Building {spec['key']} (model_profile={m_spec.profile_name}) ...", flush=True)
             plan = prepare_split_run(
                 data_root=eff_data_root,
                 split_name=spec["split"],
@@ -882,9 +891,16 @@ def prepare_subrun_suite(
                 v4_spec_compiler=spec["v4_spec_compiler"],
                 v4_repo_graph=spec["v4_repo_graph"],
                 v4_short_circuit=spec["v4_short_circuit"],
+                model_profile=m_spec.profile_name,
             )
         else:
             plan = verify_lock(sub_dir)
+            existing_mp = plan.get("model_profile", DEFAULT_MODEL_PROFILE)
+            if existing_mp != m_spec.profile_name:
+                raise ValueError(
+                    f"Existing subrun {sub_dir} is locked to model_profile={existing_mp!r}, "
+                    f"cannot reuse for {m_spec.profile_name!r}"
+                )
         if not (sub_dir / "offline-acceptance.json").is_file():
             print(f"[probe] Offline container probe for {spec['key']} ...", flush=True)
             probe_res = run_offline_probes(sub_dir)
@@ -896,6 +912,8 @@ def prepare_subrun_suite(
         total_probes += int(probe_res["probed_repositories"])
         subruns_meta.append({
             **spec,
+            "model_profile": m_spec.profile_name,
+            "model_slug": m_spec.model_slug,
             "output_dir": str(sub_dir),
             "version": plan["version"],
             "target_count": n_t,
@@ -905,6 +923,8 @@ def prepare_subrun_suite(
     manifest = {
         "schema": schema_name,
         "prepared_at": now_utc(),
+        "model_profile": m_spec.profile_name,
+        "model_slug": m_spec.model_slug,
         "data_root": str(data_root),
         "suite_root": str(suite_root),
         "total_subruns": len(subruns_meta),
@@ -1156,6 +1176,8 @@ def render_update_task_compose(
     sitecustomize_path: Path,
     subnet_octet: int,
     include_secret: bool,
+    model_profile: str = DEFAULT_MODEL_PROFILE,
+    secret_file: Path | None = None,
 ) -> dict[str, Any]:
     """Build official `SDD_STAGE=update` `mode-sealed-detect` Docker Compose specification:
     `/workspace` read-only, `/workspace/tests` writable, `/workspace/openspec/changes` read-only,
@@ -1178,6 +1200,8 @@ def render_update_task_compose(
         subnet_octet=subnet_octet,
         masked_site_packages=[],
         include_secret=include_secret,
+        model_profile=model_profile,
+        secret_file=secret_file,
     )
     agent_svc = doc["services"].pop("openspec-detect-agent")
     proxy_svc = doc["services"].pop("openspec-detect-proxy")
@@ -1220,8 +1244,10 @@ def prepare_e3_update_suite(
     e3_root: Path,
     dev_v4_root: Path = DEFAULT_V4_DEV_ROOT,
     e1_v4_root: Path = DEFAULT_V4_E1_E2_ROOT,
+    model_profile: str = DEFAULT_MODEL_PROFILE,
 ) -> dict[str, Any]:
     """Prepare Track E3 downstream `Update` runs on the 12 held-out Scrapy PRs (5 Dev + 7 ID-Test) x 3 groups."""
+    m_spec = resolve_model_profile(model_profile)
     split_manifest = read_json(data_root / "split-manifest.json")
     scrapy_heldout = [
         r for r in split_manifest["records"]
@@ -1246,9 +1272,10 @@ def prepare_e3_update_suite(
 
     src_runtime = BENCH / "environments/agent-runtime/codex-0.153.4_node-24.20.0_uv-0.12.10_linux-amd64/config-templates"
     shutil.copytree(src_runtime, rt_dir, dirs_exist_ok=True)
+    profile_bundle_audit = verify_profile_bundle(m_spec, rt_dir, BENCH)
     shutil.copytree(BENCH / "batch/public_detect", pub_dir, dirs_exist_ok=True)
     shutil.copy2(REFERENCE_SECURITY_TASK / "compose/security/seccomp.json", sec_dir / "seccomp.json")
-    shutil.copy2(REFERENCE_SECURITY_TASK / "compose/proxy/openspec/detect/haproxy.cfg", sec_dir / "haproxy.cfg")
+    shutil.copy2(BENCH / m_spec.haproxy_cfg_relpath, sec_dir / "haproxy.cfg")
     (sec_dir / "sdd-stage-entrypoint").write_text(PORTABLE_STAGE_ENTRYPOINT, encoding="utf-8")
     (sec_dir / "sdd-stage-entrypoint").chmod(0o755)
     (sec_dir / "sitecustomize.py").write_text(PORTABLE_SITECUSTOMIZE, encoding="utf-8")
@@ -1369,6 +1396,9 @@ def prepare_e3_update_suite(
     plan = {
         "schema": "v4-e3-downstream-update-plan-v1",
         "prepared_at": now_utc(),
+        "model_profile": m_spec.profile_name,
+        "model_slug": m_spec.model_slug,
+        "model_bundle_audit": profile_bundle_audit,
         "total_heldout_scrapy_prs": len(scrapy_heldout),
         "total_update_targets": len(targets),
         "model_requests_during_prep": 0,
@@ -1383,6 +1413,9 @@ def run_e3_update_suite(*, e3_root: Path, authorize_live: bool, max_parallel: in
     if not authorize_live:
         raise RuntimeError("Refusing live Update model calls without explicit --authorize-live-models")
     plan = read_json(e3_root / "plan.json")
+    m_spec = resolve_model_profile(plan.get("model_profile", DEFAULT_MODEL_PROFILE))
+    secret_file = resolve_secret_file(m_spec)
+    assert secret_file.is_file(), f"Missing secret file for {m_spec.profile_name}: {secret_file}"
     exec_root = e3_root / "execution-root"
     db_path = e3_root / "ledger.sqlite3"
     with sqlite3.connect(db_path) as db:
@@ -1435,6 +1468,8 @@ def run_e3_update_suite(*, e3_root: Path, authorize_live: bool, max_parallel: in
                 sitecustomize_path=exec_root / "security/sitecustomize.py",
                 subnet_octet=slot,
                 include_secret=True,
+                model_profile=m_spec.profile_name,
+                secret_file=secret_file,
             )
             cfile.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
             env = dict(os.environ, SDD_DETECT_DEADLINE_EPOCH=str(int(time.time()) + TIMEOUT_SECONDS))
@@ -1443,7 +1478,7 @@ def run_e3_update_suite(*, e3_root: Path, authorize_live: bool, max_parallel: in
                            env=env, check=True, capture_output=True, text=True)
             prompt_text = (u_dir / "prompt.txt").read_text(encoding="utf-8")
             res = subprocess.run(
-                base_cmd + ["run", "--rm", "--no-deps", "openspec-update-agent", "/bin/sh", "-c", _formal_launch_cmd()],
+                base_cmd + ["run", "--rm", "--no-deps", "openspec-update-agent", "/bin/sh", "-c", _formal_launch_cmd(m_spec.profile_name)],
                 env=env, input=prompt_text, text=True, capture_output=True,
             )
             (out_dir / "agent.jsonl").write_text(res.stdout, encoding="utf-8")
@@ -1456,7 +1491,7 @@ def run_e3_update_suite(*, e3_root: Path, authorize_live: bool, max_parallel: in
             patch_text = diff_proc.stdout
             (out_dir / "candidate.patch").write_text(patch_text, encoding="utf-8")
 
-            if _api_refusal(res.stdout + "\n" + res.stderr):
+            if _api_refusal(res.stdout + "\n" + res.stderr, m_spec.profile_name):
                 abort_event.set()
                 st = "REFUSED_API_BALANCE_OR_KEY"
             else:
@@ -1731,6 +1766,7 @@ def main() -> int:
     p_pdev = sub.add_parser("prepare-dev")
     p_pdev.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_pdev.add_argument("--suite-root", type=Path, default=DEFAULT_V4_DEV_ROOT)
+    p_pdev.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rdev = sub.add_parser("run-dev")
     p_rdev.add_argument("--suite-root", type=Path, default=DEFAULT_V4_DEV_ROOT)
@@ -1744,6 +1780,7 @@ def main() -> int:
     p_pe12 = sub.add_parser("prepare-e1-e2")
     p_pe12.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_pe12.add_argument("--suite-root", type=Path, default=DEFAULT_V4_E1_E2_ROOT)
+    p_pe12.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_re12 = sub.add_parser("run-e1-e2")
     p_re12.add_argument("--suite-root", type=Path, default=DEFAULT_V4_E1_E2_ROOT)
@@ -1759,6 +1796,7 @@ def main() -> int:
     p_pe3.add_argument("--suite-root", type=Path, default=DEFAULT_V4_E3_ROOT)
     p_pe3.add_argument("--dev-v4-root", type=Path, default=DEFAULT_V4_DEV_ROOT)
     p_pe3.add_argument("--e1-v4-root", type=Path, default=DEFAULT_V4_E1_E2_ROOT)
+    p_pe3.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_re3 = sub.add_parser("run-e3")
     p_re3.add_argument("--suite-root", type=Path, default=DEFAULT_V4_E3_ROOT)
@@ -1796,6 +1834,7 @@ def main() -> int:
             suite_root=args.suite_root,
             specs=V4_DEV_SUBRUN_SPECS,
             schema_name="v4-dev63-suite-v1",
+            model_profile=args.model_profile,
         )
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0
@@ -1813,6 +1852,7 @@ def main() -> int:
             suite_root=args.suite_root,
             specs=V4_E1_E2_SUBRUN_SPECS,
             schema_name="v4-flagship-e1-e2-suite-v1",
+            model_profile=args.model_profile,
         )
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0
@@ -1830,6 +1870,7 @@ def main() -> int:
             e3_root=args.suite_root,
             dev_v4_root=args.dev_v4_root,
             e1_v4_root=args.e1_v4_root,
+            model_profile=args.model_profile,
         )
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0

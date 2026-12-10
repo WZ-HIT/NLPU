@@ -34,6 +34,16 @@ from typing import Any
 import yaml
 
 from .issue_enrichment import load_verified_issue_cache, render_task_markdown
+from .model_profiles import (
+    CLI_MODEL_PROFILE_CHOICES,
+    DEFAULT_MODEL_PROFILE,
+    MODEL_PROFILES,
+    SUPPORTED_MODEL_PROFILES,
+    ModelProfileSpec,
+    resolve_model_profile,
+    resolve_secret_file,
+    verify_profile_bundle,
+)
 from .openspec_overlay import render_openspec_config_yaml, render_routed_prompt_overlay
 from .openspec_v3_overlay import render_openspec_v3_config_yaml, render_v3_prompt_overlay
 from .openspec_v4_overlay import render_openspec_v4_config_yaml, render_v4_prompt_overlay
@@ -335,7 +345,10 @@ def render_task_compose(
     subnet_octet: int,
     masked_site_packages: list[str],
     include_secret: bool,
+    model_profile: str = DEFAULT_MODEL_PROFILE,
+    secret_file: Path | None = None,
 ) -> dict[str, Any]:
+    spec = resolve_model_profile(model_profile)
     subnet_prefix = f"10.244.{subnet_octet}."
     tmpfs_list = [
         "/run/sdd-home:rw,nosuid,nodev,mode=0700,uid=1007,gid=1007,size=1073741824",
@@ -352,9 +365,9 @@ def render_task_compose(
         {"type": "bind", "source": str(output_dir), "target": "/output", "bind": {"create_host_path": False}},
         {"type": "bind", "source": str(task_input_dir), "target": "/task-input", "read_only": True, "bind": {"create_host_path": False}},
         {"type": "bind", "source": str(runtime_dir / "config.toml"), "target": "/run/sdd-home/.codex/config.toml", "read_only": True, "bind": {"create_host_path": False}},
-        {"type": "bind", "source": str(runtime_dir / "deepseek-flash.config.toml"), "target": "/run/sdd-home/.codex/deepseek-flash.config.toml", "read_only": True, "bind": {"create_host_path": False}},
-        {"type": "bind", "source": str(runtime_dir / "model-catalogs/deepseek-flash/models.json"), "target": "/run/sdd-home/.codex/model-catalogs/deepseek-flash/models.json", "read_only": True, "bind": {"create_host_path": False}},
-        {"type": "bind", "source": str(runtime_dir / "model-catalogs/deepseek-flash/models.json"), "target": "/home/bench/.codex/model-catalogs/deepseek-flash/models.json", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / spec.config_filename), "target": f"/run/sdd-home/.codex/{spec.config_filename}", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / spec.catalog_relpath), "target": f"/run/sdd-home/.codex/{spec.catalog_relpath}", "read_only": True, "bind": {"create_host_path": False}},
+        {"type": "bind", "source": str(runtime_dir / spec.catalog_relpath), "target": f"/home/bench/.codex/{spec.catalog_relpath}", "read_only": True, "bind": {"create_host_path": False}},
         {"type": "bind", "source": str(public_detect_dir), "target": "/run/sdd-public", "read_only": True, "bind": {"create_host_path": False}},
         {"type": "bind", "source": str(planning_dir), "target": "/workspace/openspec/changes", "bind": {"create_host_path": False}},
     ]
@@ -392,10 +405,10 @@ def render_task_compose(
             "UV_CACHE_DIR": "/run/sdd-home/.cache/uv",
             "XDG_CACHE_HOME": "/run/sdd-home/.cache",
         },
-        "extra_hosts": [f"api.deepseek.com={subnet_prefix}2"],
+        "extra_hosts": [f"{spec.provider_host}={subnet_prefix}2"],
         "image": AGENT_IMAGE,
         "init": True,
-        "labels": {"sdd.method": "openspec", "sdd.role": "agent", "sdd.stage": "detect", "sdd.task": task_id},
+        "labels": {"sdd.method": "openspec", "sdd.role": "agent", "sdd.stage": "detect", "sdd.task": task_id, "sdd.model_profile": spec.profile_name},
         "mem_limit": "8589934592",
         "memswap_limit": "8589934592",
         "networks": {"openspec-detect-private": {"ipv4_address": f"{subnet_prefix}3"}},
@@ -416,7 +429,7 @@ def render_task_compose(
     }
     if include_secret:
         agent_service["depends_on"] = {"openspec-detect-proxy": {"condition": "service_healthy", "required": True}}
-        agent_service["secrets"] = [{"source": "deepseek_api_key", "target": "/run/secrets/deepseek_api_key"}]
+        agent_service["secrets"] = [{"source": spec.secret_name, "target": spec.secret_target}]
 
     doc: dict[str, Any] = {
         "name": project_name,
@@ -471,10 +484,11 @@ def render_task_compose(
         },
     }
     if include_secret:
+        eff_secret = secret_file if secret_file is not None else resolve_secret_file(spec)
         doc["secrets"] = {
-            "deepseek_api_key": {
-                "name": f"{project_name}_deepseek_api_key",
-                "file": str(DEEPSEEK_SECRET_FILE),
+            spec.secret_name: {
+                "name": f"{project_name}_{spec.secret_name}",
+                "file": str(eff_secret),
             }
         }
     return doc
@@ -508,7 +522,9 @@ def prepare_split_run(
     v4_spec_compiler: bool = True,
     v4_repo_graph: bool = True,
     v4_short_circuit: bool = True,
+    model_profile: str = DEFAULT_MODEL_PROFILE,
 ) -> dict[str, Any]:
+    spec = resolve_model_profile(model_profile)
     if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
     if subset_mode not in {"active", "negative", "full"}:
@@ -546,6 +562,7 @@ def prepare_split_run(
     parsed_toml = tomllib.loads(cfg_toml_path.read_text(encoding="utf-8"))
     assert parsed_toml["features"]["rollout_budget"]["limit_tokens"] == ROLLOUT_LIMIT_TOKENS
     assert parsed_toml["features"]["rollout_budget"]["reminder_at_remaining_tokens"] == REMINDER_TOKENS
+    profile_bundle_audit = verify_profile_bundle(spec, runtime_dst, BENCH)
 
     public_detect_dst = exec_root / "public_detect"
     shutil.copytree(BENCH / "batch/public_detect", public_detect_dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -558,7 +575,7 @@ def prepare_split_run(
     sec_dir = exec_root / "security"
     sec_dir.mkdir(parents=True)
     shutil.copy2(REFERENCE_SECURITY_TASK / "compose/security/seccomp.json", sec_dir / "seccomp.json")
-    shutil.copy2(REFERENCE_SECURITY_TASK / "compose/proxy/openspec/detect/haproxy.cfg", sec_dir / "haproxy.cfg")
+    shutil.copy2(BENCH / spec.haproxy_cfg_relpath, sec_dir / "haproxy.cfg")
     ep_file = sec_dir / "sdd-stage-entrypoint"
     ep_file.write_text(PORTABLE_STAGE_ENTRYPOINT, encoding="utf-8")
     ep_file.chmod(0o555)
@@ -640,7 +657,7 @@ def prepare_split_run(
         pr_id = int(row["pr_id"])
         base_sha = row["base_sha"]
 
-        if spec_version == "v2.4" and row.get("v24_status") == "REUSE_SEALED_V24":
+        if spec_version == "v2.4" and spec.allow_reuse_sealed_v24 and row.get("v24_status") == "REUSE_SEALED_V24":
             reused_targets.append({
                 "task_id": tid,
                 "repo": repo,
@@ -734,8 +751,16 @@ def prepare_split_run(
             if effective_implicit_probe
             else "openspec-routed-v3-norm-only-multirepo-250k"
         )
+    if spec.profile_name != DEFAULT_MODEL_PROFILE:
+        version_tag = f"{version_tag}-{spec.profile_name}"
     plan = {
         "version": version_tag,
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
+        "model_provider": spec.provider_name,
+        "provider_host": spec.provider_host,
+        "model_reasoning_effort": spec.reasoning_effort,
+        "model_bundle_audit": profile_bundle_audit,
         "spec_version": spec_version,
         "subset_mode": subset_mode,
         "implicit_probe": effective_implicit_probe,
@@ -765,6 +790,8 @@ def prepare_split_run(
     write_json(output_dir / "authorization.json", {
         "status": "PREPARATION_ONLY",
         "formal_execution_authorized": False,
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
         "split": split_name,
         "target_limit": len(targets_to_run),
         "rollout_per_target": ROLLOUT_LIMIT_TOKENS,
@@ -784,6 +811,15 @@ planning = "/workspace/openspec/changes"
 res = probe("openspec", planning)
 assert res["pass"], f"public_detect probe failed: {res}"
 assert not pathlib.Path("/run/secrets/deepseek_api_key").exists()
+expected_secret_path = os.environ.get("EXPECTED_SECRET_PATH")
+if expected_secret_path:
+    assert not pathlib.Path(expected_secret_path).exists(), f"Secret unexpectedly mounted: {expected_secret_path}"
+expected_cfg = os.environ.get("EXPECTED_CONFIG_FILENAME", "deepseek-flash.config.toml")
+expected_cat = os.environ.get("EXPECTED_CATALOG_RELPATH", "model-catalogs/deepseek-flash/models.json")
+assert pathlib.Path("/run/sdd-home/.codex/config.toml").is_file()
+assert pathlib.Path(f"/run/sdd-home/.codex/{expected_cfg}").is_file(), f"Missing mounted profile: {expected_cfg}"
+assert pathlib.Path(f"/run/sdd-home/.codex/{expected_cat}").is_file(), f"Missing mounted catalog in CODEX_HOME: {expected_cat}"
+assert pathlib.Path(f"/home/bench/.codex/{expected_cat}").is_file(), f"Missing mounted catalog in /home/bench: {expected_cat}"
 assert not pathlib.Path("/data2/wangzuohit/NLPU-experiments").exists()
 
 # Check site-packages scrapy mask & test-runner block
@@ -861,6 +897,8 @@ print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files"
 def run_offline_probes(output_dir: Path) -> dict[str, Any]:
     """Run zero-network, zero-credential container probes on one task per repository in `output_dir`."""
     plan = read_json(output_dir / "plan.json")
+    model_profile = plan.get("model_profile", DEFAULT_MODEL_PROFILE)
+    spec = resolve_model_profile(model_profile)
     exec_root = output_dir / "execution-root"
     by_repo: dict[str, dict[str, Any]] = {}
     for t in plan["targets"]:
@@ -892,6 +930,7 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
             subnet_octet=20 + idx,
             masked_site_packages=plan["masked_site_packages"],
             include_secret=False,
+            model_profile=spec.profile_name,
         )
         # Force network_mode: none on offline probe
         agent_svc = compose_doc["services"]["openspec-detect-agent"]
@@ -900,6 +939,9 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
         agent_svc["network_mode"] = "none"
         agent_svc["environment"]["EXPECTED_MASKED_PATHS"] = json.dumps(plan["masked_site_packages"])
         agent_svc["environment"]["EXPECTED_REPO"] = repo
+        agent_svc["environment"]["EXPECTED_SECRET_PATH"] = spec.secret_target
+        agent_svc["environment"]["EXPECTED_CONFIG_FILENAME"] = spec.config_filename
+        agent_svc["environment"]["EXPECTED_CATALOG_RELPATH"] = spec.catalog_relpath
         agent_svc["environment"]["EXPECT_FV"] = "1" if mount_fv else "0"
         agent_svc["environment"]["EXPECT_REPO_CONSTRAINTS"] = (
             "1" if (plan.get("spec_version") == "v3" and plan.get("implicit_probe")) else "0"
@@ -934,6 +976,8 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
     summary = {
         "status": "PASS",
         "checked_at": now_utc(),
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
         "probed_repositories": len(results),
         "model_requests": 0,
         "credentials_mounted": False,
@@ -944,17 +988,19 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
     return summary
 
 
-def _formal_launch_cmd() -> str:
+def _formal_launch_cmd(model_profile: str = DEFAULT_MODEL_PROFILE) -> str:
+    spec = resolve_model_profile(model_profile)
+    catalog_parent = str(Path(spec.catalog_relpath).parent)
     return (
         "set -eu; "
         "export CODEX_HOME=/run/sdd-home/.codex-run; "
-        "mkdir -p \"$CODEX_HOME/model-catalogs/deepseek-flash\"; "
+        f"mkdir -p \"$CODEX_HOME/{catalog_parent}\"; "
         "cp /run/sdd-home/.codex/config.toml \"$CODEX_HOME/config.toml\"; "
-        "cp /run/sdd-home/.codex/deepseek-flash.config.toml \"$CODEX_HOME/deepseek-flash.config.toml\"; "
-        "cp /run/sdd-home/.codex/model-catalogs/deepseek-flash/models.json "
-        "\"$CODEX_HOME/model-catalogs/deepseek-flash/models.json\"; "
+        f"cp /run/sdd-home/.codex/{spec.config_filename} \"$CODEX_HOME/{spec.config_filename}\"; "
+        f"cp /run/sdd-home/.codex/{spec.catalog_relpath} "
+        f"\"$CODEX_HOME/{spec.catalog_relpath}\"; "
         f"exec timeout --foreground --signal=TERM --kill-after=30s {TIMEOUT_SECONDS}s "
-        "codex exec --skip-git-repo-check --strict-config --profile deepseek-flash --ephemeral --json "
+        f"codex exec --skip-git-repo-check --strict-config --profile {spec.profile_name} --ephemeral --json "
         "-c 'shell_environment_policy.set.BASH_ENV=\"/run/sdd-public/shell-env.sh\"' "
         "-c \"shell_environment_policy.set.SDD_DETECT_DEADLINE_EPOCH=\\\"$SDD_DETECT_DEADLINE_EPOCH\\\"\" "
         "--color never -C /workspace -"
@@ -970,20 +1016,25 @@ def verify_lock(output_dir: Path) -> dict[str, Any]:
     return read_json(output_dir / "plan.json")
 
 
-def _api_refusal(text: str) -> bool:
+def _api_refusal(text: str, model_profile: str = DEFAULT_MODEL_PROFILE) -> bool:
+    spec = resolve_model_profile(model_profile)
     low = text.casefold()
-    return any(tok in low for tok in ("insufficient balance", "insufficient_balance", "invalid api key", "invalid_api_key"))
+    return any(tok.casefold() in low for tok in spec.api_refusal_tokens)
 
 
 def authorize_output(output_dir: Path, *, note: str = "Explicitly authorized by user") -> dict[str, Any]:
     plan = verify_lock(output_dir)
+    spec = resolve_model_profile(plan.get("model_profile", DEFAULT_MODEL_PROFILE))
     acceptance = read_json(output_dir / "offline-acceptance.json")
     assert acceptance.get("status") == "PASS", "offline-acceptance.json must PASS before authorization"
-    assert DEEPSEEK_SECRET_FILE.is_file(), f"Missing secret file: {DEEPSEEK_SECRET_FILE}"
+    secret_file = resolve_secret_file(spec)
+    assert secret_file.is_file(), f"Missing secret file for {spec.profile_name}: {secret_file}"
     auth = read_json(output_dir / "authorization.json")
     assert auth["plan_sha256"] == sha256_file(output_dir / "plan.json")
     auth["status"] = "AUTHORIZED"
     auth["formal_execution_authorized"] = True
+    auth["model_profile"] = spec.profile_name
+    auth["model_slug"] = spec.model_slug
     auth["authorized_at"] = now_utc()
     auth["authorization_note"] = note
     write_json(output_dir / "authorization.json", auth)
@@ -997,6 +1048,9 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
     if auth.get("formal_execution_authorized") is not True:
         raise RuntimeError("authorization.json formal_execution_authorized is False; refusing live model calls")
     plan = verify_lock(output_dir)
+    spec = resolve_model_profile(plan.get("model_profile", DEFAULT_MODEL_PROFILE))
+    secret_file = resolve_secret_file(spec)
+    assert secret_file.is_file(), f"Missing secret file for {spec.profile_name}: {secret_file}"
     assert auth["plan_sha256"] == sha256_file(output_dir / "plan.json")
     acceptance = read_json(output_dir / "offline-acceptance.json")
     assert acceptance.get("status") == "PASS", "offline-acceptance.json must PASS before live runs"
@@ -1020,6 +1074,8 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
 
     write_json(output_dir / "execution-status.json", {
         "stage": "RUNNING",
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
         "started_at": now_utc(),
         "completed": len(completed),
         "total_targets": total_targets,
@@ -1074,6 +1130,8 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                 subnet_octet=slot,
                 masked_site_packages=plan["masked_site_packages"],
                 include_secret=True,
+                model_profile=spec.profile_name,
+                secret_file=secret_file,
             )
             cfile.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
             env = dict(os.environ, SDD_DETECT_DEADLINE_EPOCH=str(int(time.time()) + TIMEOUT_SECONDS))
@@ -1082,7 +1140,7 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                            env=env, check=True, capture_output=True, text=True)
             prompt_text = (t_dir / "prompt.txt").read_text(encoding="utf-8")
             res = subprocess.run(
-                base_cmd + ["run", "--rm", "--no-deps", "openspec-detect-agent", "/bin/sh", "-c", _formal_launch_cmd()],
+                base_cmd + ["run", "--rm", "--no-deps", "openspec-detect-agent", "/bin/sh", "-c", _formal_launch_cmd(spec.profile_name)],
                 env=env, input=prompt_text, text=True, capture_output=True,
             )
             out_dir = t_dir / "output"
@@ -1103,13 +1161,15 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                     if v_chk["structure_valid"] and v_chk["identity_valid"]:
                         published_ok = True
 
-            if _api_refusal(res.stdout + "\n" + res.stderr):
+            if _api_refusal(res.stdout + "\n" + res.stderr, spec.profile_name):
                 abort_event.set()
                 state = "REFUSED_API_BALANCE_OR_KEY"
             else:
                 state = "DETECT_SEALED" if published_ok else "FAILED"
             detail = {
                 "finished_at": now_utc(),
+                "model_profile": spec.profile_name,
+                "model_slug": spec.model_slug,
                 "returncode": res.returncode,
                 "published_ok": published_ok,
                 "draft_sha256": sha256_file(draft_path) if draft_path.is_file() else None,
@@ -1120,6 +1180,8 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                 live_counts = Counter(st for (_, st) in db.execute("SELECT task_id, state FROM runs") if st != "RUNNING")
                 write_json(output_dir / "execution-status.json", {
                     "stage": "ABORTED_API_REFUSAL" if abort_event.is_set() else "RUNNING",
+                    "model_profile": spec.profile_name,
+                    "model_slug": spec.model_slug,
                     "updated_at": now_utc(),
                     "completed": sum(live_counts.values()),
                     "total_targets": total_targets,
@@ -1142,7 +1204,13 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
 
     with sqlite3.connect(db_path) as db:
         counts = Counter(st for (_, st) in db.execute("SELECT task_id, state FROM runs"))
-    summary = {"status": "COMPLETE", "at": now_utc(), "counts": dict(counts)}
+    summary = {
+        "status": "COMPLETE",
+        "at": now_utc(),
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
+        "counts": dict(counts),
+    }
     write_json(output_dir / "completion.json", summary)
     return summary
 
@@ -1268,10 +1336,13 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
     tok_sorted = sorted(tok_totals)
     med_tok = tok_sorted[len(tok_sorted) // 2] if tok_sorted else 0
 
+    spec = resolve_model_profile(plan.get("model_profile", DEFAULT_MODEL_PROFILE))
     summary = {
         "schema": "gold-blind-aggregate-metrics-v1",
         "evaluated_at": now_utc(),
         "version": plan.get("version"),
+        "model_profile": spec.profile_name,
+        "model_slug": plan.get("model_slug", spec.model_slug),
         "spec_version": plan.get("spec_version", "v2.4"),
         "subset_mode": plan.get("subset_mode", "active"),
         "implicit_probe": bool(plan.get("implicit_probe", False)),
@@ -1348,6 +1419,7 @@ def main() -> int:
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
     p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2"))
+    p_prep.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
     p_prep.add_argument("--v4-spec-compiler", dest="v4_spec_compiler", action="store_true", default=True)
@@ -1386,10 +1458,13 @@ def main() -> int:
             v4_spec_compiler=args.v4_spec_compiler,
             v4_repo_graph=args.v4_repo_graph,
             v4_short_circuit=args.v4_short_circuit,
+            model_profile=args.model_profile,
         )
         print(json.dumps({
             "status": "PREPARED",
             "version": res["version"],
+            "model_profile": res["model_profile"],
+            "model_slug": res["model_slug"],
             "pending_runs": res["pending_run_count"],
             "reused": res["reused_sealed_count"],
         }))
