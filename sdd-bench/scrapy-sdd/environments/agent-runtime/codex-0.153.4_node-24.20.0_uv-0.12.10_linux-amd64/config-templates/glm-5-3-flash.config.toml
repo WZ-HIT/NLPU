@@ -1,0 +1,32 @@
+# Multi-repo SDD benchmark: Zhipu GLM-5.3-Flash profile for Codex CLI 0.153.4.
+# Uses BigModel's OpenAI Responses API endpoint (`https://open.bigmodel.cn/api/v1`).
+# Deploy beside the common config.toml in each isolated /home/bench/.codex.
+# Select explicitly: codex --profile glm-5-3-flash
+# Sources:
+# https://docs.bigmodel.cn/
+
+model = "glm-5.3-flash"
+model_provider = "bigmodel"
+model_reasoning_effort = "high"
+model_catalog_json = "/home/bench/.codex/model-catalogs/glm-5-3-flash/models.json"
+forced_login_method = "api"
+
+[model_providers.bigmodel]
+name = "BigModel"
+base_url = "https://open.bigmodel.cn/api/v1"
+wire_api = "responses"
+supports_websockets = false
+
+[model_providers.bigmodel.auth]
+# Run a fixed executable directly: no shell, environment-variable lookup or
+# dynamic path. Docker supplies this file only to the trusted Codex parent.
+command = "/bin/cat"
+args = ["/run/secrets/bigmodel_api_key"]
+timeout_ms = 1000
+refresh_interval_ms = 0
+
+# Keep common permissions, sandbox and feature policy in config.toml, not here.
+# Mount the credential at runtime; do not use a literal bearer token, provider
+# key environment variable or login copied from the host.
+# The model name is an upstream alias, not an immutable model-weight snapshot.
+# Missing credentials or provider errors must not trigger a fallback model.
