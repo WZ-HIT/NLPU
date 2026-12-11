@@ -46,11 +46,19 @@ DEFAULT_V41_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-dev33
 DEFAULT_V41_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-blind93-20261209-v1")
 DEFAULT_V42_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-dev33-20261209-v1")
 DEFAULT_V42_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-blind93-20261209-v1")
+DEFAULT_V43_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v43-detect-dev33-20261211-v1")
+DEFAULT_V43_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v43-detect-blind93-20261211-v1")
 
 
-def _make_dev33_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
-    tag = spec_version.replace(".", "")
-    grp = f"v{spec_version.replace('.', '_')}_detect"
+def _clean_tag_and_group(spec_version: str) -> tuple[str, str]:
+    clean = spec_version.lstrip("v")
+    tag = f"v{clean.replace('.', '')}"
+    grp = f"v{clean.replace('.', '_')}_detect"
+    return tag, grp
+
+
+def _make_dev33_specs(spec_version: str = "v4.3", skill_mode: str = "auto") -> list[dict[str, Any]]:
+    tag, grp = _clean_tag_and_group(spec_version)
     return [
         {
             "key": f"dev_active__{tag}_detect",
@@ -59,6 +67,7 @@ def _make_dev33_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
             "use_true_negative_data": False,
             "group": grp,
             "spec_version": spec_version,
+            "skill_mode": skill_mode,
             "v4_spec_compiler": True,
             "v4_repo_graph": True,
             "v4_short_circuit": False,
@@ -66,9 +75,8 @@ def _make_dev33_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
     ]
 
 
-def _make_blind93_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
-    tag = spec_version.replace(".", "")
-    grp = f"v{spec_version.replace('.', '_')}_detect"
+def _make_blind93_specs(spec_version: str = "v4.3", skill_mode: str = "auto") -> list[dict[str, Any]]:
+    tag, grp = _clean_tag_and_group(spec_version)
     return [
         {
             "key": f"id_test__{tag}_detect",
@@ -77,6 +85,7 @@ def _make_blind93_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
             "use_true_negative_data": False,
             "group": grp,
             "spec_version": spec_version,
+            "skill_mode": skill_mode,
             "v4_spec_compiler": True,
             "v4_repo_graph": True,
             "v4_short_circuit": False,
@@ -88,6 +97,7 @@ def _make_blind93_specs(spec_version: str = "v4.2") -> list[dict[str, Any]]:
             "use_true_negative_data": False,
             "group": grp,
             "spec_version": spec_version,
+            "skill_mode": skill_mode,
             "v4_spec_compiler": True,
             "v4_repo_graph": True,
             "v4_short_circuit": False,
@@ -287,16 +297,16 @@ def evaluate_dev33_comparison(
     *,
     data_root: Path,
     suite_root: Path,
-    spec_version: str = "v4.2",
+    spec_version: str = "v4.3",
     v4_dev_root: Path = DEFAULT_V4_DEV_ROOT,
     v41_sealed_dev_root: Path = DEFAULT_V41_DEV_ROOT,
+    v42_sealed_dev_root: Path = DEFAULT_V42_DEV_ROOT,
 ) -> dict[str, Any]:
-    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, and current candidate."""
+    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, v4.2-Detect, and current candidate."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
 
-    tag = spec_version.replace(".", "")
-    cand_grp = f"v{spec_version.replace('.', '_')}_detect"
+    tag, cand_grp = _clean_tag_and_group(spec_version)
     dirs: dict[str, Path] = {
         "v2_4": DEV33_V24_SEALED,
         "v3_full": DEV33_V3_SEALED,
@@ -304,6 +314,8 @@ def evaluate_dev33_comparison(
     }
     if spec_version != "v4.1" and (v41_sealed_dev_root / "dev_active__v41_detect/plan.json").is_file():
         dirs["v4_1_detect"] = v41_sealed_dev_root / "dev_active__v41_detect"
+    if spec_version not in ("v4.1", "v4.2") and (v42_sealed_dev_root / "dev_active__v42_detect/plan.json").is_file():
+        dirs["v4_2_detect"] = v42_sealed_dev_root / "dev_active__v42_detect"
     dirs[cand_grp] = suite_root / f"dev_active__{tag}_detect"
 
     aggs: dict[str, Any] = {}
@@ -347,20 +359,22 @@ def evaluate_blind93_comparison(
     *,
     data_root: Path,
     suite_root: Path,
-    spec_version: str = "v4.2",
+    spec_version: str = "v4.3",
     v41_sealed_blind_root: Path = DEFAULT_V41_BLIND_ROOT,
+    v42_sealed_blind_root: Path = DEFAULT_V42_BLIND_ROOT,
     v4_e1_root: Path = DEFAULT_V4_E1_E2_ROOT,
     m6_sealed_root: Path = M6_SEALED_ROOT,
 ) -> dict[str, Any]:
-    """Complete 7-way paired evaluation on 93 Positive Blind PRs (48 ID-Test + 45 OOD-Test) with F1 & F2."""
+    """Complete paired evaluation on 93 Positive Blind PRs (48 ID-Test + 45 OOD-Test) with F1 & F2."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
 
-    tag = spec_version.replace(".", "")
-    cand_grp = f"v{spec_version.replace('.', '_')}_detect"
+    tag, cand_grp = _clean_tag_and_group(spec_version)
     base_groups = ["v2_4", "v3_norm_only", "v3_full", "v4_no_short_circuit", "v4_full"]
     if spec_version != "v4.1" and (v41_sealed_blind_root / "id_test__v41_detect/plan.json").is_file():
         base_groups.append("v4_1_detect")
+    if spec_version not in ("v4.1", "v4.2") and (v42_sealed_blind_root / "id_test__v42_detect/plan.json").is_file():
+        base_groups.append("v4_2_detect")
     all_groups = tuple(base_groups + [cand_grp])
 
     dir_map: dict[tuple[str, str], Path] = {
@@ -378,6 +392,9 @@ def evaluate_blind93_comparison(
     if "v4_1_detect" in base_groups:
         dir_map[("id_test", "v4_1_detect")] = v41_sealed_blind_root / "id_test__v41_detect"
         dir_map[("ood_test", "v4_1_detect")] = v41_sealed_blind_root / "ood_test__v41_detect"
+    if "v4_2_detect" in base_groups:
+        dir_map[("id_test", "v4_2_detect")] = v42_sealed_blind_root / "id_test__v42_detect"
+        dir_map[("ood_test", "v4_2_detect")] = v42_sealed_blind_root / "ood_test__v42_detect"
     dir_map[("id_test", cand_grp)] = suite_root / f"id_test__{tag}_detect"
     dir_map[("ood_test", cand_grp)] = suite_root / f"ood_test__{tag}_detect"
 
@@ -460,33 +477,35 @@ def main() -> int:
 
     p_pd = sub.add_parser("prepare-dev33")
     p_pd.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
-    p_pd.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
+    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V43_DEV_ROOT)
+    p_pd.add_argument("--spec-version", default="v4.3", choices=("v4.1", "v4.2", "v4.3"))
+    p_pd.add_argument("--skill-mode", default="auto", choices=("auto", "v4.3-detect", "vanilla"))
 
     p_rd = sub.add_parser("run-dev33")
-    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
+    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V43_DEV_ROOT)
     p_rd.add_argument("--authorize-live-models", action="store_true")
     p_rd.add_argument("--max-parallel", type=int, default=6)
 
     p_ed = sub.add_parser("eval-dev33")
     p_ed.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V42_DEV_ROOT)
-    p_ed.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
+    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V43_DEV_ROOT)
+    p_ed.add_argument("--spec-version", default="v4.3", choices=("v4.1", "v4.2", "v4.3"))
 
     p_pb = sub.add_parser("prepare-blind93")
     p_pb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
-    p_pb.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
+    p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V43_BLIND_ROOT)
+    p_pb.add_argument("--spec-version", default="v4.3", choices=("v4.1", "v4.2", "v4.3"))
+    p_pb.add_argument("--skill-mode", default="auto", choices=("auto", "v4.3-detect", "vanilla"))
 
     p_rb = sub.add_parser("run-blind93")
-    p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
+    p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V43_BLIND_ROOT)
     p_rb.add_argument("--authorize-live-models", action="store_true")
     p_rb.add_argument("--max-parallel", type=int, default=6)
 
     p_eb = sub.add_parser("eval-blind93")
     p_eb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V42_BLIND_ROOT)
-    p_eb.add_argument("--spec-version", default="v4.2", choices=("v4.1", "v4.2"))
+    p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V43_BLIND_ROOT)
+    p_eb.add_argument("--spec-version", default="v4.3", choices=("v4.1", "v4.2", "v4.3"))
 
     args = parser.parse_args()
     if args.action == "train-diagnostic":
@@ -497,7 +516,7 @@ def main() -> int:
         res = prepare_subrun_suite(
             data_root=args.data_root,
             suite_root=args.suite_root,
-            specs=_make_dev33_specs(args.spec_version),
+            specs=_make_dev33_specs(args.spec_version, skill_mode=args.skill_mode),
             schema_name=f"{args.spec_version}-detect-dev33-suite-v1",
         )
         print(json.dumps({"status": "PREPARED", "total_runs": res["total_runs"], "probes": res["total_offline_container_probes"]}))
@@ -514,7 +533,7 @@ def main() -> int:
         res = prepare_subrun_suite(
             data_root=args.data_root,
             suite_root=args.suite_root,
-            specs=_make_blind93_specs(args.spec_version),
+            specs=_make_blind93_specs(args.spec_version, skill_mode=args.skill_mode),
             schema_name=f"{args.spec_version}-detect-blind93-suite-v1",
         )
         print(json.dumps({"status": "PREPARED", "total_runs": res["total_runs"], "probes": res["total_offline_container_probes"]}))

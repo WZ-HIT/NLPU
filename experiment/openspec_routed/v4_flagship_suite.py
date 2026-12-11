@@ -882,6 +882,7 @@ def prepare_subrun_suite(
                 v4_spec_compiler=spec["v4_spec_compiler"],
                 v4_repo_graph=spec["v4_repo_graph"],
                 v4_short_circuit=spec["v4_short_circuit"],
+                skill_mode=spec.get("skill_mode", "auto"),
             )
         else:
             plan = verify_lock(sub_dir)

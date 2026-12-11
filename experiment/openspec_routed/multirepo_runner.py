@@ -43,6 +43,11 @@ from .openspec_v41_overlay import (
     render_v41_prompt_overlay,
     render_v42_prompt_overlay,
 )
+from .openspec_v43_overlay import (
+    render_openspec_v43_config_yaml,
+    render_openspec_v43_propose_skill_md,
+    render_v43_prompt_overlay,
+)
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -120,7 +125,13 @@ def build_effective_prompt(
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    if spec_version == "v4.2":
+    if spec_version == "v4.3":
+        base += render_v43_prompt_overlay(
+            fv_tools=fv_enabled,
+            spec_compiler=v4_spec_compiler,
+            repo_graph_on=v4_repo_graph,
+        )
+    elif spec_version == "v4.2":
         base += render_v42_prompt_overlay(
             fv_tools=fv_enabled,
             spec_compiler=v4_spec_compiler,
@@ -175,19 +186,36 @@ def _make_read_only_files(root: Path) -> None:
             p.chmod(stat.S_IMODE(p.stat().st_mode) & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
 
 
-def _copy_openspec_init_template(workspace: Path, planning_dir: Path, config_yaml_text: str) -> None:
-    ref_root = REFERENCE_SECURITY_TASK / "runs/openspec/detect/workspace"
-    src_skills = ref_root / ".agents/skills"
-    assert src_skills.is_dir(), f"Missing OpenSpec init template dir: {src_skills}"
-    for p in src_skills.rglob("*"):
-        rel = p.relative_to(ref_root)
-        dst = workspace / rel
-        if p.is_dir():
-            dst.mkdir(parents=True, exist_ok=True)
-        elif p.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dst)
-            dst.chmod(0o644)
+def _copy_openspec_init_template(
+    workspace: Path,
+    planning_dir: Path,
+    config_yaml_text: str,
+    *,
+    custom_propose_skill_text: str | None = None,
+) -> None:
+    if custom_propose_skill_text is not None:
+        skills_root = workspace / ".agents/skills"
+        propose_dir = skills_root / "openspec-propose"
+        propose_dir.mkdir(parents=True, exist_ok=True)
+        target_marker = skills_root / ".openspec-target"
+        target_marker.write_text("codex\n", encoding="utf-8")
+        target_marker.chmod(0o644)
+        propose_md = propose_dir / "SKILL.md"
+        propose_md.write_text(custom_propose_skill_text, encoding="utf-8")
+        propose_md.chmod(0o644)
+    else:
+        ref_root = REFERENCE_SECURITY_TASK / "runs/openspec/detect/workspace"
+        src_skills = ref_root / ".agents/skills"
+        assert src_skills.is_dir(), f"Missing OpenSpec init template dir: {src_skills}"
+        for p in src_skills.rglob("*"):
+            rel = p.relative_to(ref_root)
+            dst = workspace / rel
+            if p.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            elif p.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, dst)
+                dst.chmod(0o644)
     (workspace / "openspec/changes/archive").mkdir(parents=True, exist_ok=True)
     (workspace / "openspec/specs").mkdir(parents=True, exist_ok=True)
     (workspace / "openspec/specs/.gitkeep").write_text("", encoding="utf-8")
@@ -508,9 +536,13 @@ def prepare_split_run(
     v4_spec_compiler: bool = True,
     v4_repo_graph: bool = True,
     v4_short_circuit: bool = True,
+    skill_mode: str = "auto",
 ) -> dict[str, Any]:
-    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2"}:
+    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
+    if skill_mode not in {"auto", "v4.3-detect", "vanilla"}:
+        raise ValueError(f"Unsupported skill_mode: {skill_mode}")
+    eff_skill_mode = ("v4.3-detect" if spec_version == "v4.3" else "vanilla") if skill_mode == "auto" else skill_mode
     if subset_mode not in {"active", "negative", "full"}:
         raise ValueError(f"Unsupported subset_mode: {subset_mode}")
     if output_dir.exists():
@@ -571,11 +603,28 @@ def prepare_split_run(
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
     effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
-    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2"} else False
-    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2"} else False
+    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2", "v4.3"} else False
+    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2", "v4.3"} else False
     eff_v4_short = bool(v4_short_circuit) if spec_version == "v4" else False
 
-    if spec_version == "v4.2":
+    skill_v1_text: str | None = None
+    skill_fv_text: str | None = None
+    if eff_skill_mode == "v4.3-detect":
+        skill_v1_text = render_openspec_v43_propose_skill_md(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        skill_fv_text = render_openspec_v43_propose_skill_md(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+
+    if spec_version == "v4.3":
+        cfg_v1_text = render_openspec_v43_config_yaml(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        cfg_fv_text = render_openspec_v43_config_yaml(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif spec_version == "v4.2":
         cfg_v1_text = render_openspec_v42_config_yaml(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
@@ -629,6 +678,9 @@ def prepare_split_run(
     (exec_root / "prompts/prompt-fv.txt").write_text(prompt_fv_text, encoding="utf-8")
     (exec_root / "prompts/openspec-config-v1.yaml").write_text(cfg_v1_text, encoding="utf-8")
     (exec_root / "prompts/openspec-config-fv.yaml").write_text(cfg_fv_text, encoding="utf-8")
+    if skill_v1_text is not None and skill_fv_text is not None:
+        (exec_root / "prompts/openspec-propose-SKILL-v1.md").write_text(skill_v1_text, encoding="utf-8")
+        (exec_root / "prompts/openspec-propose-SKILL-fv.md").write_text(skill_fv_text, encoding="utf-8")
 
     targets_to_run = []
     reused_targets = []
@@ -679,7 +731,12 @@ def prepare_split_run(
         base_snap = Path(row["base_snapshot_path"])
         assert base_snap.is_dir(), f"Missing base snapshot {base_snap} for {tid}"
         _hardlink_or_copy_tree(base_snap, ws_dir)
-        _copy_openspec_init_template(ws_dir, plan_dir, cfg_fv_text if fv_enabled else cfg_v1_text)
+        _copy_openspec_init_template(
+            ws_dir,
+            plan_dir,
+            cfg_fv_text if fv_enabled else cfg_v1_text,
+            custom_propose_skill_text=(skill_fv_text if fv_enabled else skill_v1_text),
+        )
 
         if with_ti:
             bundle = ensure_ti_bundle(repo, base_sha, base_snap, weights_file, ti_bundles_root)
@@ -714,7 +771,11 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
-    if spec_version == "v4.2":
+    if spec_version == "v4.3":
+        version_tag = (
+            f"openspec-routed-v4.3-detect-skill-{eff_skill_mode}-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
+        )
+    elif spec_version == "v4.2":
         version_tag = (
             f"openspec-routed-v4.2-detect-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
         )
@@ -737,6 +798,7 @@ def prepare_split_run(
     plan = {
         "version": version_tag,
         "spec_version": spec_version,
+        "skill_mode": eff_skill_mode,
         "subset_mode": subset_mode,
         "implicit_probe": effective_implicit_probe,
         "v4_spec_compiler": eff_v4_compiler,
@@ -802,7 +864,15 @@ assert deny_imp.returncode != 0 and "forbidden by policy" in deny_imp.stderr, f"
 codex_v = subprocess.run(["codex", "--version"], cwd="/workspace", capture_output=True, text=True, check=True)
 assert codex_v.stdout.strip(), "codex --version empty"
 
-# Check OpenSpec 1.12.0 instructions
+# Check OpenSpec 1.12.0 instructions & optional v4.3 Detect skill pruning
+v43_skill_expect = os.environ.get("EXPECT_V43_SKILL") == "1"
+if v43_skill_expect:
+    propose_md = pathlib.Path("/workspace/.agents/skills/openspec-propose/SKILL.md")
+    assert propose_md.is_file(), "Missing v4.3 openspec-propose/SKILL.md"
+    assert "1.0-detect-v4.3" in propose_md.read_text(encoding="utf-8"), "SKILL.md missing 1.0-detect-v4.3 tag"
+    for pruned in ("openspec-explore", "openspec-apply-change", "openspec-archive-change", "openspec-sync-specs", "openspec-update-change"):
+        assert not (pathlib.Path("/workspace/.agents/skills") / pruned).exists(), f"Unpruned distraction skill: {pruned}"
+
 cname = "probe-check"
 cdir = pathlib.Path(planning) / cname
 env = dict(os.environ, BASH_ENV="/run/sdd-public/shell-env.sh")
@@ -835,6 +905,7 @@ assert val["structure_valid"] is True and val["identity_valid"] is True, f"contr
 fv_expect = os.environ.get("EXPECT_FV") == "1"
 rc_expect = os.environ.get("EXPECT_REPO_CONSTRAINTS") == "1"
 csc_expect = os.environ.get("EXPECT_COMPILE_SPEC_CARD") == "1"
+rd_expect = os.environ.get("EXPECT_RESOLVE_DRAFT") == "1"
 if fv_expect:
     fv1 = subprocess.run(["python3", "/run/fv-tools/fv.py", "selftest"], cwd="/workspace", capture_output=True, text=True, check=True)
     assert json.loads(fv1.stdout)["ok"] is True
@@ -851,10 +922,16 @@ if fv_expect:
         pathlib.Path("/tmp/probe_ledger.json").write_text(json.dumps({"stage1_route": "1A_FULL_PROSE", "selected": [{"test_id": first_id, "clause_id": "C1", "mode": "MODE_A", "reason": "probe check"}]}), encoding="utf-8")
         fv6 = subprocess.run(["python3", "/run/fv-tools/fv.py", "audit-draft", "--repository", "/workspace", "--ledger", "/tmp/probe_ledger.json", "--spec-card", "/tmp/probe_card.json", "--out-draft", "/tmp/probe_draft.json"], cwd="/workspace", capture_output=True, text=True, check=True)
         assert json.loads(fv6.stdout)["ok"] is True
+    if rd_expect:
+        fv_csc = subprocess.run(["python3", "/run/fv-tools/fv.py", "compile-spec-card", "--repository", "/workspace", "--anchors", "test", "--paths", t_path, "--out-card", "/tmp/probe_v4x_card.json", "--max-bytes", "4096"], cwd="/workspace", capture_output=True, text=True, check=True)
+        assert json.loads(fv_csc.stdout)["ok"] is True
+        pathlib.Path("/tmp/probe_in_draft.json").write_text(json.dumps({"candidates": [{"path": t_path, "symbols": [t_sym], "reason": "probe check"}]}), encoding="utf-8")
+        fv_rd = subprocess.run(["python3", "/run/fv-tools/fv.py", "resolve-draft", "--repository", "/workspace", "--in-draft", "/tmp/probe_in_draft.json", "--spec-card", "/tmp/probe_v4x_card.json", "--out-draft", "/tmp/probe_resolved_draft.json"], cwd="/workspace", capture_output=True, text=True, check=True)
+        assert json.loads(fv_rd.stdout)["ok"] is True
 else:
     assert not pathlib.Path("/run/fv-tools").exists()
 
-print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect, "compile_spec_card_checked": csc_expect}))
+print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect, "compile_spec_card_checked": csc_expect, "resolve_draft_checked": rd_expect, "v43_skill_checked": v43_skill_expect}))
 '''
 
 
@@ -906,6 +983,12 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
         )
         agent_svc["environment"]["EXPECT_COMPILE_SPEC_CARD"] = (
             "1" if (plan.get("spec_version") == "v4" and plan.get("v4_spec_compiler")) else "0"
+        )
+        agent_svc["environment"]["EXPECT_RESOLVE_DRAFT"] = (
+            "1" if (plan.get("spec_version") in {"v4.1", "v4.2", "v4.3"} and plan.get("v4_spec_compiler")) else "0"
+        )
+        agent_svc["environment"]["EXPECT_V43_SKILL"] = (
+            "1" if plan.get("skill_mode") == "v4.3-detect" else "0"
         )
         compose_doc["services"].pop("openspec-detect-proxy", None)
         compose_doc.pop("networks", None)
@@ -1175,6 +1258,8 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
     tok_totals: list[int] = []
     pred_sizes: list[int] = []
     rc_calls = csc_calls = ad_calls = rd_calls = z3_calls = mypy_calls = 0
+    total_shell_cmds = openspec_ceremony_cmds = 0
+    inst_design_tasks = os_validate_tasks = os_validate_fails = os_ctx_list_tasks = os_status_calls = decisions_err_count = 0
 
     for t in plan["targets"]:
         tid = t["task_id"]
@@ -1261,6 +1346,38 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             if "mypy-diff" in cmd_blob:
                 mypy_calls += 1
 
+            seen_design = seen_val = seen_ctx = False
+            for ln in jtxt.splitlines():
+                if '"item.completed"' not in ln:
+                    continue
+                try:
+                    ev = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                item = ev.get("item") or {}
+                cmd = item.get("command") or ""
+                if not cmd:
+                    continue
+                total_shell_cmds += 1
+                out_str = item.get("aggregated_output") or ""
+                if "openspec" in cmd and "contract.py" not in cmd and "decisions.py" not in cmd and "fv.py" not in cmd:
+                    openspec_ceremony_cmds += 1
+                if "openspec instructions design" in cmd:
+                    seen_design = True
+                if "openspec validate" in cmd:
+                    seen_val = True
+                    if item.get("exit_code", 0) != 0 or '"valid": false' in out_str.lower() or "error:" in out_str.lower():
+                        os_validate_fails += 1
+                if "openspec context" in cmd or "openspec list" in cmd or "openspec schemas" in cmd:
+                    seen_ctx = True
+                if "openspec status" in cmd:
+                    os_status_calls += 1
+                if "decisions.py" in cmd and '"saved": false' in out_str.lower():
+                    decisions_err_count += 1
+            inst_design_tasks += int(seen_design)
+            os_validate_tasks += int(seen_val)
+            os_ctx_list_tasks += int(seen_ctx)
+
     micro_p = tp_sum / (tp_sum + fp_sum) if (tp_sum + fp_sum) > 0 else 0.0
     micro_r = tp_sum / (tp_sum + fn_sum) if (tp_sum + fn_sum) > 0 else 0.0
     micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)) if (micro_p + micro_r) > 0 else 0.0
@@ -1273,6 +1390,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
         "evaluated_at": now_utc(),
         "version": plan.get("version"),
         "spec_version": plan.get("spec_version", "v2.4"),
+        "skill_mode": plan.get("skill_mode", "vanilla"),
         "subset_mode": plan.get("subset_mode", "active"),
         "implicit_probe": bool(plan.get("implicit_probe", False)),
         "split": plan.get("split"),
@@ -1331,6 +1449,15 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             "resolve_draft_called_tasks": rd_calls,
             "z3_called_tasks": z3_calls,
             "mypy_called_tasks": mypy_calls,
+            "total_shell_commands": total_shell_cmds,
+            "openspec_ceremony_commands": openspec_ceremony_cmds,
+            "openspec_ceremony_share": round(openspec_ceremony_cmds / total_shell_cmds, 4) if total_shell_cmds else 0.0,
+            "openspec_instructions_design_tasks": inst_design_tasks,
+            "openspec_validate_tasks": os_validate_tasks,
+            "openspec_validate_failures": os_validate_fails,
+            "openspec_context_or_list_tasks": os_ctx_list_tasks,
+            "openspec_status_total_calls": os_status_calls,
+            "decisions_validation_errors": decisions_err_count,
         },
     }
     write_json(output_dir / "aggregate-metrics.json", summary)
@@ -1347,7 +1474,8 @@ def main() -> int:
     p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
-    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2"))
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3"))
+    p_prep.add_argument("--skill-mode", default="auto", choices=("auto", "v4.3-detect", "vanilla"))
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
     p_prep.add_argument("--v4-spec-compiler", dest="v4_spec_compiler", action="store_true", default=True)
@@ -1386,6 +1514,7 @@ def main() -> int:
             v4_spec_compiler=args.v4_spec_compiler,
             v4_repo_graph=args.v4_repo_graph,
             v4_short_circuit=args.v4_short_circuit,
+            skill_mode=args.skill_mode,
         )
         print(json.dumps({
             "status": "PREPARED",
