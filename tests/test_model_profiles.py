@@ -26,6 +26,7 @@ from experiment.openspec_routed.model_profiles import (
 )
 from experiment.openspec_routed.multirepo_runner import (
     _api_refusal,
+    _extract_api_error_text,
     _formal_launch_cmd,
     authorize_output,
     prepare_split_run,
@@ -178,6 +179,27 @@ class TestModelProfiles(unittest.TestCase):
         self.assertTrue(_api_refusal('{"error":{"code":"1113","message":"余额不足或无可用资源包"}}', "glm-5-3-flash"))
         self.assertTrue(_api_refusal("HTTP 401 invalid_api_key", "glm-5-3-flash"))
         self.assertFalse(_api_refusal("turn.completed ok", "glm-5-3-flash"))
+
+        # Regression: repository paths/text inside `command_execution` JSONL must NEVER trigger API refusal
+        repo_jsonl = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "aggregated_output": "tests/test_tutorial/test_authentication_error_status_code/test_tutorial001.py:16",
+                },
+            }),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ])
+        self.assertFalse(_api_refusal(_extract_api_error_text(repo_jsonl, ""), "glm-5-3-flash"))
+
+        # True API refusal inside Codex `error` / `turn.failed` JSONL or stderr MUST still trigger
+        err_jsonl = json.dumps({"type": "error", "message": "HTTP 401 authentication_error: invalid_api_key"})
+        self.assertTrue(_api_refusal(_extract_api_error_text(err_jsonl, ""), "glm-5-3-flash"))
+        failed_jsonl = json.dumps({"type": "turn.failed", "error": {"message": '{"code":"1113","message":"余额不足"}'}})
+        self.assertTrue(_api_refusal(_extract_api_error_text(failed_jsonl, ""), "glm-5-3-flash"))
+        self.assertTrue(_api_refusal(_extract_api_error_text(repo_jsonl, "Error: insufficient_quota"), "glm-5-3-flash"))
 
     def test_prepare_split_run_for_glm_disables_v24_deepseek_reuse_and_locks_bigmodel_proxy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

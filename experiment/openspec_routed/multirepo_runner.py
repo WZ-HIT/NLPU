@@ -1016,6 +1016,41 @@ def verify_lock(output_dir: Path) -> dict[str, Any]:
     return read_json(output_dir / "plan.json")
 
 
+def _collect_json_strings(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_json_strings(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_json_strings(v, out)
+
+
+def _extract_api_error_text(stdout: str, stderr: str) -> str:
+    """Extract only API/runtime error channels (Codex JSONL `error`/`turn.failed` events,
+    non-JSON stdout lines, and stderr), ignoring repo source/paths inside `command_execution`."""
+    parts: list[str] = []
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except ValueError:
+            parts.append(stripped)
+            continue
+        if isinstance(ev, dict):
+            if ev.get("type") in ("error", "turn.failed"):
+                parts.append(json.dumps(ev, ensure_ascii=False))
+                _collect_json_strings(ev, parts)
+        else:
+            parts.append(stripped)
+    if stderr:
+        parts.append(stderr)
+    return "\n".join(parts)
+
+
 def _api_refusal(text: str, model_profile: str = DEFAULT_MODEL_PROFILE) -> bool:
     spec = resolve_model_profile(model_profile)
     low = text.casefold()
@@ -1161,7 +1196,7 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
                     if v_chk["structure_valid"] and v_chk["identity_valid"]:
                         published_ok = True
 
-            if _api_refusal(res.stdout + "\n" + res.stderr, spec.profile_name):
+            if _api_refusal(_extract_api_error_text(res.stdout, res.stderr), spec.profile_name):
                 abort_event.set()
                 state = "REFUSED_API_BALANCE_OR_KEY"
             else:

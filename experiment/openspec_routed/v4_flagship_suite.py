@@ -48,6 +48,7 @@ from .multirepo_runner import (
     ROLLOUT_LIMIT_TOKENS,
     TIMEOUT_SECONDS,
     _api_refusal,
+    _extract_api_error_text,
     _formal_launch_cmd,
     _hardlink_or_copy_tree,
     _make_read_only_files,
@@ -1491,7 +1492,7 @@ def run_e3_update_suite(*, e3_root: Path, authorize_live: bool, max_parallel: in
             patch_text = diff_proc.stdout
             (out_dir / "candidate.patch").write_text(patch_text, encoding="utf-8")
 
-            if _api_refusal(res.stdout + "\n" + res.stderr, m_spec.profile_name):
+            if _api_refusal(_extract_api_error_text(res.stdout, res.stderr), m_spec.profile_name):
                 abort_event.set()
                 st = "REFUSED_API_BALANCE_OR_KEY"
             else:
