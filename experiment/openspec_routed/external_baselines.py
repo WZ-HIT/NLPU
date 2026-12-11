@@ -102,6 +102,11 @@ BASELINE_METHODS: dict[str, dict[str, Any]] = {
 SUPPORTED_AGENT_BASELINES: tuple[str, ...] = tuple(BASELINE_METHODS.keys())
 NATIVE_TECH_DIRS: tuple[str, ...] = (".git", ".agents", ".codex")
 
+PORTABLE_NATIVE_SHELL_ENV = """# Loaded by noninteractive Bash (including bash -lc after /etc/profile) so policy blockers stay first in PATH.
+export PATH=/opt/sdd-policy/bin:/opt/agent/bwrap/bin:/opt/agent/bin:/opt/agent/node/bin:/usr/local/bin:/usr/bin:/bin
+export DO_NOT_TRACK=1
+"""
+
 PORTABLE_NATIVE_ENTRYPOINT = """#!/bin/sh
 set -eu
 
@@ -418,8 +423,13 @@ def render_baseline_compose(
 
     if m_cfg["kind"] == "native":
         assert scratch_dir is not None, "native baseline requires scratch_dir"
-        volumes.append({"type": "bind", "source": str(scratch_dir), "target": "/scratch", "bind": {"create_host_path": False}})
+        native_shell_env_src = entrypoint_path.parent / "native-shell-env.sh"
+        volumes.extend([
+            {"type": "bind", "source": str(scratch_dir), "target": "/scratch", "bind": {"create_host_path": False}},
+            {"type": "bind", "source": str(native_shell_env_src), "target": "/run/native-shell-env.sh", "read_only": True, "bind": {"create_host_path": False}},
+        ])
         env = {
+            "BASH_ENV": "/run/native-shell-env.sh",
             "CODEX_HOME": "/run/sdd-home/.codex",
             "HOME": "/run/sdd-home",
             "LANG": "C.UTF-8",
@@ -599,6 +609,7 @@ def _baseline_launch_cmd(*, baseline_method: str, model_profile: str = DEFAULT_M
             common_prefix
             + f"codex exec --skip-git-repo-check --strict-config --profile {spec.profile_name} "
             "--ephemeral --json --add-dir /scratch --output-last-message /output/final-response.txt "
+            "-c 'shell_environment_policy.set.BASH_ENV=\"/run/native-shell-env.sh\"' "
             "--color never -C /workspace -"
         )
     return (
@@ -681,6 +692,10 @@ def prepare_baseline_split_run(
         encoding="utf-8",
     )
     ep_file.chmod(0o555)
+    if m_cfg["kind"] == "native":
+        nse_file = sec_dir / "native-shell-env.sh"
+        nse_file.write_text(PORTABLE_NATIVE_SHELL_ENV, encoding="utf-8")
+        nse_file.chmod(0o444)
     sc_file = sec_dir / "sitecustomize.py"
     sc_file.write_text(PORTABLE_SITECUSTOMIZE, encoding="utf-8")
     sc_file.chmod(0o444)
@@ -884,8 +899,9 @@ if os.environ.get("EXPECTED_REPO") != "scrapy/scrapy":
 
 deny_imp = subprocess.run(["python3", "-c", "import pytest"], cwd="/workspace", capture_output=True, text=True)
 assert deny_imp.returncode != 0 and "forbidden by policy" in deny_imp.stderr, f"import pytest not blocked: {deny_imp.stderr}"
-deny_cli = subprocess.run(["/bin/bash", "-lc", "pytest --version"], cwd="/workspace", capture_output=True, text=True)
-assert deny_cli.returncode != 0, "pytest CLI unexpectedly succeeded"
+probe_bash_env = "/run/native-shell-env.sh" if method == "native" else "/run/sdd-public/shell-env.sh"
+deny_cli = subprocess.run(["/bin/bash", "-lc", "pytest --version"], cwd="/workspace", env=dict(os.environ, BASH_ENV=probe_bash_env), capture_output=True, text=True)
+assert deny_cli.returncode == 126, f"pytest CLI not blocked (rc={deny_cli.returncode}): {deny_cli.stderr}"
 
 codex_v = subprocess.run(["codex", "--version"], cwd="/workspace", capture_output=True, text=True, check=True)
 assert codex_v.stdout.strip(), "codex --version empty"

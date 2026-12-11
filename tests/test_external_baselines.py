@@ -137,7 +137,8 @@ class TestExternalBaselines(unittest.TestCase):
                 cmd = _baseline_launch_cmd(baseline_method="native", model_profile=profile)
                 self.assertIn("--add-dir /scratch", cmd)
                 self.assertIn("--output-last-message /output/final-response.txt", cmd)
-                self.assertNotIn("shell-env.sh", cmd)
+                self.assertIn("/run/native-shell-env.sh", cmd)
+                self.assertNotIn("/run/sdd-public/shell-env.sh", cmd)
 
             for method, expected_tool, expected_mount in (
                 ("vanilla-openspec", "openspec", "/workspace/openspec/changes"),
