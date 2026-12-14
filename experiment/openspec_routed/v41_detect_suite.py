@@ -53,6 +53,9 @@ DEFAULT_V43_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v43-detect-bli
 DEFAULT_V44_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-dev33-20261214-v1")
 DEFAULT_V44_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-dev33-glm53flash-20261214-v1")
 DEFAULT_V44_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-blind93-20261214-v1")
+DEFAULT_V45_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v45-detect-dev33-20261214-v1")
+DEFAULT_V45_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v45-detect-dev33-glm53flash-20261214-v1")
+DEFAULT_V45_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v45-detect-blind93-20261214-v1")
 
 
 def _clean_tag_and_group(spec_version: str) -> tuple[str, str]:
@@ -302,15 +305,16 @@ def evaluate_dev33_comparison(
     *,
     data_root: Path,
     suite_root: Path,
-    spec_version: str = "v4.4",
+    spec_version: str = "v4.5",
     v4_dev_root: Path = DEFAULT_V4_DEV_ROOT,
     v41_sealed_dev_root: Path = DEFAULT_V41_DEV_ROOT,
     v42_sealed_dev_root: Path = DEFAULT_V42_DEV_ROOT,
     v42_glm_sealed_dev_root: Path = DEFAULT_V42_GLM_DEV_ROOT,
     v43_sealed_dev_root: Path = DEFAULT_V43_DEV_ROOT,
     v44_ds_sealed_dev_root: Path = DEFAULT_V44_DEV_ROOT,
+    v44_glm_sealed_dev_root: Path = DEFAULT_V44_GLM_DEV_ROOT,
 ) -> dict[str, Any]:
-    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, v4.2-Detect (DS & GLM), v4.3-Detect, and current candidate."""
+    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, v4.2-Detect (DS & GLM), v4.3-Detect, v4.4-Detect (DS & GLM), and current candidate."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
 
@@ -332,11 +336,17 @@ def evaluate_dev33_comparison(
     if spec_version not in ("v4.1", "v4.2", "v4.3") and (v43_sealed_dev_root / "dev_active__v43_detect/plan.json").is_file():
         dirs["v4_3_detect"] = v43_sealed_dev_root / "dev_active__v43_detect"
     if (
-        spec_version == "v4.4"
+        spec_version in ("v4.4", "v4.5")
         and suite_root.resolve() != v44_ds_sealed_dev_root.resolve()
         and (v44_ds_sealed_dev_root / "dev_active__v44_detect/completion.json").is_file()
     ):
         dirs["v4_4_detect_ds"] = v44_ds_sealed_dev_root / "dev_active__v44_detect"
+    if (
+        spec_version in ("v4.4", "v4.5")
+        and suite_root.resolve() != v44_glm_sealed_dev_root.resolve()
+        and (v44_glm_sealed_dev_root / "dev_active__v44_detect/completion.json").is_file()
+    ):
+        dirs["v4_4_detect_glm"] = v44_glm_sealed_dev_root / "dev_active__v44_detect"
     dirs[cand_grp] = suite_root / f"dev_active__{tag}_detect"
 
     aggs: dict[str, Any] = {}
@@ -510,37 +520,37 @@ def main() -> int:
 
     p_pd = sub.add_parser("prepare-dev33")
     p_pd.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V44_DEV_ROOT)
-    p_pd.add_argument("--spec-version", default="v4.4", choices=("v4.1", "v4.2", "v4.3", "v4.4"))
-    p_pd.add_argument("--skill-mode", default="auto", choices=("auto", "v4.4-detect", "v4.3-detect", "vanilla"))
+    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V45_DEV_ROOT)
+    p_pd.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
+    p_pd.add_argument("--skill-mode", default="auto", choices=("auto", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
     p_pd.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rd = sub.add_parser("run-dev33")
-    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V44_DEV_ROOT)
+    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V45_DEV_ROOT)
     p_rd.add_argument("--authorize-live-models", action="store_true")
     p_rd.add_argument("--max-parallel", type=int, default=6)
 
     p_ed = sub.add_parser("eval-dev33")
     p_ed.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V44_DEV_ROOT)
-    p_ed.add_argument("--spec-version", default="v4.4", choices=("v4.1", "v4.2", "v4.3", "v4.4"))
+    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V45_DEV_ROOT)
+    p_ed.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
 
     p_pb = sub.add_parser("prepare-blind93")
     p_pb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V44_BLIND_ROOT)
-    p_pb.add_argument("--spec-version", default="v4.4", choices=("v4.1", "v4.2", "v4.3", "v4.4"))
-    p_pb.add_argument("--skill-mode", default="auto", choices=("auto", "v4.4-detect", "v4.3-detect", "vanilla"))
+    p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V45_BLIND_ROOT)
+    p_pb.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
+    p_pb.add_argument("--skill-mode", default="auto", choices=("auto", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
     p_pb.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rb = sub.add_parser("run-blind93")
-    p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V44_BLIND_ROOT)
+    p_rb.add_argument("--suite-root", type=Path, default=DEFAULT_V45_BLIND_ROOT)
     p_rb.add_argument("--authorize-live-models", action="store_true")
     p_rb.add_argument("--max-parallel", type=int, default=6)
 
     p_eb = sub.add_parser("eval-blind93")
     p_eb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V44_BLIND_ROOT)
-    p_eb.add_argument("--spec-version", default="v4.4", choices=("v4.1", "v4.2", "v4.3", "v4.4"))
+    p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V45_BLIND_ROOT)
+    p_eb.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
 
     args = parser.parse_args()
     if args.action == "train-diagnostic":

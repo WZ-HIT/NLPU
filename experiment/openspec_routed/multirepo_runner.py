@@ -65,6 +65,12 @@ from .openspec_v44_overlay import (
     render_openspec_v44_propose_skill_md,
     render_v44_prompt_overlay,
 )
+from .openspec_v45_overlay import (
+    render_openspec_v45_config_yaml,
+    render_openspec_v45_propose_skill_md,
+    render_v45_detect_driven_schema_files,
+    render_v45_prompt_overlay,
+)
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -142,7 +148,13 @@ def build_effective_prompt(
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    if spec_version == "v4.4":
+    if spec_version == "v4.5":
+        base += render_v45_prompt_overlay(
+            fv_tools=fv_enabled,
+            spec_compiler=v4_spec_compiler,
+            repo_graph_on=v4_repo_graph,
+        )
+    elif spec_version == "v4.4":
         base += render_v44_prompt_overlay(
             fv_tools=fv_enabled,
             spec_compiler=v4_spec_compiler,
@@ -577,12 +589,14 @@ def prepare_split_run(
     model_profile: str = DEFAULT_MODEL_PROFILE,
 ) -> dict[str, Any]:
     spec = resolve_model_profile(model_profile)
-    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3", "v4.4"}:
+    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
-    if skill_mode not in {"auto", "v4.4-detect", "v4.3-detect", "vanilla"}:
+    if skill_mode not in {"auto", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"}:
         raise ValueError(f"Unsupported skill_mode: {skill_mode}")
     if skill_mode == "auto":
-        if spec_version == "v4.4":
+        if spec_version == "v4.5":
+            eff_skill_mode = "v4.5-detect"
+        elif spec_version == "v4.4":
             eff_skill_mode = "v4.4-detect"
         elif spec_version == "v4.3":
             eff_skill_mode = "v4.3-detect"
@@ -590,7 +604,7 @@ def prepare_split_run(
             eff_skill_mode = "vanilla"
     else:
         eff_skill_mode = skill_mode
-    eff_schema_mode = DETECT_DRIVEN_SCHEMA_NAME if spec_version == "v4.4" else "spec-driven"
+    eff_schema_mode = DETECT_DRIVEN_SCHEMA_NAME if spec_version in {"v4.4", "v4.5"} else "spec-driven"
     if subset_mode not in {"active", "negative", "full"}:
         raise ValueError(f"Unsupported subset_mode: {subset_mode}")
     if output_dir.exists():
@@ -652,14 +666,21 @@ def prepare_split_run(
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
     effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
-    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2", "v4.3", "v4.4"} else False
-    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2", "v4.3", "v4.4"} else False
+    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5"} else False
+    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5"} else False
     eff_v4_short = bool(v4_short_circuit) if spec_version == "v4" else False
 
     skill_v1_text: str | None = None
     skill_fv_text: str | None = None
     custom_schema_files: dict[str, str] | None = None
-    if eff_skill_mode == "v4.4-detect":
+    if eff_skill_mode == "v4.5-detect":
+        skill_v1_text = render_openspec_v45_propose_skill_md(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        skill_fv_text = render_openspec_v45_propose_skill_md(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif eff_skill_mode == "v4.4-detect":
         skill_v1_text = render_openspec_v44_propose_skill_md(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
@@ -674,9 +695,20 @@ def prepare_split_run(
             fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
     if eff_schema_mode == DETECT_DRIVEN_SCHEMA_NAME:
-        custom_schema_files = render_detect_driven_schema_files()
+        custom_schema_files = (
+            render_v45_detect_driven_schema_files()
+            if spec_version == "v4.5"
+            else render_detect_driven_schema_files()
+        )
 
-    if spec_version == "v4.4":
+    if spec_version == "v4.5":
+        cfg_v1_text = render_openspec_v45_config_yaml(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        cfg_fv_text = render_openspec_v45_config_yaml(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif spec_version == "v4.4":
         cfg_v1_text = render_openspec_v44_config_yaml(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
@@ -843,7 +875,11 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
-    if spec_version == "v4.4":
+    if spec_version == "v4.5":
+        version_tag = (
+            f"openspec-routed-v4.5-{eff_schema_mode}-skill-{eff_skill_mode}-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
+        )
+    elif spec_version == "v4.4":
         version_tag = (
             f"openspec-routed-v4.4-{eff_schema_mode}-skill-{eff_skill_mode}-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
         )
@@ -967,7 +1003,7 @@ if v43_skill_expect:
     propose_md = pathlib.Path("/workspace/.agents/skills/openspec-propose/SKILL.md")
     assert propose_md.is_file(), "Missing custom openspec-propose/SKILL.md"
     sk_txt = propose_md.read_text(encoding="utf-8")
-    assert ("1.0-detect-v4.3" in sk_txt) or ("1.0-detect-v4.4" in sk_txt), "SKILL.md missing custom detect version tag"
+    assert any(tag in sk_txt for tag in ("1.0-detect-v4.3", "1.0-detect-v4.4", "1.0-detect-v4.5")), "SKILL.md missing custom detect version tag"
     for pruned in ("openspec-explore", "openspec-apply-change", "openspec-archive-change", "openspec-sync-specs", "openspec-update-change"):
         assert not (pathlib.Path("/workspace/.agents/skills") / pruned).exists(), f"Unpruned distraction skill: {pruned}"
 
@@ -1101,10 +1137,10 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
             "1" if (plan.get("spec_version") == "v4" and plan.get("v4_spec_compiler")) else "0"
         )
         agent_svc["environment"]["EXPECT_RESOLVE_DRAFT"] = (
-            "1" if (plan.get("spec_version") in {"v4.1", "v4.2", "v4.3", "v4.4"} and plan.get("v4_spec_compiler")) else "0"
+            "1" if (plan.get("spec_version") in {"v4.1", "v4.2", "v4.3", "v4.4", "v4.5"} and plan.get("v4_spec_compiler")) else "0"
         )
         agent_svc["environment"]["EXPECT_V43_SKILL"] = (
-            "1" if plan.get("skill_mode") in {"v4.3-detect", "v4.4-detect"} else "0"
+            "1" if plan.get("skill_mode") in {"v4.3-detect", "v4.4-detect", "v4.5-detect"} else "0"
         )
         agent_svc["environment"]["EXPECT_V44_SCHEMA"] = (
             "1" if plan.get("schema_mode") == DETECT_DRIVEN_SCHEMA_NAME else "0"
@@ -1367,7 +1403,7 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
             prog_path = t_dir / "planning-artifacts/.detect-progress/progress.json"
             published_ok = False
             res = None
-            max_429_container_attempts = 4
+            max_429_container_attempts = 8
             for attempt_idx in range(1, max_429_container_attempts + 1):
                 if attempt_idx > 1:
                     time.sleep(20 * (attempt_idx - 1))
@@ -1709,8 +1745,8 @@ def main() -> int:
     p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
-    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3", "v4.4"))
-    p_prep.add_argument("--skill-mode", default="auto", choices=("auto", "v4.4-detect", "v4.3-detect", "vanilla"))
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
+    p_prep.add_argument("--skill-mode", default="auto", choices=("auto", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
     p_prep.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")

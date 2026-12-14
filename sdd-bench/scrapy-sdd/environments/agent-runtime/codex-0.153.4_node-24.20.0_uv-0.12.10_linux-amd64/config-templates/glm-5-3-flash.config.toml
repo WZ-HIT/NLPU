@@ -16,6 +16,8 @@ name = "BigModel"
 base_url = "https://open.bigmodel.cn/api/v1"
 wire_api = "responses"
 supports_websockets = false
+request_max_retries = 20
+stream_max_retries = 20
 
 [model_providers.bigmodel.auth]
 # Run a fixed executable directly: no shell, environment-variable lookup or
