@@ -1078,10 +1078,22 @@ def run_authorized_baseline_targets(
     db_path = output_dir / "ledger.sqlite3"
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE IF NOT EXISTS runs (task_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL)")
-        completed = {
-            tid for (tid, st) in db.execute("SELECT task_id, state FROM runs")
-            if st in ("DETECT_SEALED", "FAILED")
-        }
+        completed: set[str] = set()
+        t_dir_by_id = {t["task_id"]: Path(t["task_dir"]) for t in plan["targets"]}
+        for tid, st, det_raw in db.execute("SELECT task_id, state, detail FROM runs"):
+            if st == "DETECT_SEALED":
+                completed.add(tid)
+            elif st == "FAILED":
+                # Keep genuine agent failures (e.g. rc=75 rollout fuse exhaustion), but allow retrying transient HTTP 429 victims
+                aj = t_dir_by_id.get(tid, Path("/nonexistent")) / "output/agent.jsonl"
+                err_txt = _extract_api_error_text(aj.read_text(encoding="utf-8", errors="replace"), "") if aj.is_file() else ""
+                det_obj = json.loads(det_raw) if det_raw else {}
+                is_transient_429 = (
+                    det_obj.get("returncode") != 75
+                    and ("429 Too Many Requests" in err_txt or "rate_limit_exceeded" in err_txt)
+                )
+                if not is_transient_429:
+                    completed.add(tid)
 
     pending = [t for t in plan["targets"] if t["task_id"] not in completed]
     total_targets = len(plan["targets"])
@@ -1174,16 +1186,35 @@ def run_authorized_baseline_targets(
                 text=True,
             )
             prompt_text = (t_dir / "prompt.txt").read_text(encoding="utf-8")
-            res = subprocess.run(
-                base_cmd + [
-                    "run", "--rm", "--no-deps", "baseline-detect-agent",
-                    "/bin/sh", "-c", _baseline_launch_cmd(baseline_method=baseline_method, model_profile=spec.profile_name),
-                ],
-                env=env,
-                input=prompt_text,
-                text=True,
-                capture_output=True,
-            )
+            res = None
+            for attempt_429 in range(1, 4):
+                if attempt_429 > 1:
+                    for stale_child in (t_dir / "planning-artifacts").iterdir():
+                        if stale_child.name == "archive":
+                            continue
+                        if stale_child.is_dir():
+                            shutil.rmtree(stale_child, ignore_errors=True)
+                        else:
+                            stale_child.unlink(missing_ok=True)
+                    for stale_out in (t_dir / "output").iterdir():
+                        stale_out.unlink(missing_ok=True)
+                res = subprocess.run(
+                    base_cmd + [
+                        "run", "--rm", "--no-deps", "baseline-detect-agent",
+                        "/bin/sh", "-c", _baseline_launch_cmd(baseline_method=baseline_method, model_profile=spec.profile_name),
+                    ],
+                    env=env,
+                    input=prompt_text,
+                    text=True,
+                    capture_output=True,
+                )
+                api_err_chk = _extract_api_error_text(res.stdout, res.stderr)
+                if res.returncode != 0 and res.returncode != 75 and ("429 Too Many Requests" in api_err_chk or "rate_limit_exceeded" in api_err_chk):
+                    if attempt_429 < 3:
+                        time.sleep(25 * attempt_429)
+                        continue
+                break
+            assert res is not None
             out_dir = t_dir / "output"
             (out_dir / "agent.jsonl").write_text(res.stdout, encoding="utf-8")
             (out_dir / "agent.stderr.log").write_text(res.stderr, encoding="utf-8")
