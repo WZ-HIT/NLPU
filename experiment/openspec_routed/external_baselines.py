@@ -1316,8 +1316,12 @@ def evaluate_blind93_pair(
 
     vs_v42: dict[str, Any] | None = None
     if eff_v42_root is not None and eff_v42_root.is_dir():
-        v42_id_dir = eff_v42_root / "subruns/id_test__v42_detect"
-        v42_ood_dir = eff_v42_root / "subruns/ood_test__v42_detect"
+        v42_id_dir = eff_v42_root / "id_test__v42_detect"
+        if not v42_id_dir.is_dir():
+            v42_id_dir = eff_v42_root / "subruns/id_test__v42_detect"
+        v42_ood_dir = eff_v42_root / "ood_test__v42_detect"
+        if not v42_ood_dir.is_dir():
+            v42_ood_dir = eff_v42_root / "subruns/ood_test__v42_detect"
         if v42_id_dir.is_dir() and v42_ood_dir.is_dir():
             v42_id_rows = _load_per_task_rows_f1_f2(v42_id_dir, host_labels)
             v42_ood_rows = _load_per_task_rows_f1_f2(v42_ood_dir, host_labels)
@@ -1331,6 +1335,22 @@ def evaluate_blind93_pair(
 
             vs_v42 = {
                 "v42_root": str(eff_v42_root),
+                "v42_minus_baseline_combined_93_f1": paired_significance(
+                    [v42_comb_map[k]["f1"] for k in sorted(comb_map)],
+                    [comb_map[k]["f1"] for k in sorted(comb_map)],
+                ),
+                "v42_minus_baseline_combined_93_f2": paired_significance(
+                    [v42_comb_map[k]["f2"] for k in sorted(comb_map)],
+                    [comb_map[k]["f2"] for k in sorted(comb_map)],
+                ),
+                "v42_minus_baseline_id_test_48_f1": paired_significance(
+                    [v42_id_map[k]["f1"] for k in sorted(id_map)],
+                    [id_map[k]["f1"] for k in sorted(id_map)],
+                ),
+                "v42_minus_baseline_ood_test_45_f1": paired_significance(
+                    [v42_ood_map[k]["f1"] for k in sorted(ood_map)],
+                    [ood_map[k]["f1"] for k in sorted(ood_map)],
+                ),
                 "combined_93_f1_vs_v42": paired_significance(
                     [comb_map[k]["f1"] for k in sorted(comb_map)],
                     [v42_comb_map[k]["f1"] for k in sorted(comb_map)],
