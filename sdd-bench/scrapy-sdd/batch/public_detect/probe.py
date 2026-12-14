@@ -30,10 +30,15 @@ def probe(method, planning):
             save_draft(directory, neutral, [])
             published = finalize(directory, repository)
             checked = validate(json.loads((Path(directory) / 'detection-draft.json').read_text()), repository)
+    fallback = (
+        'Use grep/find/python3 and /workspace/test-intentions/read.py; /workspace has no Git index or history (do not use git search commands or install rg/curl).'
+        if os.environ.get('SDD_NO_GIT_INDEX') == '1'
+        else 'Use git grep/grep/find/python3; do not install rg/curl or contact target PR refs.'
+    )
     return {**version(), 'method': method, 'checks': checks, 'planning_writable': True,
             'contract_roundtrip': published['status'] == 'PUBLISHED' and checked['identity_valid'],
             'optional_tools': {name: bool(shutil.which(name)) for name in ['rg', 'curl']},
-            'fallback': 'Use git grep/grep/find/python3; do not install rg/curl or contact target PR refs.',
+            'fallback': fallback,
             'model_requests': 0, 'project_tests_run': False,
             'pass': all(c['returncode'] == 0 for c in checks) and checked['identity_valid'] is True}
 

@@ -12,6 +12,7 @@ else:
 
 VERSION = 'candidate-decisions-v1'
 MAX_RECORDS, MAX_UPDATES, MAX_BYTES = 256, 3, 2200
+MAX_BATCH_TRANSPORT = 32
 FIELDS = {'id', 'task_requirement', 'state', 'edit_scope', 'method_edit_reason',
           'support', 'against', 'unknowns', 'exposure'}
 SCOPES = ('method_content', 'helper_only', 'test_identity_change', 'new_test', 'unknown')
@@ -66,61 +67,144 @@ def store_path(directory):
     return path
 
 
+def _load_state(path):
+    state = json.loads(path.read_text()) if path.exists() else {'version': VERSION, 'records': {}}
+    if state.get('version') != VERSION or not isinstance(state.get('records'), dict):
+        raise ValueError('DECISION_STORE_VERSION')
+    return state
+
+
+def _apply_in_memory(state, value):
+    records = state['records']
+    identity = value['id']
+    prior = records.get(identity)
+    if prior and prior['record'] == value:
+        return {'changed': False, 'unchanged': True, 'revision': prior['revision']}
+    if not prior and len(records) >= MAX_RECORDS:
+        raise ValueError('DECISION_RECORD_LIMIT')
+    revision = prior['revision'] + 1 if prior else 1
+    if revision > MAX_UPDATES:
+        raise ValueError('DECISION_UPDATE_LIMIT')
+    # Retain up to three revisions for timeline diagnosis; interrupted replace preserves old state.
+    history = prior.get('history', []) + [prior['record']] if prior else []
+    records[identity] = {'revision': revision, 'record': value, 'history': history}
+    return {'changed': True, 'unchanged': False, 'revision': revision}
+
+
 def save(directory, value, repository):
     errors = issues(value, repository)
     if errors:
         return {'saved': False, 'errors': errors}
     path = store_path(directory)
-    path.parent.mkdir(parents=True,exist_ok=True)
-    lock=path.with_suffix('.lock')
-    if lock.is_symlink():raise ValueError('SYMLINK_OUTPUT')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix('.lock')
+    if lock.is_symlink():
+        raise ValueError('SYMLINK_OUTPUT')
     with lock.open('a') as stream:
-        fcntl.flock(stream,fcntl.LOCK_EX)
-        return _save_locked(path,value)
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        state = _load_state(path)
+        applied = _apply_in_memory(state, value)
+        if not applied['changed']:
+            return {'saved': True, 'unchanged': True, 'revision': applied['revision']}
+        contract.atomic_json(path, state)
+        return {'saved': True, 'revision': applied['revision'], 'records': len(state['records'])}
 
 
-def _save_locked(path,value):
-    state = json.loads(path.read_text()) if path.exists() else {'version':VERSION,'records':{}}
-    if state.get('version')!=VERSION or not isinstance(state.get('records'),dict):
-        raise ValueError('DECISION_STORE_VERSION')
-    records = state['records']; identity = value['id']; prior = records.get(identity)
-    if prior and prior['record']==value:
-        return {'saved':True, 'unchanged':True, 'revision':prior['revision']}
-    if not prior and len(records)>=MAX_RECORDS:
-        raise ValueError('DECISION_RECORD_LIMIT')
-    revision = prior['revision']+1 if prior else 1
-    if revision>MAX_UPDATES:
-        raise ValueError('DECISION_UPDATE_LIMIT')
-    # Retain up to three revisions for timeline diagnosis; interrupted replace preserves old state.
-    history = prior.get('history',[])+[prior['record']] if prior else []
-    records[identity] = {'revision':revision, 'record':value, 'history':history}
-    contract.atomic_json(path, state)
-    return {'saved':True, 'revision':revision, 'records':len(records)}
+def save_batch(directory, payload, repository):
+    items = payload.get('records') if isinstance(payload, dict) and 'records' in payload else payload
+    if not isinstance(items, list):
+        return {'status': 'failed', 'saved': False, 'errors': [{'code': 'DECISION_BATCH_NOT_LIST', 'field': '$'}]}
+    if len(items) > MAX_BATCH_TRANSPORT:
+        return {
+            'status': 'failed',
+            'saved': False,
+            'errors': [{'code': f'DECISION_BATCH_TRANSPORT_LIMIT_{MAX_BATCH_TRANSPORT}', 'field': '$'}],
+        }
+    path = store_path(directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_suffix('.lock')
+    if lock.is_symlink():
+        raise ValueError('SYMLINK_OUTPUT')
+    with lock.open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        state = _load_state(path)
+        mutated = False
+        saved_count = 0
+        unchanged_count = 0
+        failed = []
+        for idx, item in enumerate(items):
+            rec_id = item.get('id') if isinstance(item, dict) and isinstance(item.get('id'), str) else None
+            errs = issues(item, repository)
+            if errs:
+                failed.append({'index': idx, 'id': rec_id, 'errors': errs})
+                continue
+            try:
+                applied = _apply_in_memory(state, item)
+            except ValueError as exc:
+                failed.append({'index': idx, 'id': rec_id, 'errors': [{'code': str(exc)[:160], 'field': '$'}]})
+                continue
+            if applied['changed']:
+                mutated = True
+                saved_count += 1
+            else:
+                unchanged_count += 1
+        if mutated:
+            contract.atomic_json(path, state)
+        if not failed:
+            status = 'ok'
+        elif (saved_count + unchanged_count) > 0:
+            status = 'partial'
+        else:
+            status = 'failed'
+        return {
+            'status': status,
+            'saved': len(failed) == 0,
+            'saved_count': saved_count,
+            'unchanged_count': unchanged_count,
+            'records': len(state['records']),
+            'failed': failed,
+        }
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('save','status'))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('save', 'save-batch', 'status'))
     parser.add_argument('--directory', required=True)
     parser.add_argument('--repository')
-    args=parser.parse_args()
+    args = parser.parse_args()
     try:
-        if args.command=='save':
+        if args.command == 'save':
             if not args.repository:
                 parser.error('save requires --repository')
-            payload=sys.stdin.buffer.read(MAX_BYTES+4096)
-            if len(payload)>MAX_BYTES+4095:
+            payload = sys.stdin.buffer.read(MAX_BYTES + 4096)
+            if len(payload) > MAX_BYTES + 4095:
                 raise ValueError('DECISION_INPUT_SIZE')
-            result=save(args.directory,json.loads(payload),args.repository)
+            result = save(args.directory, json.loads(payload), args.repository)
+        elif args.command == 'save-batch':
+            if not args.repository:
+                parser.error('save-batch requires --repository')
+            max_batch_bytes = MAX_BYTES * MAX_BATCH_TRANSPORT + 16384
+            payload = sys.stdin.buffer.read(max_batch_bytes + 1)
+            if len(payload) > max_batch_bytes:
+                raise ValueError('DECISION_BATCH_INPUT_SIZE')
+            result = save_batch(args.directory, json.loads(payload), args.repository)
         else:
-            path=store_path(args.directory)
-            state=json.loads(path.read_text()) if path.exists() else {'records':{}}
-            result={'version':VERSION, 'record_count':len(state['records']),
-                    'limits':{'records':MAX_RECORDS,'updates_per_candidate':MAX_UPDATES,'bytes_per_record':MAX_BYTES}}
-        print(json.dumps(result,ensure_ascii=False))
-        return 0 if result.get('saved',True) else 1
-    except (OSError,ValueError) as exc:
-        print(json.dumps({'saved':False,'errors':[{'code':str(exc)[:160],'field':'$'}]}))
+            path = store_path(args.directory)
+            state = json.loads(path.read_text()) if path.exists() else {'records': {}}
+            result = {
+                'version': VERSION,
+                'record_count': len(state['records']),
+                'limits': {
+                    'records': MAX_RECORDS,
+                    'batch_transport': MAX_BATCH_TRANSPORT,
+                    'updates_per_candidate': MAX_UPDATES,
+                    'bytes_per_record': MAX_BYTES,
+                },
+            }
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get('saved', True) else 1
+    except (OSError, ValueError) as exc:
+        print(json.dumps({'saved': False, 'errors': [{'code': str(exc)[:160], 'field': '$'}]}))
         return 1
 
 

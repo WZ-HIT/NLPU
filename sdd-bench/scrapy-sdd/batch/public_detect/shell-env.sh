@@ -7,3 +7,16 @@ export OPENSPEC_TELEMETRY=0
 openspec() { /usr/local/bin/python3 /run/sdd-public/tool.py openspec "$@"; }
 specify() { /usr/local/bin/python3 /run/sdd-public/tool.py specify "$@"; }
 cc-sdd() { /usr/local/bin/python3 /run/sdd-public/tool.py cc-sdd "$@"; }
+
+# Prevent misleading empty results from git grep/log/status in .git-stripped base snapshots
+# while keeping `git --version` working for runtime probes.
+if [ "${SDD_NO_GIT_INDEX:-0}" = "1" ]; then
+  git() {
+    if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-v" ]; then
+      command git "$@"
+      return $?
+    fi
+    echo "ERROR: /workspace is a read-only base snapshot with no usable Git index or repository history (git search/history commands return misleading empty output). Use grep -RInE, find, python3, and /workspace/test-intentions/read.py instead." >&2
+    return 2
+  }
+fi
