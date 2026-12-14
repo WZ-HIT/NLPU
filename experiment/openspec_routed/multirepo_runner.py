@@ -48,6 +48,13 @@ from .openspec_v43_overlay import (
     render_openspec_v43_propose_skill_md,
     render_v43_prompt_overlay,
 )
+from .openspec_v44_overlay import (
+    DETECT_DRIVEN_SCHEMA_NAME,
+    render_detect_driven_schema_files,
+    render_openspec_v44_config_yaml,
+    render_openspec_v44_propose_skill_md,
+    render_v44_prompt_overlay,
+)
 
 PROJECT = Path(__file__).resolve().parents[2]
 BENCH = PROJECT / "sdd-bench/scrapy-sdd"
@@ -125,7 +132,13 @@ def build_effective_prompt(
     base = stages.detect_prompt("openspec", "testcase-v1")
     if with_ti:
         base += ti_toolkit_material_prompt()
-    if spec_version == "v4.3":
+    if spec_version == "v4.4":
+        base += render_v44_prompt_overlay(
+            fv_tools=fv_enabled,
+            spec_compiler=v4_spec_compiler,
+            repo_graph_on=v4_repo_graph,
+        )
+    elif spec_version == "v4.3":
         base += render_v43_prompt_overlay(
             fv_tools=fv_enabled,
             spec_compiler=v4_spec_compiler,
@@ -192,6 +205,8 @@ def _copy_openspec_init_template(
     config_yaml_text: str,
     *,
     custom_propose_skill_text: str | None = None,
+    custom_schema_files: dict[str, str] | None = None,
+    custom_schema_name: str = DETECT_DRIVEN_SCHEMA_NAME,
 ) -> None:
     if custom_propose_skill_text is not None:
         skills_root = workspace / ".agents/skills"
@@ -216,6 +231,13 @@ def _copy_openspec_init_template(
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(p, dst)
                 dst.chmod(0o644)
+    if custom_schema_files is not None:
+        schema_dir = workspace / "openspec/schemas" / custom_schema_name
+        for rel_p, text in sorted(custom_schema_files.items()):
+            out_p = schema_dir / rel_p
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text, encoding="utf-8")
+            out_p.chmod(0o644)
     (workspace / "openspec/changes/archive").mkdir(parents=True, exist_ok=True)
     (workspace / "openspec/specs").mkdir(parents=True, exist_ok=True)
     (workspace / "openspec/specs/.gitkeep").write_text("", encoding="utf-8")
@@ -538,11 +560,20 @@ def prepare_split_run(
     v4_short_circuit: bool = True,
     skill_mode: str = "auto",
 ) -> dict[str, Any]:
-    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3"}:
+    if spec_version not in {"v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3", "v4.4"}:
         raise ValueError(f"Unsupported spec_version: {spec_version}")
-    if skill_mode not in {"auto", "v4.3-detect", "vanilla"}:
+    if skill_mode not in {"auto", "v4.4-detect", "v4.3-detect", "vanilla"}:
         raise ValueError(f"Unsupported skill_mode: {skill_mode}")
-    eff_skill_mode = ("v4.3-detect" if spec_version == "v4.3" else "vanilla") if skill_mode == "auto" else skill_mode
+    if skill_mode == "auto":
+        if spec_version == "v4.4":
+            eff_skill_mode = "v4.4-detect"
+        elif spec_version == "v4.3":
+            eff_skill_mode = "v4.3-detect"
+        else:
+            eff_skill_mode = "vanilla"
+    else:
+        eff_skill_mode = skill_mode
+    eff_schema_mode = DETECT_DRIVEN_SCHEMA_NAME if spec_version == "v4.4" else "spec-driven"
     if subset_mode not in {"active", "negative", "full"}:
         raise ValueError(f"Unsupported subset_mode: {subset_mode}")
     if output_dir.exists():
@@ -603,21 +634,38 @@ def prepare_split_run(
     ti_bundles_root = data_root / "ti-bundles-fast10"
 
     effective_implicit_probe = bool(implicit_probe) if spec_version == "v3" else False
-    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2", "v4.3"} else False
-    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2", "v4.3"} else False
+    eff_v4_compiler = bool(v4_spec_compiler) if spec_version in {"v4", "v4.1", "v4.2", "v4.3", "v4.4"} else False
+    eff_v4_graph = bool(v4_repo_graph) if spec_version in {"v4", "v4.1", "v4.2", "v4.3", "v4.4"} else False
     eff_v4_short = bool(v4_short_circuit) if spec_version == "v4" else False
 
     skill_v1_text: str | None = None
     skill_fv_text: str | None = None
-    if eff_skill_mode == "v4.3-detect":
+    custom_schema_files: dict[str, str] | None = None
+    if eff_skill_mode == "v4.4-detect":
+        skill_v1_text = render_openspec_v44_propose_skill_md(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        skill_fv_text = render_openspec_v44_propose_skill_md(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif eff_skill_mode == "v4.3-detect":
         skill_v1_text = render_openspec_v43_propose_skill_md(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
         skill_fv_text = render_openspec_v43_propose_skill_md(
             fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
+    if eff_schema_mode == DETECT_DRIVEN_SCHEMA_NAME:
+        custom_schema_files = render_detect_driven_schema_files()
 
-    if spec_version == "v4.3":
+    if spec_version == "v4.4":
+        cfg_v1_text = render_openspec_v44_config_yaml(
+            fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+        cfg_fv_text = render_openspec_v44_config_yaml(
+            fv_tools=True, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
+        )
+    elif spec_version == "v4.3":
         cfg_v1_text = render_openspec_v43_config_yaml(
             fv_tools=False, spec_compiler=eff_v4_compiler, repo_graph_on=eff_v4_graph
         )
@@ -681,6 +729,11 @@ def prepare_split_run(
     if skill_v1_text is not None and skill_fv_text is not None:
         (exec_root / "prompts/openspec-propose-SKILL-v1.md").write_text(skill_v1_text, encoding="utf-8")
         (exec_root / "prompts/openspec-propose-SKILL-fv.md").write_text(skill_fv_text, encoding="utf-8")
+    if custom_schema_files is not None:
+        for rel_p, text in sorted(custom_schema_files.items()):
+            sp_out = exec_root / "prompts/schemas" / DETECT_DRIVEN_SCHEMA_NAME / rel_p
+            sp_out.parent.mkdir(parents=True, exist_ok=True)
+            sp_out.write_text(text, encoding="utf-8")
 
     targets_to_run = []
     reused_targets = []
@@ -736,6 +789,7 @@ def prepare_split_run(
             plan_dir,
             cfg_fv_text if fv_enabled else cfg_v1_text,
             custom_propose_skill_text=(skill_fv_text if fv_enabled else skill_v1_text),
+            custom_schema_files=custom_schema_files,
         )
 
         if with_ti:
@@ -771,7 +825,11 @@ def prepare_split_run(
         if p.is_file() and not p.is_symlink():
             locked_files[str(p.relative_to(output_dir))] = sha256_file(p)
 
-    if spec_version == "v4.3":
+    if spec_version == "v4.4":
+        version_tag = (
+            f"openspec-routed-v4.4-{eff_schema_mode}-skill-{eff_skill_mode}-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
+        )
+    elif spec_version == "v4.3":
         version_tag = (
             f"openspec-routed-v4.3-detect-skill-{eff_skill_mode}-c{int(eff_v4_compiler)}-g{int(eff_v4_graph)}-250k"
         )
@@ -799,6 +857,7 @@ def prepare_split_run(
         "version": version_tag,
         "spec_version": spec_version,
         "skill_mode": eff_skill_mode,
+        "schema_mode": eff_schema_mode,
         "subset_mode": subset_mode,
         "implicit_probe": effective_implicit_probe,
         "v4_spec_compiler": eff_v4_compiler,
@@ -864,12 +923,14 @@ assert deny_imp.returncode != 0 and "forbidden by policy" in deny_imp.stderr, f"
 codex_v = subprocess.run(["codex", "--version"], cwd="/workspace", capture_output=True, text=True, check=True)
 assert codex_v.stdout.strip(), "codex --version empty"
 
-# Check OpenSpec 1.12.0 instructions & optional v4.3 Detect skill pruning
+# Check OpenSpec 1.12.0 instructions & optional v4.3/v4.4 Detect skill pruning + detect-driven schema
 v43_skill_expect = os.environ.get("EXPECT_V43_SKILL") == "1"
+v44_schema_expect = os.environ.get("EXPECT_V44_SCHEMA") == "1"
 if v43_skill_expect:
     propose_md = pathlib.Path("/workspace/.agents/skills/openspec-propose/SKILL.md")
-    assert propose_md.is_file(), "Missing v4.3 openspec-propose/SKILL.md"
-    assert "1.0-detect-v4.3" in propose_md.read_text(encoding="utf-8"), "SKILL.md missing 1.0-detect-v4.3 tag"
+    assert propose_md.is_file(), "Missing custom openspec-propose/SKILL.md"
+    sk_txt = propose_md.read_text(encoding="utf-8")
+    assert ("1.0-detect-v4.3" in sk_txt) or ("1.0-detect-v4.4" in sk_txt), "SKILL.md missing custom detect version tag"
     for pruned in ("openspec-explore", "openspec-apply-change", "openspec-archive-change", "openspec-sync-specs", "openspec-update-change"):
         assert not (pathlib.Path("/workspace/.agents/skills") / pruned).exists(), f"Unpruned distraction skill: {pruned}"
 
@@ -877,10 +938,22 @@ cname = "probe-check"
 cdir = pathlib.Path(planning) / cname
 env = dict(os.environ, BASH_ENV="/run/sdd-public/shell-env.sh")
 try:
+    if v44_schema_expect:
+        sv = subprocess.run(["/bin/bash", "-lc", "openspec schema validate detect-driven"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
+        assert "is valid" in (sv.stdout + sv.stderr), f"detect-driven schema validate failed: {sv.stdout} {sv.stderr}"
     r1 = subprocess.run(["/bin/bash", "-lc", f"openspec new change {cname}"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
     r2 = subprocess.run(["/bin/bash", "-lc", f"openspec instructions proposal --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
     inst = json.loads(r2.stdout)
     assert ("Stage 1: Requirement Completeness Route" in inst["context"]) or ("Stage-1 Completeness Route" in inst["context"])
+    if v44_schema_expect:
+        assert inst["schemaName"] == "detect-driven", f"Expected detect-driven schemaName, got {inst.get('schemaName')}"
+        r_st = subprocess.run(["/bin/bash", "-lc", f"openspec status --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
+        st_doc = json.loads(r_st.stdout)
+        art_ids = [a["id"] for a in st_doc["artifacts"]]
+        assert art_ids == ["proposal", "specs", "tasks"], f"Expected design node physically deleted, got {art_ids}"
+        r_tk = subprocess.run(["/bin/bash", "-lc", f"openspec instructions tasks --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
+        tk_doc = json.loads(r_tk.stdout)
+        assert "Mode-A" in tk_doc["instruction"] and "design.md" not in tk_doc["instruction"]
 finally:
     if cdir.exists():
         import shutil
@@ -931,7 +1004,7 @@ if fv_expect:
 else:
     assert not pathlib.Path("/run/fv-tools").exists()
 
-print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect, "compile_spec_card_checked": csc_expect, "resolve_draft_checked": rd_expect, "v43_skill_checked": v43_skill_expect}))
+print(json.dumps({"pass": True, "sample_test_id": first_id, "indexed_test_files": files_doc["total"], "fv_checked": fv_expect, "repo_constraints_checked": rc_expect, "compile_spec_card_checked": csc_expect, "resolve_draft_checked": rd_expect, "v43_skill_checked": v43_skill_expect, "v44_schema_checked": v44_schema_expect}))
 '''
 
 
@@ -985,10 +1058,13 @@ def run_offline_probes(output_dir: Path) -> dict[str, Any]:
             "1" if (plan.get("spec_version") == "v4" and plan.get("v4_spec_compiler")) else "0"
         )
         agent_svc["environment"]["EXPECT_RESOLVE_DRAFT"] = (
-            "1" if (plan.get("spec_version") in {"v4.1", "v4.2", "v4.3"} and plan.get("v4_spec_compiler")) else "0"
+            "1" if (plan.get("spec_version") in {"v4.1", "v4.2", "v4.3", "v4.4"} and plan.get("v4_spec_compiler")) else "0"
         )
         agent_svc["environment"]["EXPECT_V43_SKILL"] = (
-            "1" if plan.get("skill_mode") == "v4.3-detect" else "0"
+            "1" if plan.get("skill_mode") in {"v4.3-detect", "v4.4-detect"} else "0"
+        )
+        agent_svc["environment"]["EXPECT_V44_SCHEMA"] = (
+            "1" if plan.get("schema_mode") == DETECT_DRIVEN_SCHEMA_NAME else "0"
         )
         compose_doc["services"].pop("openspec-detect-proxy", None)
         compose_doc.pop("networks", None)
@@ -1258,7 +1334,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
     tok_totals: list[int] = []
     pred_sizes: list[int] = []
     rc_calls = csc_calls = ad_calls = rd_calls = z3_calls = mypy_calls = 0
-    total_shell_cmds = openspec_ceremony_cmds = 0
+    total_shell_cmds = openspec_ceremony_cmds = openspec_inst_echo_bytes = 0
     inst_design_tasks = os_validate_tasks = os_validate_fails = os_ctx_list_tasks = os_status_calls = decisions_err_count = 0
 
     for t in plan["targets"]:
@@ -1362,6 +1438,8 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
                 out_str = item.get("aggregated_output") or ""
                 if "openspec" in cmd and "contract.py" not in cmd and "decisions.py" not in cmd and "fv.py" not in cmd:
                     openspec_ceremony_cmds += 1
+                if "openspec instructions " in cmd:
+                    openspec_inst_echo_bytes += len(out_str.encode("utf-8"))
                 if "openspec instructions design" in cmd:
                     seen_design = True
                 if "openspec validate" in cmd:
@@ -1391,6 +1469,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
         "version": plan.get("version"),
         "spec_version": plan.get("spec_version", "v2.4"),
         "skill_mode": plan.get("skill_mode", "vanilla"),
+        "schema_mode": plan.get("schema_mode", "spec-driven"),
         "subset_mode": plan.get("subset_mode", "active"),
         "implicit_probe": bool(plan.get("implicit_probe", False)),
         "split": plan.get("split"),
@@ -1458,6 +1537,7 @@ def evaluate_aggregate(*, data_root: Path, output_dir: Path) -> dict[str, Any]:
             "openspec_context_or_list_tasks": os_ctx_list_tasks,
             "openspec_status_total_calls": os_status_calls,
             "decisions_validation_errors": decisions_err_count,
+            "avg_openspec_instructions_echo_bytes": round(openspec_inst_echo_bytes / len(plan["targets"]), 1) if plan["targets"] else 0.0,
         },
     }
     write_json(output_dir / "aggregate-metrics.json", summary)
@@ -1474,8 +1554,8 @@ def main() -> int:
     p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--output", type=Path, required=True)
     p_prep.add_argument("--no-ti", action="store_true")
-    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3"))
-    p_prep.add_argument("--skill-mode", default="auto", choices=("auto", "v4.3-detect", "vanilla"))
+    p_prep.add_argument("--spec-version", default="v2.4", choices=("v2.4", "v3", "v4", "v4.1", "v4.2", "v4.3", "v4.4"))
+    p_prep.add_argument("--skill-mode", default="auto", choices=("auto", "v4.4-detect", "v4.3-detect", "vanilla"))
     p_prep.add_argument("--implicit-probe", dest="implicit_probe", action="store_true", default=True)
     p_prep.add_argument("--no-implicit-probe", dest="implicit_probe", action="store_false")
     p_prep.add_argument("--v4-spec-compiler", dest="v4_spec_compiler", action="store_true", default=True)
