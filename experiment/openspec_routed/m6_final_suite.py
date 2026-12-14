@@ -25,6 +25,7 @@ import sqlite3
 import stat
 from typing import Any
 
+from .model_profiles import CLI_MODEL_PROFILE_CHOICES, DEFAULT_MODEL_PROFILE, resolve_model_profile
 from .multirepo_runner import (
     PROJECT,
     authorize_output,
@@ -195,7 +196,13 @@ python3 -B -m experiment.openspec_routed.m6_final_suite status --suite-root "{su
     return {"start_script": str(start_sh), "status_script": str(status_sh)}
 
 
-def prepare_m6_suite(*, data_root: Path, suite_root: Path) -> dict[str, Any]:
+def prepare_m6_suite(
+    *,
+    data_root: Path,
+    suite_root: Path,
+    model_profile: str = DEFAULT_MODEL_PROFILE,
+) -> dict[str, Any]:
+    m_spec = resolve_model_profile(model_profile)
     verified_hashes = verify_frozen_v3_code()
     suite_root.mkdir(parents=True, exist_ok=True)
 
@@ -206,7 +213,7 @@ def prepare_m6_suite(*, data_root: Path, suite_root: Path) -> dict[str, Any]:
     for spec in M6_SUBRUN_SPECS:
         sub_dir = suite_root / spec["key"]
         if not (sub_dir / "plan.json").is_file():
-            print(f"[M6 prepare] Building {spec['key']} ...", flush=True)
+            print(f"[M6 prepare] Building {spec['key']} (model_profile={m_spec.profile_name}) ...", flush=True)
             plan = prepare_split_run(
                 data_root=data_root,
                 split_name=spec["split"],
@@ -214,9 +221,16 @@ def prepare_m6_suite(*, data_root: Path, suite_root: Path) -> dict[str, Any]:
                 with_ti=True,
                 spec_version=spec["spec_version"],
                 implicit_probe=spec["implicit_probe"],
+                model_profile=m_spec.profile_name,
             )
         else:
             plan = verify_lock(sub_dir)
+            existing_mp = plan.get("model_profile", DEFAULT_MODEL_PROFILE)
+            if existing_mp != m_spec.profile_name:
+                raise ValueError(
+                    f"Existing M6 subrun {sub_dir} is locked to model_profile={existing_mp!r}, "
+                    f"cannot reuse for {m_spec.profile_name!r}"
+                )
 
         if not (sub_dir / "offline-acceptance.json").is_file():
             print(f"[M6 probe] Probing offline containers for {spec['key']} ...", flush=True)
@@ -249,6 +263,8 @@ def prepare_m6_suite(*, data_root: Path, suite_root: Path) -> dict[str, Any]:
     manifest = {
         "schema": "m6-turnkey-suite-v1",
         "prepared_at": now_utc(),
+        "model_profile": m_spec.profile_name,
+        "model_slug": m_spec.model_slug,
         "data_root": str(data_root),
         "suite_root": str(suite_root),
         "worktree": str(PROJECT),
@@ -709,6 +725,7 @@ def main() -> int:
     p_prep = sub.add_parser("prepare-all")
     p_prep.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_prep.add_argument("--suite-root", type=Path, default=DEFAULT_SUITE_ROOT)
+    p_prep.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_stat = sub.add_parser("status")
     p_stat.add_argument("--suite-root", type=Path, default=DEFAULT_SUITE_ROOT)
@@ -725,9 +742,15 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.action == "prepare-all":
-        res = prepare_m6_suite(data_root=args.data_root, suite_root=args.suite_root)
+        res = prepare_m6_suite(
+            data_root=args.data_root,
+            suite_root=args.suite_root,
+            model_profile=args.model_profile,
+        )
         print(json.dumps({
             "status": "M6_TURNKEY_READY",
+            "model_profile": res["model_profile"],
+            "model_slug": res["model_slug"],
             "total_subruns": res["total_subruns"],
             "total_blind_runs": res["total_blind_runs"],
             "total_offline_container_probes": res["total_offline_container_probes"],
