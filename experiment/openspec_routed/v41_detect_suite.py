@@ -13,6 +13,7 @@ Focuses 100% on `Detect` (localizing existing repository test functions/methods 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import subprocess
@@ -20,6 +21,7 @@ import sys
 import tempfile
 from typing import Any
 
+from .issue_enrichment import load_verified_issue_cache, render_task_markdown
 from .m6_final_suite import _draft_to_set, _prf, paired_significance
 from .model_profiles import CLI_MODEL_PROFILE_CHOICES, DEFAULT_MODEL_PROFILE
 from .multirepo_runner import (
@@ -38,6 +40,7 @@ from .v4_flagship_suite import (
     DEV33_V3_SEALED,
     FV_CLI,
     M6_SEALED_ROOT,
+    REV157_ROOT,
     TRAIN_HARD_DIAGNOSTIC_CASES,
     prepare_subrun_suite,
     run_subrun_suite,
@@ -56,6 +59,10 @@ DEFAULT_V44_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-bli
 DEFAULT_V45_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v45-detect-dev33-20261214-v1")
 DEFAULT_V45_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v45-detect-dev33-glm53flash-20261214-v1")
 DEFAULT_V45_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v45-detect-blind93-20261214-v1")
+DEFAULT_V46A_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v46a-detect-dev33-glm53flash-20261214-v1")
+DEFAULT_V46B_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v46b-detect-dev33-glm53flash-20261214-v1")
+DEFAULT_V46A_DS_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v46a-detect-dev33-ds-20261214-v1")
+DEFAULT_V46B_DS_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v46b-detect-dev33-ds-20261214-v1")
 
 
 def _clean_tag_and_group(spec_version: str) -> tuple[str, str]:
@@ -301,6 +308,320 @@ def run_v41_train_diagnostic(*, data_root: Path, output_path: Path) -> dict[str,
     return report
 
 
+def _extract_pr_text_anchors(text: str) -> tuple[list[str], list[str]]:
+    """Deterministically extract code identifiers & backticked literal phrases from PR title+body."""
+    import re
+    from collections import Counter
+
+    stop = {
+        "python", "pytest", "true", "false", "none", "self", "test", "tests",
+        "return", "import", "from", "class", "with", "when", "then", "that",
+        "this", "issue", "pull", "request", "closes", "fixes", "fixed",
+    }
+    backticks = [m.strip() for m in re.findall(r"`([^`\n]{3,64})`", text)]
+    phrases: list[str] = []
+    anchors: list[str] = []
+    for bt in backticks:
+        if " " in bt and len(phrases) < 4:
+            phrases.append(bt)
+        else:
+            clean = bt.strip("()'\"[]{}").split("(")[0].strip()
+            if len(clean) >= 3 and clean.lower() not in stop and clean not in anchors:
+                anchors.append(clean)
+    for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,45}\b", text):
+        if (any(c.isupper() for c in tok[1:]) or "_" in tok) and tok.lower() not in stop:
+            if tok not in anchors:
+                anchors.append(tok)
+        if len(anchors) >= 12:
+            break
+    return anchors[:12], phrases[:4]
+
+
+def _collect_legacy_or_v46a_ids(doc: dict[str, Any]) -> tuple[set[str], set[str], Counter[str]]:
+    ma_ids = {m["test_id"] for m in (doc.get("must_audit_candidates") or []) if isinstance(m, dict) and m.get("test_id")}
+    all_ids = set(ma_ids)
+    roles: Counter[str] = Counter()
+    for eph in doc.get("exact_phrase_hits") or []:
+        all_ids.add(eph["id"])
+    for cfb in doc.get("cross_file_base_suites") or []:
+        all_ids.update(cfb.get("top_valid_base_test_ids") or [])
+    for ih in doc.get("interception_hazards") or []:
+        all_ids.add(ih["test_id"])
+    for mh in doc.get("marker_and_version_guards") or []:
+        all_ids.add(mh["id"])
+    for ic in doc.get("indirect_couplings") or []:
+        all_ids.add(ic["id"])
+    for fp in doc.get("candidate_files_and_siblings") or []:
+        for sm in fp.get("sibling_matrix") or []:
+            all_ids.add(sm["id"])
+            if sm.get("caller_role"):
+                roles[sm["caller_role"]] += 1
+    return ma_ids, all_ids, roles
+
+
+def _collect_v46b_ids(stdout_view: dict[str, Any], saved_card: dict[str, Any]) -> tuple[set[str], set[str], Counter[str], Counter[str], Counter[str]]:
+    page1_ids: set[str] = set()
+    for cl in stdout_view.get("clauses") or []:
+        for sc in cl.get("strong_candidates") or []:
+            page1_ids.add(sc["id"])
+    for cfb in stdout_view.get("cross_file_base_suites") or []:
+        page1_ids.update(cfb.get("top_valid_base_test_ids") or [])
+    for ih in stdout_view.get("interception_hazards") or []:
+        page1_ids.add(ih["test_id"])
+
+    full_strong_ids: set[str] = set(page1_ids)
+    roles: Counter[str] = Counter()
+    target_align_dist: Counter[str] = Counter()
+    gap_dist: Counter[str] = Counter()
+    for cl in saved_card.get("clauses") or []:
+        if cl.get("clause_gap_type"):
+            gap_dist[cl["clause_gap_type"]] += 1
+        for sc in cl.get("strong_candidates") or []:
+            full_strong_ids.add(sc["id"])
+            if sc.get("caller_role"):
+                roles[sc["caller_role"]] += 1
+            if sc.get("target_alignment"):
+                target_align_dist[sc["target_alignment"]] += 1
+    for cfb in saved_card.get("cross_file_base_suites") or []:
+        full_strong_ids.update(cfb.get("top_valid_base_test_ids") or [])
+    for ih in saved_card.get("interception_hazards") or []:
+        full_strong_ids.add(ih["test_id"])
+    return page1_ids, full_strong_ids, roles, target_align_dist, gap_dist
+
+
+def run_v46_train157_static_diagnostic(*, data_root: Path, output_path: Path) -> dict[str, Any]:
+    """Zero-token static offline diagnostic across ALL 157 Train PR snapshots comparing:
+    - `legacy` (v4.5 card with stem-score key inversion & pre-matching truncations)
+    - `v46a` (Common Base: stem score fix + 3-field callsite binding, Top-10 control)
+    - `v46b` (3-layer un-truncated Target-Trigger-Expected clause evidence pool + pagination)
+    Strictly runs on Train-157 only (zero Dev/Test access, zero model tokens)."""
+    from collections import Counter
+
+    split_manifest = read_json(data_root / "split-manifest.json")
+    labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
+    host_labels = labels_doc.get("labels", labels_doc)
+    issue_cache = load_verified_issue_cache(data_root / "ten-repo-enriched-prs.jsonl")
+    train_rows = sorted(
+        [r for r in split_manifest["records"] if r["split"] == "train"],
+        key=lambda r: r["task_id"],
+    )
+
+    total_gold_methods = 0
+    legacy_ma_tp = legacy_card_tp = 0
+    v46a_ma_tp = v46a_card_tp = 0
+    v46b_page1_tp = v46b_full_pool_tp = 0
+
+    legacy_task_any = v46a_task_any = v46b_page1_any = v46b_pool_any = 0
+    legacy_task_all = v46a_task_all = v46b_pool_all = 0
+
+    legacy_roles_tot: Counter[str] = Counter()
+    v46a_roles_tot: Counter[str] = Counter()
+    v46b_roles_tot: Counter[str] = Counter()
+    v46b_target_align_tot: Counter[str] = Counter()
+    v46b_gap_tot: Counter[str] = Counter()
+    peer_module_triggered_count = 0
+
+    latencies_legacy: list[float] = []
+    latencies_v46a: list[float] = []
+    latencies_v46b: list[float] = []
+    stdout_bytes_v46b: list[int] = []
+    recovered_examples: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for idx, row in enumerate(train_rows):
+            tid = row["task_id"]
+            repo = row["repo"]
+            pr_id = int(row["pr_id"])
+            snap = Path(row["base_snapshot_path"])
+            gold_set = set(host_labels[tid]["gold_testcases"])
+            total_gold_methods += len(gold_set)
+
+            cache_rec = issue_cache[(repo, pr_id)]
+            rendered = render_task_markdown(
+                repository=repo,
+                pr_id=pr_id,
+                base_sha=row["base_sha"],
+                title=cache_rec["title"],
+                body=cache_rec["body"],
+                inline_issues=True,
+                routed_spec=True,
+                cache_record=cache_rec,
+            )
+            anchors_list, phrases_list = _extract_pr_text_anchors(rendered["task_md"])
+            rcard_path = REV157_ROOT / "reverse_cards" / f"{tid}.json"
+            prod_files: list[str] = []
+            if rcard_path.is_file():
+                rcard = read_json(rcard_path)
+                prod_files = [
+                    p for p in (rcard.get("prod_changed_files_reference_only") or [])
+                    if isinstance(p, str) and p.endswith(".py")
+                ][:6]
+
+            common_args = [
+                sys.executable, str(FV_CLI), "compile-spec-card",
+                "--repository", str(snap),
+                "--prod-symbols", ",".join(prod_files),
+                "--anchors", ",".join(anchors_list),
+                "--literal-phrases", "|".join(phrases_list),
+                "--stage1-route", row["stage1_route"],
+                "--max-bytes", "8192",
+            ]
+
+            c_leg = tmp_dir / f"leg_{idx}.json"
+            p_leg = subprocess.run(common_args + ["--card-mode", "legacy", "--out-card", str(c_leg)], check=True, capture_output=True, text=True)
+            doc_leg = read_json(c_leg)
+            latencies_legacy.append(float(doc_leg.get("elapsed_ms", 0.0)))
+            leg_ma, leg_all, leg_roles = _collect_legacy_or_v46a_ids(doc_leg)
+            legacy_roles_tot.update(leg_roles)
+
+            c_a = tmp_dir / f"v46a_{idx}.json"
+            p_a = subprocess.run(common_args + ["--card-mode", "v46a", "--out-card", str(c_a)], check=True, capture_output=True, text=True)
+            doc_a = read_json(c_a)
+            latencies_v46a.append(float(doc_a.get("elapsed_ms", 0.0)))
+            a_ma, a_all, a_roles = _collect_legacy_or_v46a_ids(doc_a)
+            v46a_roles_tot.update(a_roles)
+
+            c_b = tmp_dir / f"v46b_{idx}.json"
+            p_b = subprocess.run(common_args + ["--card-mode", "v46b", "--out-card", str(c_b)], check=True, capture_output=True, text=True)
+            stdout_bytes_v46b.append(len(p_b.stdout.encode("utf-8")))
+            view_b = json.loads(p_b.stdout)
+            doc_b = read_json(c_b)
+            latencies_v46b.append(float(doc_b.get("elapsed_ms", 0.0)))
+            if doc_b.get("peer_module_relations"):
+                peer_module_triggered_count += 1
+            b_p1, b_pool, b_roles, b_talign, b_gaps = _collect_v46b_ids(view_b, doc_b)
+            v46b_roles_tot.update(b_roles)
+            v46b_target_align_tot.update(b_talign)
+            v46b_gap_tot.update(b_gaps)
+
+            legacy_ma_tp += len(gold_set & leg_ma)
+            legacy_card_tp += len(gold_set & leg_all)
+            v46a_ma_tp += len(gold_set & a_ma)
+            v46a_card_tp += len(gold_set & a_all)
+            v46b_page1_tp += len(gold_set & b_p1)
+            v46b_full_pool_tp += len(gold_set & b_pool)
+
+            if gold_set:
+                legacy_task_any += int(bool(gold_set & leg_all))
+                v46a_task_any += int(bool(gold_set & a_all))
+                v46b_page1_any += int(bool(gold_set & b_p1))
+                v46b_pool_any += int(bool(gold_set & b_pool))
+                legacy_task_all += int(gold_set <= leg_all)
+                v46a_task_all += int(gold_set <= a_all)
+                v46b_pool_all += int(gold_set <= b_pool)
+
+                newly_recovered = sorted((gold_set & b_pool) - leg_all)
+                if newly_recovered and len(recovered_examples) < 20:
+                    recovered_examples.append({
+                        "task_id": tid,
+                        "repo": repo,
+                        "gold_count": len(gold_set),
+                        "legacy_hit_count": len(gold_set & leg_all),
+                        "v46a_hit_count": len(gold_set & a_all),
+                        "v46b_pool_hit_count": len(gold_set & b_pool),
+                        "newly_recovered_gold_ids": newly_recovered[:5],
+                    })
+
+    def _pct_stats(vals: list[float]) -> dict[str, float]:
+        if not vals:
+            return {"median": 0.0, "p90": 0.0, "p95": 0.0, "max": 0.0}
+        s = sorted(vals)
+        n = len(s)
+        return {
+            "median": round(s[n // 2], 1),
+            "p90": round(s[min(n - 1, int(n * 0.90))], 1),
+            "p95": round(s[min(n - 1, int(n * 0.95))], 1),
+            "max": round(s[-1], 1),
+        }
+
+    n_tasks = len(train_rows)
+    report = {
+        "schema": "v4.6-train157-zero-token-static-diagnostic-v1",
+        "evaluated_at": now_utc(),
+        "model_requests": 0,
+        "split": "train",
+        "total_train_tasks": n_tasks,
+        "total_gold_methods": total_gold_methods,
+        "recall_comparison": {
+            "legacy_v45_must_audit_top10": {
+                "gold_methods_found": legacy_ma_tp,
+                "micro_method_recall": round(legacy_ma_tp / total_gold_methods, 4) if total_gold_methods else 0.0,
+            },
+            "legacy_v45_full_card": {
+                "gold_methods_found": legacy_card_tp,
+                "micro_method_recall": round(legacy_card_tp / total_gold_methods, 4) if total_gold_methods else 0.0,
+                "tasks_with_any_gold_hit": legacy_task_any,
+                "task_any_hit_rate": round(legacy_task_any / n_tasks, 4),
+                "tasks_with_100pct_gold_hit": legacy_task_all,
+                "task_100pct_hit_rate": round(legacy_task_all / n_tasks, 4),
+            },
+            "v46a_common_base_must_audit_top10": {
+                "gold_methods_found": v46a_ma_tp,
+                "micro_method_recall": round(v46a_ma_tp / total_gold_methods, 4) if total_gold_methods else 0.0,
+            },
+            "v46a_common_base_full_card": {
+                "gold_methods_found": v46a_card_tp,
+                "micro_method_recall": round(v46a_card_tp / total_gold_methods, 4) if total_gold_methods else 0.0,
+                "tasks_with_any_gold_hit": v46a_task_any,
+                "task_any_hit_rate": round(v46a_task_any / n_tasks, 4),
+                "tasks_with_100pct_gold_hit": v46a_task_all,
+                "task_100pct_hit_rate": round(v46a_task_all / n_tasks, 4),
+            },
+            "v46b_clause_card_page1_8kib_view": {
+                "gold_methods_found": v46b_page1_tp,
+                "micro_method_recall": round(v46b_page1_tp / total_gold_methods, 4) if total_gold_methods else 0.0,
+                "tasks_with_any_gold_hit": v46b_page1_any,
+                "task_any_hit_rate": round(v46b_page1_any / n_tasks, 4),
+            },
+            "v46b_untruncated_paginated_strong_pool": {
+                "gold_methods_found": v46b_full_pool_tp,
+                "micro_method_recall": round(v46b_full_pool_tp / total_gold_methods, 4) if total_gold_methods else 0.0,
+                "tasks_with_any_gold_hit": v46b_pool_any,
+                "task_any_hit_rate": round(v46b_pool_any / n_tasks, 4),
+                "tasks_with_100pct_gold_hit": v46b_pool_all,
+                "task_100pct_hit_rate": round(v46b_pool_all / n_tasks, 4),
+            },
+        },
+        "callsite_binding_and_role_distributions": {
+            "legacy_v45_caller_roles": dict(legacy_roles_tot),
+            "v46a_caller_roles": dict(v46a_roles_tot),
+            "v46b_strong_pool_caller_roles": dict(v46b_roles_tot),
+            "v46b_target_alignment_distribution": dict(v46b_target_align_tot),
+            "v46b_clause_gap_type_distribution": dict(v46b_gap_tot),
+            "tasks_with_structural_peer_modules_detected": peer_module_triggered_count,
+        },
+        "latency_and_budget": {
+            "legacy_elapsed_ms": _pct_stats(latencies_legacy),
+            "v46a_elapsed_ms": _pct_stats(latencies_v46a),
+            "v46b_elapsed_ms": _pct_stats(latencies_v46b),
+            "v46b_max_stdout_bytes": max(stdout_bytes_v46b) if stdout_bytes_v46b else 0,
+            "v46b_all_views_within_8192_bytes": all(b <= 8192 for b in stdout_bytes_v46b),
+        },
+        "sample_newly_recovered_train_tasks": recovered_examples,
+    }
+    write_json(output_path, report)
+    return report
+
+
+def _paired_loo_delta_summary(new_vals: list[float], base_vals: list[float]) -> dict[str, Any]:
+    """33-fold Leave-One-Out (Jackknife) paired delta summary (min/median/max delta & sign stability)."""
+    n = len(new_vals)
+    if n < 2 or len(base_vals) != n:
+        return {}
+    diffs = [a - b for a, b in zip(new_vals, base_vals)]
+    tot_d = sum(diffs)
+    loo_deltas = sorted((tot_d - d) / (n - 1) for d in diffs)
+    return {
+        "full_mean_delta": round(tot_d / n, 4),
+        "loo_min_delta": round(loo_deltas[0], 4),
+        "loo_median_delta": round(loo_deltas[n // 2], 4),
+        "loo_max_delta": round(loo_deltas[-1], 4),
+        "all_folds_nonnegative": bool(loo_deltas[0] >= 0.0),
+        "all_folds_strictly_positive": bool(loo_deltas[0] > 0.0),
+    }
+
+
 def evaluate_dev33_comparison(
     *,
     data_root: Path,
@@ -313,6 +634,8 @@ def evaluate_dev33_comparison(
     v43_sealed_dev_root: Path = DEFAULT_V43_DEV_ROOT,
     v44_ds_sealed_dev_root: Path = DEFAULT_V44_DEV_ROOT,
     v44_glm_sealed_dev_root: Path = DEFAULT_V44_GLM_DEV_ROOT,
+    v45_glm_sealed_dev_root: Path = DEFAULT_V45_GLM_DEV_ROOT,
+    paired_a_root: Path | None = None,
 ) -> dict[str, Any]:
     """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, v4.2-Detect (DS & GLM), v4.3-Detect, v4.4-Detect (DS & GLM), and current candidate."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
@@ -336,17 +659,29 @@ def evaluate_dev33_comparison(
     if spec_version not in ("v4.1", "v4.2", "v4.3") and (v43_sealed_dev_root / "dev_active__v43_detect/plan.json").is_file():
         dirs["v4_3_detect"] = v43_sealed_dev_root / "dev_active__v43_detect"
     if (
-        spec_version in ("v4.4", "v4.5")
+        spec_version in ("v4.4", "v4.5", "v4.6a", "v4.6b")
         and suite_root.resolve() != v44_ds_sealed_dev_root.resolve()
         and (v44_ds_sealed_dev_root / "dev_active__v44_detect/completion.json").is_file()
     ):
         dirs["v4_4_detect_ds"] = v44_ds_sealed_dev_root / "dev_active__v44_detect"
     if (
-        spec_version in ("v4.4", "v4.5")
+        spec_version in ("v4.4", "v4.5", "v4.6a", "v4.6b")
         and suite_root.resolve() != v44_glm_sealed_dev_root.resolve()
         and (v44_glm_sealed_dev_root / "dev_active__v44_detect/completion.json").is_file()
     ):
         dirs["v4_4_detect_glm"] = v44_glm_sealed_dev_root / "dev_active__v44_detect"
+    if (
+        spec_version in ("v4.5", "v4.6a", "v4.6b")
+        and suite_root.resolve() != v45_glm_sealed_dev_root.resolve()
+        and (v45_glm_sealed_dev_root / "dev_active__v45_detect/completion.json").is_file()
+    ):
+        dirs["v4_5_detect_glm"] = v45_glm_sealed_dev_root / "dev_active__v45_detect"
+    if (
+        paired_a_root is not None
+        and suite_root.resolve() != paired_a_root.resolve()
+        and (paired_a_root / "dev_active__v46a_detect/plan.json").is_file()
+    ):
+        dirs["v4_6a_detect"] = paired_a_root / "dev_active__v46a_detect"
     dirs[cand_grp] = suite_root / f"dev_active__{tag}_detect"
 
     aggs: dict[str, Any] = {}
@@ -358,13 +693,22 @@ def evaluate_dev33_comparison(
     tids = sorted(r["task_id"] for r in rows_map[cand_grp])
     sig_f1 = {}
     sig_f2 = {}
+    loo_f1 = {}
+    loo_f2 = {}
     for base_grp in [g for g in dirs if g != cand_grp]:
         m_new_f1 = {r["task_id"]: r["f1"] for r in rows_map[cand_grp]}
         m_base_f1 = {r["task_id"]: r["f1"] for r in rows_map[base_grp]}
         m_new_f2 = {r["task_id"]: r["f2"] for r in rows_map[cand_grp]}
         m_base_f2 = {r["task_id"]: r["f2"] for r in rows_map[base_grp]}
-        sig_f1[f"{cand_grp}_vs_{base_grp}"] = paired_significance([m_new_f1[t] for t in tids], [m_base_f1[t] for t in tids])
-        sig_f2[f"{cand_grp}_vs_{base_grp}"] = paired_significance([m_new_f2[t] for t in tids], [m_base_f2[t] for t in tids])
+        v_new_1 = [m_new_f1[t] for t in tids]
+        v_base_1 = [m_base_f1[t] for t in tids]
+        v_new_2 = [m_new_f2[t] for t in tids]
+        v_base_2 = [m_base_f2[t] for t in tids]
+        key_pair = f"{cand_grp}_vs_{base_grp}"
+        sig_f1[key_pair] = paired_significance(v_new_1, v_base_1)
+        sig_f2[key_pair] = paired_significance(v_new_2, v_base_2)
+        loo_f1[key_pair] = _paired_loo_delta_summary(v_new_1, v_base_1)
+        loo_f2[key_pair] = _paired_loo_delta_summary(v_new_2, v_base_2)
 
     cand_f1 = aggs[cand_grp]["macro_positive"]["f1"]
     cand_f2 = aggs[cand_grp]["macro_positive"]["f2"]
@@ -384,6 +728,8 @@ def evaluate_dev33_comparison(
         "groups": aggs,
         "paired_significance_macro_f1": sig_f1,
         "paired_significance_macro_f2": sig_f2,
+        "leave_one_out_paired_delta_macro_f1": loo_f1,
+        "leave_one_out_paired_delta_macro_f2": loo_f2,
     }
     write_json(suite_root / f"dev33-{tag}-comparison.json", out)
     return out
@@ -518,28 +864,37 @@ def main() -> int:
     p_td.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_td.add_argument("--output", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/v41-train-offline-diagnostic-20261209.json"))
 
+    p_td157 = sub.add_parser("train157-diagnostic")
+    p_td157.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    p_td157.add_argument(
+        "--output",
+        type=Path,
+        default=Path("/data2/wangzuohit/NLPU-experiments/v46-train157-static-diagnostic-20261214.json"),
+    )
+
     p_pd = sub.add_parser("prepare-dev33")
     p_pd.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V45_DEV_ROOT)
-    p_pd.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
-    p_pd.add_argument("--skill-mode", default="auto", choices=("auto", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
+    p_pd.add_argument("--suite-root", type=Path, default=DEFAULT_V46B_GLM_DEV_ROOT)
+    p_pd.add_argument("--spec-version", default="v4.6b", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6a", "v4.6b"))
+    p_pd.add_argument("--skill-mode", default="auto", choices=("auto", "v4.6a-detect", "v4.6b-detect", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
     p_pd.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rd = sub.add_parser("run-dev33")
-    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V45_DEV_ROOT)
+    p_rd.add_argument("--suite-root", type=Path, default=DEFAULT_V46B_GLM_DEV_ROOT)
     p_rd.add_argument("--authorize-live-models", action="store_true")
     p_rd.add_argument("--max-parallel", type=int, default=6)
 
     p_ed = sub.add_parser("eval-dev33")
     p_ed.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V45_DEV_ROOT)
-    p_ed.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
+    p_ed.add_argument("--suite-root", type=Path, default=DEFAULT_V46B_GLM_DEV_ROOT)
+    p_ed.add_argument("--spec-version", default="v4.6b", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6a", "v4.6b"))
+    p_ed.add_argument("--paired-a-root", type=Path, default=None)
 
     p_pb = sub.add_parser("prepare-blind93")
     p_pb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_pb.add_argument("--suite-root", type=Path, default=DEFAULT_V45_BLIND_ROOT)
-    p_pb.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
-    p_pb.add_argument("--skill-mode", default="auto", choices=("auto", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
+    p_pb.add_argument("--spec-version", default="v4.6b", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6a", "v4.6b"))
+    p_pb.add_argument("--skill-mode", default="auto", choices=("auto", "v4.6a-detect", "v4.6b-detect", "v4.5-detect", "v4.4-detect", "v4.3-detect", "vanilla"))
     p_pb.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
 
     p_rb = sub.add_parser("run-blind93")
@@ -550,11 +905,15 @@ def main() -> int:
     p_eb = sub.add_parser("eval-blind93")
     p_eb.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     p_eb.add_argument("--suite-root", type=Path, default=DEFAULT_V45_BLIND_ROOT)
-    p_eb.add_argument("--spec-version", default="v4.5", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5"))
+    p_eb.add_argument("--spec-version", default="v4.6b", choices=("v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6a", "v4.6b"))
 
     args = parser.parse_args()
     if args.action == "train-diagnostic":
         res = run_v41_train_diagnostic(data_root=args.data_root, output_path=args.output)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "train157-diagnostic":
+        res = run_v46_train157_static_diagnostic(data_root=args.data_root, output_path=args.output)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.action == "prepare-dev33":
@@ -578,7 +937,12 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.action == "eval-dev33":
-        res = evaluate_dev33_comparison(data_root=args.data_root, suite_root=args.suite_root, spec_version=args.spec_version)
+        res = evaluate_dev33_comparison(
+            data_root=args.data_root,
+            suite_root=args.suite_root,
+            spec_version=args.spec_version,
+            paired_a_root=args.paired_a_root,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.action == "prepare-blind93":
