@@ -1161,6 +1161,8 @@ def _formal_launch_cmd(model_profile: str = DEFAULT_MODEL_PROFILE) -> str:
         f"\"$CODEX_HOME/{spec.catalog_relpath}\"; "
         f"exec timeout --foreground --signal=TERM --kill-after=30s {TIMEOUT_SECONDS}s "
         f"codex exec --skip-git-repo-check --strict-config --profile {spec.profile_name} --ephemeral --json "
+        f"-c 'model_providers.{spec.provider_name}.request_max_retries=25' "
+        f"-c 'model_providers.{spec.provider_name}.stream_max_retries=25' "
         "-c 'shell_environment_policy.set.BASH_ENV=\"/run/sdd-public/shell-env.sh\"' "
         "-c \"shell_environment_policy.set.SDD_DETECT_DEADLINE_EPOCH=\\\"$SDD_DETECT_DEADLINE_EPOCH\\\"\" "
         "--color never -C /workspace -"
@@ -1217,6 +1219,21 @@ def _api_refusal(text: str, model_profile: str = DEFAULT_MODEL_PROFILE) -> bool:
     return any(tok.casefold() in low for tok in spec.api_refusal_tokens)
 
 
+def _is_http_429_rate_limit(text: str) -> bool:
+    low = text.casefold()
+    return any(
+        tok in low
+        for tok in (
+            "429 too many requests",
+            "status: 429",
+            "rate_limit_exceeded",
+            "并发数过高",
+            '"code":"1302"',
+            '"code": "1302"',
+        )
+    )
+
+
 def authorize_output(output_dir: Path, *, note: str = "Explicitly authorized by user") -> dict[str, Any]:
     plan = verify_lock(output_dir)
     spec = resolve_model_profile(plan.get("model_profile", DEFAULT_MODEL_PROFILE))
@@ -1252,12 +1269,22 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
 
     exec_root = output_dir / "execution-root"
     db_path = output_dir / "ledger.sqlite3"
+    target_by_id = {t["task_id"]: t for t in plan["targets"]}
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE IF NOT EXISTS runs (task_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL)")
-        completed = {
-            tid for (tid, st) in db.execute("SELECT task_id, state FROM runs")
-            if st in ("DETECT_SEALED", "FAILED")
-        }
+        completed: set[str] = set()
+        for tid, st in db.execute("SELECT task_id, state FROM runs"):
+            if st == "DETECT_SEALED":
+                completed.add(tid)
+            elif st == "FAILED":
+                t_info = target_by_id.get(tid)
+                if t_info is not None:
+                    out_d = Path(t_info["task_dir"]) / "output"
+                    jl = (out_d / "agent.jsonl").read_text(encoding="utf-8", errors="replace") if (out_d / "agent.jsonl").is_file() else ""
+                    se = (out_d / "agent.stderr.log").read_text(encoding="utf-8", errors="replace") if (out_d / "agent.stderr.log").is_file() else ""
+                    if _is_http_429_rate_limit(_extract_api_error_text(jl, se)):
+                        continue
+                completed.add(tid)
 
     pending = [t for t in plan["targets"] if t["task_id"] not in completed]
     total_targets = len(plan["targets"])
@@ -1335,27 +1362,47 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
             subprocess.run(base_cmd + ["up", "-d", "--wait", "--wait-timeout", "120", "openspec-detect-proxy"],
                            env=env, check=True, capture_output=True, text=True)
             prompt_text = (t_dir / "prompt.txt").read_text(encoding="utf-8")
-            res = subprocess.run(
-                base_cmd + ["run", "--rm", "--no-deps", "openspec-detect-agent", "/bin/sh", "-c", _formal_launch_cmd(spec.profile_name)],
-                env=env, input=prompt_text, text=True, capture_output=True,
-            )
             out_dir = t_dir / "output"
-            (out_dir / "agent.jsonl").write_text(res.stdout, encoding="utf-8")
-            (out_dir / "agent.stderr.log").write_text(res.stderr, encoding="utf-8")
-            record_usage(out_dir / "agent.jsonl", exit_code=res.returncode)
-
-            # Check valid published detection-draft.json (accept valid publish even if post-finalize exit non-zero, per C-0027)
             draft_path = t_dir / "planning-artifacts/detection-draft.json"
             prog_path = t_dir / "planning-artifacts/.detect-progress/progress.json"
             published_ok = False
-            draft_doc = None
-            if draft_path.is_file() and prog_path.is_file():
-                prog = read_json(prog_path)
-                if prog.get("phase") == "PUBLISHED":
-                    draft_doc = read_json(draft_path)
-                    v_chk = pub_contract.validate(draft_doc, t_dir / "workspace", "testcase-v1")
-                    if v_chk["structure_valid"] and v_chk["identity_valid"]:
-                        published_ok = True
+            res = None
+            max_429_container_attempts = 4
+            for attempt_idx in range(1, max_429_container_attempts + 1):
+                if attempt_idx > 1:
+                    time.sleep(20 * (attempt_idx - 1))
+                    for stale_child in (t_dir / "planning-artifacts").iterdir():
+                        if stale_child.name == "archive" or (t.get("preserve_seeded_planning") and stale_child.name == "s-star-spec"):
+                            continue
+                        if stale_child.is_dir():
+                            shutil.rmtree(stale_child, ignore_errors=True)
+                        else:
+                            stale_child.unlink(missing_ok=True)
+                    for stale_out in out_dir.iterdir():
+                        stale_out.unlink(missing_ok=True)
+                env = dict(os.environ, SDD_DETECT_DEADLINE_EPOCH=str(int(time.time()) + TIMEOUT_SECONDS))
+                res = subprocess.run(
+                    base_cmd + ["run", "--rm", "--no-deps", "openspec-detect-agent", "/bin/sh", "-c", _formal_launch_cmd(spec.profile_name)],
+                    env=env, input=prompt_text, text=True, capture_output=True,
+                )
+                (out_dir / "agent.jsonl").write_text(res.stdout, encoding="utf-8")
+                (out_dir / "agent.stderr.log").write_text(res.stderr, encoding="utf-8")
+                record_usage(out_dir / "agent.jsonl", exit_code=res.returncode)
+
+                # Check valid published detection-draft.json (accept valid publish even if post-finalize exit non-zero, per C-0027)
+                published_ok = False
+                if draft_path.is_file() and prog_path.is_file():
+                    prog = read_json(prog_path)
+                    if prog.get("phase") == "PUBLISHED":
+                        draft_doc = read_json(draft_path)
+                        v_chk = pub_contract.validate(draft_doc, t_dir / "workspace", "testcase-v1")
+                        if v_chk["structure_valid"] and v_chk["identity_valid"]:
+                            published_ok = True
+                err_txt = _extract_api_error_text(res.stdout, res.stderr)
+                if published_ok or _api_refusal(err_txt, spec.profile_name) or not _is_http_429_rate_limit(err_txt):
+                    break
+                print(f"[RETRY_429 attempt={attempt_idx}/{max_429_container_attempts}] {tid} hit HTTP 429; backing off ...", flush=True)
+            assert res is not None
 
             if _api_refusal(_extract_api_error_text(res.stdout, res.stderr), spec.profile_name):
                 abort_event.set()
