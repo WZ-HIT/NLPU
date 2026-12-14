@@ -530,6 +530,7 @@ def render_task_compose(
             "openspec-detect-uplink": {
                 "name": f"{project_name}_uplink",
                 "driver": "bridge",
+                "ipam": {"config": [{"subnet": f"10.246.{subnet_octet}.0/24"}]},
             },
         },
     }
@@ -1260,9 +1261,10 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
 
     pending = [t for t in plan["targets"] if t["task_id"] not in completed]
     total_targets = len(plan["targets"])
+    subnet_base = 50 if spec.profile_name == DEFAULT_MODEL_PROFILE else 80
     slots: queue.Queue[int] = queue.Queue()
     for s in range(1, max_parallel + 1):
-        slots.put(50 + s)
+        slots.put(subnet_base + s)
     db_lock = threading.Lock()
     abort_event = threading.Event()
 

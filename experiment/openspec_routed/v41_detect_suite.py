@@ -46,10 +46,12 @@ from .v4_flagship_suite import (
 DEFAULT_V41_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-dev33-20261209-r2")
 DEFAULT_V41_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v41-detect-blind93-20261209-v1")
 DEFAULT_V42_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-dev33-20261209-v1")
+DEFAULT_V42_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-dev33-glm53flash-20261210-v1")
 DEFAULT_V42_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v42-detect-blind93-20261209-v1")
 DEFAULT_V43_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v43-detect-dev33-20261211-v1")
 DEFAULT_V43_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v43-detect-blind93-20261211-v1")
 DEFAULT_V44_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-dev33-20261214-v1")
+DEFAULT_V44_GLM_DEV_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-dev33-glm53flash-20261214-v1")
 DEFAULT_V44_BLIND_ROOT = Path("/data2/wangzuohit/NLPU-experiments/v44-detect-blind93-20261214-v1")
 
 
@@ -304,9 +306,11 @@ def evaluate_dev33_comparison(
     v4_dev_root: Path = DEFAULT_V4_DEV_ROOT,
     v41_sealed_dev_root: Path = DEFAULT_V41_DEV_ROOT,
     v42_sealed_dev_root: Path = DEFAULT_V42_DEV_ROOT,
+    v42_glm_sealed_dev_root: Path = DEFAULT_V42_GLM_DEV_ROOT,
     v43_sealed_dev_root: Path = DEFAULT_V43_DEV_ROOT,
+    v44_ds_sealed_dev_root: Path = DEFAULT_V44_DEV_ROOT,
 ) -> dict[str, Any]:
-    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, v4.2-Detect, v4.3-Detect, and current candidate."""
+    """Gold-blind aggregate comparison on Active Dev 33 across v2.4, v3-Full, v4-Full, v4.1-Detect, v4.2-Detect (DS & GLM), v4.3-Detect, and current candidate."""
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
 
@@ -320,8 +324,19 @@ def evaluate_dev33_comparison(
         dirs["v4_1_detect"] = v41_sealed_dev_root / "dev_active__v41_detect"
     if spec_version not in ("v4.1", "v4.2") and (v42_sealed_dev_root / "dev_active__v42_detect/plan.json").is_file():
         dirs["v4_2_detect"] = v42_sealed_dev_root / "dev_active__v42_detect"
+    if (
+        suite_root.resolve() != v42_glm_sealed_dev_root.resolve()
+        and (v42_glm_sealed_dev_root / "dev_active__v42_detect/completion.json").is_file()
+    ):
+        dirs["v4_2_detect_glm"] = v42_glm_sealed_dev_root / "dev_active__v42_detect"
     if spec_version not in ("v4.1", "v4.2", "v4.3") and (v43_sealed_dev_root / "dev_active__v43_detect/plan.json").is_file():
         dirs["v4_3_detect"] = v43_sealed_dev_root / "dev_active__v43_detect"
+    if (
+        spec_version == "v4.4"
+        and suite_root.resolve() != v44_ds_sealed_dev_root.resolve()
+        and (v44_ds_sealed_dev_root / "dev_active__v44_detect/completion.json").is_file()
+    ):
+        dirs["v4_4_detect_ds"] = v44_ds_sealed_dev_root / "dev_active__v44_detect"
     dirs[cand_grp] = suite_root / f"dev_active__{tag}_detect"
 
     aggs: dict[str, Any] = {}

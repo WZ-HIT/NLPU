@@ -128,6 +128,68 @@ class TestOpenSpecV44DetectDrivenSchema(unittest.TestCase):
             self.assertTrue((ws / "openspec/schemas/detect-driven/templates/tasks.md").is_file())
             self.assertFalse((ws / "openspec/schemas/detect-driven/templates/design.md").exists())
 
+    def test_dual_model_compose_disjoint_ipam(self) -> None:
+        from experiment.openspec_routed.multirepo_runner import render_task_compose
+
+        p = Path("/tmp/dummy")
+        ds_doc = render_task_compose(
+            project_name="run-ds-s51",
+            task_id="scrapy__scrapy__pr7000",
+            workspace_dir=p,
+            planning_dir=p,
+            task_input_dir=p,
+            output_dir=p,
+            runtime_dir=p,
+            public_detect_dir=p,
+            fv_tools_dir=None,
+            fv_runtime_dir=None,
+            seccomp_path=p,
+            haproxy_cfg_path=p,
+            entrypoint_path=p,
+            sitecustomize_path=p,
+            subnet_octet=51,
+            masked_site_packages=[],
+            include_secret=False,
+            model_profile="deepseek-flash",
+        )
+        glm_doc = render_task_compose(
+            project_name="run-glm-s81",
+            task_id="scrapy__scrapy__pr7000",
+            workspace_dir=p,
+            planning_dir=p,
+            task_input_dir=p,
+            output_dir=p,
+            runtime_dir=p,
+            public_detect_dir=p,
+            fv_tools_dir=None,
+            fv_runtime_dir=None,
+            seccomp_path=p,
+            haproxy_cfg_path=p,
+            entrypoint_path=p,
+            sitecustomize_path=p,
+            subnet_octet=81,
+            masked_site_packages=[],
+            include_secret=False,
+            model_profile="glm-5-3-flash",
+        )
+        self.assertEqual(
+            ds_doc["networks"]["openspec-detect-private"]["ipam"]["config"][0]["subnet"],
+            "10.244.51.0/24",
+        )
+        self.assertEqual(
+            ds_doc["networks"]["openspec-detect-uplink"]["ipam"]["config"][0]["subnet"],
+            "10.246.51.0/24",
+        )
+        self.assertEqual(
+            glm_doc["networks"]["openspec-detect-private"]["ipam"]["config"][0]["subnet"],
+            "10.244.81.0/24",
+        )
+        self.assertEqual(
+            glm_doc["networks"]["openspec-detect-uplink"]["ipam"]["config"][0]["subnet"],
+            "10.246.81.0/24",
+        )
+        self.assertIn("open.bigmodel.cn=10.244.81.2", glm_doc["services"]["openspec-detect-agent"]["extra_hosts"])
+
 
 if __name__ == "__main__":
     unittest.main()
