@@ -2177,6 +2177,16 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
                     seed_files.append(mf)
         cfb_seed = seed_files if card_mode == "v46b" else seed_files[:12]
         cross_file_bases = repo_graph.resolve_cross_file_inherited_tests(graph, cfb_seed, anchors_low)
+        if card_mode == "v46b" and cross_file_bases:
+            seed_rank = {rp: idx_s for idx_s, rp in enumerate(seed_files)}
+            cross_file_bases.sort(
+                key=lambda cfb_item: (
+                    0 if cfb_item["child_class"].split("::", 1)[0] in explicit_set else 1,
+                    seed_rank.get(cfb_item["child_class"].split("::", 1)[0], 999),
+                    -a_score_dict.get(cfb_item["base_file"], 0),
+                    cfb_item["base_file"],
+                )
+            )
         for cfb in (cross_file_bases if card_mode == "v46b" else cross_file_bases[:3]):
             bf = cfb["base_file"]
             if bf not in seed_files:
@@ -2244,6 +2254,10 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             _add_scan(rp)
         for ih in interception_hazards:
             _add_scan(ih["test_id"].split("::", 1)[0])
+        for mh_s in marker_hits[:12]:
+            _add_scan(mh_s["id"].split("::", 1)[0])
+        for ic_s in indirect_couplings[:12]:
+            _add_scan(ic_s["id"].split("::", 1)[0])
 
         broad_hit_files: list[tuple[int, str]] = []
         for rel_f, txt_f, _tl_f in file_texts:
@@ -2278,6 +2292,7 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             prod_slice=prod_slice,
             a_score_dict=a_score_dict,
             priority_files=(explicit_set | set(stem_matched_files)),
+            explicit_files=explicit_set,
         )
         peer_rels = clause_card_v46.detect_homologous_peer_modules(repo, prod_symbols)
         full_card_b: dict[str, Any] = {
@@ -2298,6 +2313,8 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             "clauses": clause_pool,
             "cross_file_base_suites": cross_file_bases,
             "interception_hazards": interception_hazards,
+            "marker_and_version_guards": marker_hits[:12],
+            "indirect_couplings": indirect_couplings[:12],
             "stem_isomorphic_files": stem_matched_files,
             "peer_module_relations": peer_rels,
             "scanned_files_count": len(full_file_profiles),

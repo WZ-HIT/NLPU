@@ -368,6 +368,10 @@ def _collect_v46b_ids(stdout_view: dict[str, Any], saved_card: dict[str, Any]) -
         page1_ids.update(cfb.get("top_valid_base_test_ids") or [])
     for ih in stdout_view.get("interception_hazards") or []:
         page1_ids.add(ih["test_id"])
+    for mh in stdout_view.get("marker_and_version_guards") or []:
+        page1_ids.add(mh["id"])
+    for ic in stdout_view.get("indirect_couplings") or []:
+        page1_ids.add(ic["id"])
 
     full_strong_ids: set[str] = set(page1_ids)
     roles: Counter[str] = Counter()
@@ -386,6 +390,10 @@ def _collect_v46b_ids(stdout_view: dict[str, Any], saved_card: dict[str, Any]) -
         full_strong_ids.update(cfb.get("top_valid_base_test_ids") or [])
     for ih in saved_card.get("interception_hazards") or []:
         full_strong_ids.add(ih["test_id"])
+    for mh in saved_card.get("marker_and_version_guards") or []:
+        full_strong_ids.add(mh["id"])
+    for ic in saved_card.get("indirect_couplings") or []:
+        full_strong_ids.add(ic["id"])
     return page1_ids, full_strong_ids, roles, target_align_dist, gap_dist
 
 

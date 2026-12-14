@@ -652,10 +652,12 @@ def build_clause_evidence_pool_v46(
     prod_slice: dict[str, Any],
     a_score_dict: dict[str, int] | None = None,
     priority_files: set[str] | None = None,
+    explicit_files: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build complete, un-truncated 4D Target-Trigger-Expected evidence & 2-type gap analysis per clause."""
     file_scores = a_score_dict or {}
     prio_set = priority_files or set()
+    exp_set = explicit_files or set()
     phrase_by_id = {e["id"]: e for e in exact_phrase_hits}
     hazard_by_id = {h["test_id"]: h for h in interception_hazards}
     marker_by_id = {m["id"]: m for m in marker_hits}
@@ -808,15 +810,18 @@ def build_clause_evidence_pool_v46(
 
                 file_rel = fp["path"]
                 f_score = file_scores.get(file_rel, 0)
+                in_exp_file = int(file_rel in exp_set)
                 rank_tuple = (
                     int(is_obs),
                     int(eph is not None and eph.get("min_repo_df", 99) <= 8),
                     int(haz is not None),
+                    in_exp_file,
                     int(t_align == "RESOLVED"),
                     int(file_rel in prio_set and f_score > 0),
                     f_score // 10,
                     {"RESOLVED": 4, "AMBIGUOUS": 3, "UNRESOLVED": 2, "CONSTRUCTOR_OR_OWNER_ONLY": 1}.get(t_align, 0),
                     int(m["sym_name_hits"] > 0),
+                    int(bool(m["raises"] or m["warns"])),
                     {"FULL": 4, "PARTIAL": 3, "UNKNOWN": 2, "NONE": 1}.get(tr_align, 0),
                     int(eph is not None),
                     f_score,
@@ -875,7 +880,7 @@ def build_clause_evidence_pool_v46(
                         "existing_assertions": [],
                         "candidate_gaps": ["INSPECT_BASE_METHOD_BODY_FOR_MODE_A_OR_MODE_B"],
                         "inherited_by_child": cfb["child_class"],
-                        "_rank": (0, 0, 0, 0, 1, 2, 3, 1, 2, 0, 20, 0, 1, 1),
+                        "_rank": (0, 0, 0, 0, 0, 1, 2, 3, 1, 0, 2, 0, 20, 0, 1, 1),
                     })
 
         strong_candidates.sort(key=lambda r: tuple(-x for x in r["_rank"]) + (r["id"],))
@@ -1112,14 +1117,38 @@ def render_paginated_v46b_card_view(full_card: dict[str, Any], max_bytes: int) -
             "clauses": clauses_view,
             "cross_file_base_suites": (full_card.get("cross_file_base_suites") or [])[:3],
             "interception_hazards": (full_card.get("interception_hazards") or [])[:3],
+            "marker_and_version_guards": (full_card.get("marker_and_version_guards") or [])[:4],
+            "indirect_couplings": (full_card.get("indirect_couplings") or [])[:4],
             "peer_module_relations": full_card.get("peer_module_relations"),
             "saved_card_path": full_card.get("saved_card_path"),
             "pagination_hint": "Use `python3 /run/fv-tools/fv.py show-card --card /tmp/compiled_spec_card.json --cursor <NEXT_CURSOR>` (or `--expand-weak <kind>`) to inspect truncated items.",
             "elapsed_ms": full_card.get("elapsed_ms"),
         }
         best_view = candidate_view
-        if len(json.dumps(candidate_view, ensure_ascii=False).encode("utf-8")) + 64 <= max_bytes:
-            break
+        if len(json.dumps(candidate_view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= max_bytes:
+            return best_view
+
+    # Guaranteed sub-cap fallback when auxiliary sections (base suites / hazards / peer modules / gates) are large
+    pr_raw = best_view.get("peer_module_relations")
+    if isinstance(pr_raw, dict):
+        best_view["peer_module_relations"] = {
+            "package_dir": pr_raw.get("package_dir"),
+            "tier1_modules": [m["module"] for m in (pr_raw.get("tier1_shared_base_and_hook_override") or [])[:5]],
+            "tier2_modules": [m["module"] for m in (pr_raw.get("tier2_shared_public_interface") or [])[:4]],
+        }
+    best_view["cross_file_base_suites"] = [
+        {"child_class": x.get("child_class"), "base_file": x.get("base_file"), "top_valid_base_test_ids": (x.get("top_valid_base_test_ids") or [])[:2]}
+        for x in (best_view.get("cross_file_base_suites") or [])[:2]
+    ]
+    best_view["interception_hazards"] = (best_view.get("interception_hazards") or [])[:2]
+    best_view["marker_and_version_guards"] = (best_view.get("marker_and_version_guards") or [])[:2]
+    best_view["indirect_couplings"] = (best_view.get("indirect_couplings") or [])[:2]
+    if len(json.dumps(best_view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        best_view["repo_gates"] = {
+            k: v for k, v in (best_view.get("repo_gates") or {}).items()
+            if k in ("filterwarnings_error", "xfail_strict", "mypy_configured")
+        }
+        best_view["prod_ast_slice"] = {"signatures": (compact_ps.get("signatures") or [])[:3]}
     return best_view
 
 
