@@ -525,6 +525,13 @@ def ensure_ten_repo_git_cache(
         )
         if sh.returncode != 0 or sh.stdout.strip() != "false":
             return False
+        prom = subprocess.run(
+            ["git", "-C", str(git_dir), "config", "--get", "remote.origin.promisor"],
+            capture_output=True,
+            text=True,
+        )
+        if prom.returncode == 0 and prom.stdout.strip().lower() == "true":
+            return False
         for s in shas:
             chk = subprocess.run(
                 ["git", "-C", str(git_dir), "cat-file", "-t", f"{s}^{{commit}}"],
@@ -538,6 +545,7 @@ def ensure_ten_repo_git_cache(
     for repo, shas in sorted(needed.items()):
         known = KNOWN_LOCAL_FULL_GIT_REPOS.get(repo)
         if known is not None and has_all_commits(known, shas):
+            print(f"[git-cache] reusing local full repo for {repo}: {known}", flush=True)
             resolved[repo] = known
             continue
 
@@ -545,15 +553,16 @@ def ensure_ten_repo_git_cache(
         if not has_all_commits(target_bare, shas):
             if target_bare.exists():
                 shutil.rmtree(target_bare)
+            print(f"[git-cache] cloning full bare history for {repo} -> {target_bare} ...", flush=True)
             subprocess.run(
                 [
-                    "git", "clone", "--bare", "--filter=blob:none",
+                    "git", "clone", "--bare",
                     f"https://github.com/{repo}.git", str(target_bare),
                 ],
                 check=True,
                 capture_output=True,
                 text=True,
-                timeout=600,
+                timeout=1800,
             )
             missing = [
                 s for s in sorted(shas)
@@ -565,13 +574,23 @@ def ensure_ten_repo_git_cache(
             ]
             if missing:
                 subprocess.run(
-                    ["git", "-C", str(target_bare), "fetch", "--filter=blob:none", "origin", *missing],
+                    ["git", "-C", str(target_bare), "fetch", "origin", *missing],
                     check=True,
                     capture_output=True,
                     text=True,
-                    timeout=300,
+                    timeout=600,
                 )
+            subprocess.run(
+                ["git", "-C", str(target_bare), "commit-graph", "write", "--reachable", "--changed-paths"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
             assert has_all_commits(target_bare, shas), f"Git cache missing required base_shas for {repo}"
+            print(f"[git-cache] ready: {repo} ({len(shas)} base_shas verified)", flush=True)
+        else:
+            print(f"[git-cache] cached bare repo verified for {repo}: {target_bare}", flush=True)
         resolved[repo] = target_bare
     return resolved
 
@@ -1103,47 +1122,70 @@ def prepare_issueexec_split_run(
         problem_path.write_text(problem_statement, encoding="utf-8")
 
         bm25_out_path = t_dir / "bm25_candidates.json"
-        bm25_cmd = [
-            str(DEFAULT_ISSUEEXEC_PYTHON),
-            "-c",
-            (
-                "import json, random, sys; "
-                f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r}); "
-                "from experiment.openspec_routed.issueexec_baseline import _install_issueexec_runtime_shims; "
-                f"_install_issueexec_runtime_shims(Path({str(issueexec_root)!r})) if False else None; "
-                "random.seed(42); "
-                f"from pathlib import Path as _P; _install_issueexec_runtime_shims(_P({str(issueexec_root)!r})); "
-                "from issueexec.localizer import filter_test_cases_by_token_match; "
-                "tests = json.loads(open(sys.argv[1], encoding='utf-8').read()); "
-                "desc = open(sys.argv[2], encoding='utf-8').read(); "
-                "filtered = filter_test_cases_by_token_match("
-                "issue_desc=desc, test_cases=tests, min_tests=10, max_tests=200, "
-                "random_backfill=True, strict_mode=False); "
-                "open(sys.argv[3], 'w', encoding='utf-8').write(json.dumps(filtered, ensure_ascii=False))"
-            ),
-            str(inv_path),
-            str(problem_path),
-            str(bm25_out_path),
-        ]
-        subprocess.run(bm25_cmd, check=True, capture_output=True, text=True, timeout=120)
-        bm25_candidates = read_json(bm25_out_path)
-
-        # Static AST 2-hop covered entities + strictly `<= base_sha` historical domain knowledge
-        static_cov = build_static_ast_covered_entities(base_snap, bm25_candidates)
-        write_json(t_dir / "static_coverage_graph.json", static_cov)
-
-        dk_collector = BaseCommitScopedDomainKnowledgeCollector(
-            git_repo_path=repo_git_paths[repo],
-            base_sha=base_sha,
-            mod_hist=mod_hist,
-            mod_enh=mod_enh,
-        )
-        dk_records = dk_collector.collect_tokens_for_tests(
-            [c["name"] for c in bm25_candidates],
-            static_cov,
-        )
+        cov_out_path = t_dir / "static_coverage_graph.json"
         task_dk_path = dk_dir / f"{tid}.json"
-        write_json(task_dk_path, dk_records)
+
+        shared_cache_key = hashlib.sha256(
+            f"{tid}|{base_sha}|{sha256_file(inv_path)}|{sha256_file(problem_path)}".encode("utf-8")
+        ).hexdigest()[:24]
+        shared_task_cache = git_cache_root / "dk-prep-cache-v1" / f"{tid}__{shared_cache_key}"
+        if (
+            (shared_task_cache / "bm25_candidates.json").is_file()
+            and (shared_task_cache / "static_coverage_graph.json").is_file()
+            and (shared_task_cache / "dk.json").is_file()
+        ):
+            shutil.copy2(shared_task_cache / "bm25_candidates.json", bm25_out_path)
+            shutil.copy2(shared_task_cache / "static_coverage_graph.json", cov_out_path)
+            shutil.copy2(shared_task_cache / "dk.json", task_dk_path)
+            bm25_candidates = read_json(bm25_out_path)
+            dk_records = read_json(task_dk_path)
+            print(f"[prepare cache HIT] {len(targets_to_run)+1}/{len(rows)} {tid} (bm25={len(bm25_candidates)}, dk={len(dk_records)})", flush=True)
+        else:
+            bm25_cmd = [
+                str(DEFAULT_ISSUEEXEC_PYTHON),
+                "-c",
+                (
+                    "import json, random, sys; "
+                    f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r}); "
+                    "from experiment.openspec_routed.issueexec_baseline import _install_issueexec_runtime_shims; "
+                    "random.seed(42); "
+                    f"from pathlib import Path as _P; _install_issueexec_runtime_shims(_P({str(issueexec_root)!r})); "
+                    "from issueexec.localizer import filter_test_cases_by_token_match; "
+                    "tests = json.loads(open(sys.argv[1], encoding='utf-8').read()); "
+                    "desc = open(sys.argv[2], encoding='utf-8').read(); "
+                    "filtered = filter_test_cases_by_token_match("
+                    "issue_desc=desc, test_cases=tests, min_tests=10, max_tests=200, "
+                    "random_backfill=True, strict_mode=False); "
+                    "open(sys.argv[3], 'w', encoding='utf-8').write(json.dumps(filtered, ensure_ascii=False))"
+                ),
+                str(inv_path),
+                str(problem_path),
+                str(bm25_out_path),
+            ]
+            subprocess.run(bm25_cmd, check=True, capture_output=True, text=True, timeout=120)
+            bm25_candidates = read_json(bm25_out_path)
+
+            # Static AST 2-hop covered entities + strictly `<= base_sha` historical domain knowledge
+            static_cov = build_static_ast_covered_entities(base_snap, bm25_candidates)
+            write_json(cov_out_path, static_cov)
+
+            dk_collector = BaseCommitScopedDomainKnowledgeCollector(
+                git_repo_path=repo_git_paths[repo],
+                base_sha=base_sha,
+                mod_hist=mod_hist,
+                mod_enh=mod_enh,
+            )
+            dk_records = dk_collector.collect_tokens_for_tests(
+                [c["name"] for c in bm25_candidates],
+                static_cov,
+            )
+            write_json(task_dk_path, dk_records)
+
+            shared_task_cache.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bm25_out_path, shared_task_cache / "bm25_candidates.json")
+            shutil.copy2(cov_out_path, shared_task_cache / "static_coverage_graph.json")
+            shutil.copy2(task_dk_path, shared_task_cache / "dk.json")
+            print(f"[prepare built] {len(targets_to_run)+1}/{len(rows)} {tid} (bm25={len(bm25_candidates)}, dk={len(dk_records)})", flush=True)
 
         for lf in (task_md_path, problem_path, bm25_out_path, task_dk_path):
             locked_files[str(lf.relative_to(output_dir))] = sha256_file(lf)
