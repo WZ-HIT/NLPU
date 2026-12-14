@@ -1,4 +1,4 @@
-# Public Detect contract v1; judgment v2 and investigation notes v1
+# Public Detect contract v2; judgment v2 and investigation notes v1
 
 This directory contains only public code and a public schema. It never reads host
 labels, hidden inventories, target patches or model credentials. Each formal Detect
@@ -60,7 +60,33 @@ separate from the final schema. `finalize --directory PLANNING --repository
 /workspace --protocol testcase-v1` validates and publishes the final JSON. At most
 three distinct-draft validations are allowed; unchanged checks are cached. A
 provisional progress record cannot be sealed as a finished result. This helper
-does not force publication, correct candidates from labels, or recover failed runs.
+does not force publication or correct candidates from labels.
+
+Successful finalization commits `.detect-progress/publication.json` **last**, after
+writing the formal result and progress state. The receipt binds the result hash,
+validator version and read-only per-attempt context (task, method, base, run,
+attempt, input hashes and localization protocol). A partial write without this
+receipt is not a publication. Publication is final: further `save` calls fail;
+repeating `finalize` returns the same receipt after checking its integrity and
+source identities. End the session immediately after `PUBLISHED`; no repeated
+validation or additional final answer is required.
+
+New non-G `testcase-v1` runs use host acceptance policy `published-result-v1`.
+After stopping the Agent, the host verifies the committed result, frozen inputs,
+unchanged workspace and applicable investigation audit before sealing. A valid
+empty list is accepted. Later rollout exhaustion, timeout or abnormal process exit
+does not discard a valid publication. `agent-process.json` records process status
+separately; `delivery-status.json` records acceptance, and both enter the execution
+bundle. Unpublished drafts, mismatched receipts and modified source remain errors.
+Update, legacy runs and G iterative delivery retain their existing rules.
+
+Historical B2 results can be reassessed separately with
+`python3 -m experiment.test_intention.published_reassessment --source FROZEN_B2 --output NEW_DIRECTORY`.
+This host-only migration checks all 90 targets, seals acceptance decisions before
+reading saved host labels, and never edits the source ledger or seals. A v1
+publication needs matching progress and formal JSON, successful finalize evidence
+in the same attempt log, original validation metadata and unchanged base source.
+The migration does not backdate v2 receipts or change B21's historical inputs.
 
 `status` reports remaining wall time from the runner deadline. Start finalization
 with 180 seconds left, or upon the native rollout reminder; token remaining stays

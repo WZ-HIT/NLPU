@@ -2,8 +2,253 @@
   "version": 1,
   "rounds": [
     {
+      "id": "openspec-routed-v1-r1-pure-20261127",
+      "name": "当前实验 · OpenSpec-Routed v1 · R1_pure（纯仓＋补齐Issue＋两阶段路由）· 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/openspec-routed-v1-20261127",
+      "plan_sha256": "c7e4015c1262dece0ea0eeb8247e7f4755fe5da3101a09f8d60bc35e24898d5a",
+      "experiment_group": "R1_pure",
+      "groups": [
+        {
+          "batch_id": "openspec-routed-v1-r1-pure-20261127",
+          "name": "R1_pure · 30 PR · OpenSpec-Routed"
+        }
+      ]
+    },
+    {
+      "id": "openspec-routed-v1-r2-b2-ti-20261127",
+      "name": "当前实验 · OpenSpec-Routed v1 · R2_b2_ti（B2静态TI＋补齐Issue＋两阶段路由）· 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/openspec-routed-v1-20261127",
+      "plan_sha256": "c7e4015c1262dece0ea0eeb8247e7f4755fe5da3101a09f8d60bc35e24898d5a",
+      "experiment_group": "R2_b2_ti",
+      "groups": [
+        {
+          "batch_id": "openspec-routed-v1-r2-b2-ti-20261127",
+          "name": "R2_b2_ti · 30 PR · OpenSpec-Routed"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ds-base-20261122-v1",
+      "name": "当前实验 · ds-base · BM25 Top-200＋DeepSeek单次筛选 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/ds-base-20261122-v1",
+      "plan_sha256": "c2d9961f8b311e11eaab671bb077cd14c1049ca893f4820f19c51ea7a79deff1",
+      "groups": [
+        {
+          "batch_id": "scrapy-ds-base-20261122-v1",
+          "name": "ds-base · 每PR一次API请求"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-baseline-20261122-v1",
+      "name": "当前实验 · baseline 原生Codex · 仅PR＋base仓库 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/baseline-20261122-v1",
+      "plan_sha256": "b9b8621cbd40099cad1369d99b4890f715a50db31713e4743a19b4863a14ef75",
+      "groups": [
+        {
+          "batch_id": "scrapy-baseline-20261122-v1",
+          "name": "baseline · 原始仓库输入 · 全30任务"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-b2baseline-20261121-v1",
+      "name": "B2baseline · 原生Codex＋B2静态TI · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/b2baseline-20261121-v2",
+      "plan_sha256": "579c019aaba76eee9cc91997ae7da99e1c246019ded2ad1ab45569ab78fe15b7",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-b2baseline-20261121-v1",
+          "name": "B2baseline · 每PR一次原生定位"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-b21-second-pass-20261121-v1",
+      "name": "当前实验 · B21组 B2结果＋共享名单二轮复核 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/b21-refine-20261121-v1",
+      "plan_sha256": "dce2d0b3eda1dfced6d79de33b862f8beecf05df75a75a9203b985a8daea7918",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-b21-second-pass-20261121-v1",
+          "name": "B21 二轮复核 · 全90任务"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-b01-second-pass-20261121-v1",
+      "name": "当前实验 · B01组 B0结果＋共享名单二轮复核 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/b01-refine-20261121-v1",
+      "plan_sha256": "1b379176bacae8de695b0b20a4731af07717fef76b64294708dacd70d3fcc8c4",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-b01-second-pass-20261121-v1",
+          "name": "B01 二轮复核 · 全90任务"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-b2-first30-20261120-v1",
+      "name": "B2组 · B流程 · 拟合权重（Scrapy留出）",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/b2-experiment-20261120-v1",
+      "plan_sha256": "95b944428f3d0131662af08c1d75ddad2c7382509c403a8d2a04fb65a89b4bce",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-b2-first30-20261120-v1",
+          "name": "B2 · 30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-b0-first30-20261120-v1",
+      "name": "B0组 · B流程 · 原权重",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/b0-b1-experiment-20261120-v1",
+      "plan_sha256": "a26b96bae718c81e8cfe6b3513a3ef6827da3a166e438f59b84c8f343f55f29b",
+      "experiment_group": "B0",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-b0-first30-20261120-v1",
+          "name": "B0 · 30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-b1-first30-20261120-v1",
+      "name": "B1组 · B流程 · 四仓库校准权重",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/b0-b1-experiment-20261120-v1",
+      "plan_sha256": "a26b96bae718c81e8cfe6b3513a3ef6827da3a166e438f59b84c8f343f55f29b",
+      "experiment_group": "B1",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-b1-first30-20261120-v1",
+          "name": "B1 · 30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-g2-first30-20261120-v1",
+      "name": "G2组 · Search默认20 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/g2-experiment-20261120-v1",
+      "plan_sha256": "c0014791b5ae8e0afa1dd689facea485877b359e9911fc07df968d8164c096a1",
+      "experiment_group": "G2",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-g2-first30-20261120-v1",
+          "name": "G2组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-g-first30-20261119-v3",
+      "name": "G组 · 四仓库校准权重 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/g-experiment-20261119-v3",
+      "plan_sha256": "7cc32208dad3b630ccef9b73d4ea977964fbb17420a958715b7df074fd987a6f",
+      "experiment_group": "G",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-g-first30-20261119-v3",
+          "name": "G组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-g-first30-20261119-v1",
+      "name": "G组 · 信息菜单与迭代定位 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/g-experiment-20261119-v1",
+      "plan_sha256": "bcd69842261c0e2e79d061ee69cd102f7f9c149963bf3ee29444648b56daaf10",
+      "experiment_group": "G",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-g-first30-20261119-v1",
+          "name": "G组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-e2-first30-20261118-v1",
+      "name": "当前实验 · E2组 分页静态TI · BM25 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/static-ti-ef2-experiment-20261118-v1",
+      "plan_sha256": "2ecdc9252b92675aac0142161526658ee02195a96207ec4a440da66a8df99f66",
+      "experiment_group": "E2",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-e2-first30-20261118-v1",
+          "name": "E2组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-f2-first30-20261118-v1",
+      "name": "当前实验 · F2组 完整静态TI · BM25 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/static-ti-ef2-experiment-20261118-v1",
+      "plan_sha256": "2ecdc9252b92675aac0142161526658ee02195a96207ec4a440da66a8df99f66",
+      "experiment_group": "F2",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-f2-first30-20261118-v1",
+          "name": "F2组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-e-first30-20261117-v1",
+      "name": "历史实验 · E组 分页静态TI · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/static-ti-ef-experiment-20261117-v1",
+      "plan_sha256": "5ed89aba203331d7100a3871e2909b6b4a226b29dcf02271d96a6af11b9a9e41",
+      "experiment_group": "E",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-e-first30-20261117-v1",
+          "name": "E组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-f-first30-20261117-v1",
+      "name": "历史实验 · F组 完整静态TI · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/static-ti-ef-experiment-20261117-v1",
+      "plan_sha256": "5ed89aba203331d7100a3871e2909b6b4a226b29dcf02271d96a6af11b9a9e41",
+      "experiment_group": "F",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-f-first30-20261117-v1",
+          "name": "F组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
+      "id": "scrapy-ti-d2-first30-20261116-v1",
+      "name": "历史实验 · D2组 修复后的动态关系与调查流程 · 30 PR",
+      "provider": "test-intention-run-v1",
+      "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/dynamic-d2-experiment-20261116-v1",
+      "plan_sha256": "a9405d2e8c192a13b4fabd7543b1cddac1cbf0c2c42216533939ee168a277973",
+      "groups": [
+        {
+          "batch_id": "scrapy-ti-d2-first30-20261116-v1",
+          "name": "D2组 · 首批30 PR · 三SDD"
+        }
+      ]
+    },
+    {
       "id": "scrapy-ti-d-first30-20261114-v1",
-      "name": "当前实验 · D组 TI＋调用图与两层共享 · 30 PR",
+      "name": "历史实验 · D组 TI＋调用图与两层共享 · 30 PR",
       "provider": "test-intention-run-v1",
       "run_root": "/data2/wangzuohit/NLPU-experiments/test-intention/dynamic-d-experiment-20261114-v1",
       "plan_sha256": "b0ec9f43f495e654a676677d4770b303264ffa03d363f16413a0ef752d34c71b",

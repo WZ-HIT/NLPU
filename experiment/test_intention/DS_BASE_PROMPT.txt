@@ -1,0 +1,26 @@
+Identify existing test functions or methods whose contents need to
+be updated for the development task described in the input JSON.
+
+The input contains the original PR title and body, followed by up to
+200 candidate tests retrieved from the task's base repository.
+Each candidate includes its exact ID, BM25 rank, relevance score,
+and complete source function or method, including decorators.
+
+Use only the task description and supplied candidate information.
+BM25 rank and score indicate retrieval relevance, not whether a
+test requires modification. Select tests whose own contents need
+updates, rather than tests that are merely related to the task.
+
+Report existing source test functions or methods only. Count each
+parameterized source method once. Exclude helpers, fixtures, newly
+added or deleted tests, and renames or moves of a test itself.
+
+You may select any number of candidates, including none.
+Copy selected IDs exactly from the candidate list.
+Do not invent IDs or select tests outside that list.
+
+Return only a JSON object with exactly this structure:
+{"testcases": ["exact candidate ID"]}
+
+Return {"testcases": []} if none of the supplied candidates require
+updates. Do not include explanations or Markdown.
