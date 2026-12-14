@@ -214,6 +214,14 @@ class TestIssueExecBaseline(unittest.TestCase):
             ],
         }
         self.assertEqual(parse_responses_api_output_text(sample_resp), "```\ntests/test_a.py::test_x\n```")
+        # Regression test: `status: "incomplete"` MUST fail closed and NEVER return `""`!
+        with self.assertRaises(ValueError):
+            parse_responses_api_output_text({
+                "id": "resp_trunc",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [{"type": "reasoning", "summary": []}],
+            })
 
         if not DEFAULT_ISSUEEXEC_PYTHON.is_file():
             self.skipTest("IssueExec venv python not present")

@@ -90,9 +90,10 @@ Core distinction (Related vs. Needs Update):
 - Exclude helpers, fixtures, newly added or deleted tests, and pure moves/renames of a test method itself. Count each parameterized source method once.
 
 Selection rules:
-1. Analyze the development task description and compare its required changes against the candidate test functions (including their docstrings, source excerpts/comments, and historical `Related Concepts` hints).
-2. Select ONLY from the exact test identifiers listed under `### Test Functions ###` below (up to {max_tests} tests if needed; typically only the specific existing tests whose contents must change).
-3. If NO existing candidate test functions require source-content updates for this task, return an empty code block (` ```\\n``` `).
+1. Analyze the development task description and compare its required changes against the candidate test functions (their identifiers, docstrings/comments, and historical `Related Concepts` hints).
+2. Note that only the enriched candidate representations below are visible in this stage (not full repository source files): base your judgment strictly on the supplied candidate metadata without trying to reconstruct unseen source lines from memory, and conclude promptly.
+3. Select ONLY from the exact test identifiers listed under `### Test Functions ###` below (up to {max_tests} tests if needed; typically only the specific existing tests whose contents must change).
+4. If NO existing candidate test functions require source-content updates for this task, return an empty code block (` ```\\n``` `).
 
 ### Development Task Description ###
 {problem_statement}
@@ -854,7 +855,13 @@ class BaseCommitScopedDomainKnowledgeCollector:
 
 
 def parse_responses_api_output_text(response_doc: dict[str, Any]) -> str:
-    """Extract assistant `output_text` from OpenAI-compatible `/responses` payload (ignoring reasoning items)."""
+    """Extract assistant `output_text` from a COMPLETED OpenAI-compatible `/responses` payload."""
+    status = response_doc.get("status")
+    if status != "completed":
+        raise ValueError(
+            f"RESPONSES_API_NOT_COMPLETED: status={status!r}, "
+            f"incomplete_details={response_doc.get('incomplete_details')!r}"
+        )
     output = response_doc.get("output")
     if not isinstance(output, list):
         raise ValueError("RESPONSES_API_MISSING_OUTPUT_LIST")
@@ -875,25 +882,26 @@ def call_responses_api(
     spec: ModelProfileSpec,
     api_key: str,
     prompt_text: str,
-    max_output_tokens: int = 16384,
+    max_output_tokens: int = 65536,
     timeout_seconds: int = 600,
     max_retries: int = 4,
 ) -> dict[str, Any]:
     """Send one POST request to `{spec.base_url}/responses` with high reasoning effort and full token telemetry."""
     endpoint = f"{spec.base_url.rstrip('/')}/responses"
-    payload = {
-        "model": spec.model_slug,
-        "reasoning": {"effort": spec.reasoning_effort},
-        "max_output_tokens": max_output_tokens,
-        "input": prompt_text,
-        "store": False,
-        "tools": [],
-        "stream": False,
-    }
-    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    eff_max_out = max_output_tokens
     last_err: Exception | None = None
 
     for attempt in range(1, max_retries + 1):
+        payload = {
+            "model": spec.model_slug,
+            "reasoning": {"effort": spec.reasoning_effort},
+            "max_output_tokens": eff_max_out,
+            "input": prompt_text,
+            "store": False,
+            "tools": [],
+            "stream": False,
+        }
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(
             endpoint,
             data=body_bytes,
@@ -932,6 +940,10 @@ def call_responses_api(
             }
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 400 and eff_max_out > 32768 and "max_output_tokens" in err_body:
+                eff_max_out = 32768
+                last_err = RuntimeError(f"Stepping down max_output_tokens to 32768 after 400: {err_body[:300]}")
+                continue
             if _api_refusal(err_body, spec.profile_name) or exc.code in (400, 401, 403):
                 raise RuntimeError(f"API_HTTP_{exc.code}: {err_body[:1000]}") from exc
             last_err = RuntimeError(f"API_HTTP_{exc.code}: {err_body[:600]}")
@@ -1357,7 +1369,7 @@ class ResponsesAPIDecoder(ie_model.DecoderBase):
             spec=spec,
             api_key=api_key,
             prompt_text=message,
-            max_output_tokens=16384,
+            max_output_tokens=65536,
             timeout_seconds=600,
         )
         call_records.append(res)
