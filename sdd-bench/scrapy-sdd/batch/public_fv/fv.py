@@ -31,13 +31,14 @@ import tomllib
 from typing import Any
 
 if __package__:
-    from . import repo_graph
+    from . import clause_card_v46, repo_graph
 else:
+    import clause_card_v46  # type: ignore[no-redef]
     import repo_graph  # type: ignore[no-redef]
 
 sys.dont_write_bytecode = True
 
-FV_VERSION = "public-fv-v4.2"
+FV_VERSION = "public-fv-v4.6"
 DEFAULT_MAX_BYTES = 6000
 MAX_BYTES_CEILING = 12000
 MIN_MAX_BYTES = 1024
@@ -1622,7 +1623,73 @@ def _profile_file_with_sibling_matrix(
     primary_low: list[str] | None = None,
     *,
     include_legacy_cap: bool = False,
+    prod_slice: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    if prod_slice is not None:
+        full_prof = clause_card_v46.analyze_file_all_methods_v46(
+            repo, rel_path, prod_slice, anchors_low, list(primary_low or anchors_low)
+        )
+        if full_prof is None:
+            return None
+        methods_v46 = full_prof["all_methods"]
+        ranked_v46 = sorted(
+            methods_v46,
+            key=lambda m: (
+                int(any(c["target_resolution"] == "RESOLVED" for c in m["target_callsites"])),
+                int(m["sym_name_hits"] > 0),
+                int(bool(m["target_callsites"])),
+                m["anchor_hits"],
+                int(m["is_parametrized"]),
+                int(bool(m["raises"] or m["warns"])),
+                len(m["existing_assertions"]),
+                m["span"],
+            ),
+            reverse=True,
+        )
+        sib_v46 = []
+        for m in ranked_v46[:10]:
+            item: dict[str, Any] = {
+                "id": m["id"],
+                "lines": m["lines"],
+                "caller_role": m["caller_role"],
+            }
+            if m["is_parametrized"]:
+                item["is_parametrized"] = True
+            if m["param_names"]:
+                item["param_names"] = m["param_names"]
+            if m["raises"]:
+                item["raises"] = m["raises"]
+            if m["warns"]:
+                item["warns"] = m["warns"]
+            if m["existing_assertions"]:
+                item["assertions"] = len(m["existing_assertions"])
+            if m["unconstrained_mock"]:
+                item["unconstrained_mock"] = True
+            if m["target_callsites"]:
+                item["target_callsites"] = [
+                    {
+                        "target_symbol": cs["target_symbol"],
+                        "call_line": cs["call_line"],
+                        "target_resolution": cs["target_resolution"],
+                        "binding_mode": cs["argument_binding"].get("mode", "UNKNOWN"),
+                    }
+                    for cs in m["target_callsites"][:3]
+                ]
+            sib_v46.append(item)
+        out_v46: dict[str, Any] = {
+            "path": rel_path,
+            "total_tests": full_prof["total_tests"],
+            "max_class_methods": full_prof["max_class_methods"],
+            "in_place_idiom": full_prof["in_place_idiom"],
+            "inherited_bases": full_prof["inherited_bases"][:5],
+            "sibling_matrix": sib_v46,
+        }
+        if include_legacy_cap:
+            n_t = full_prof["total_tests"]
+            m_c = full_prof["max_class_methods"]
+            out_v46["mode_b_cardinality_cap"] = 1 if (n_t >= 5 or m_c >= 4) else 2
+        return out_v46
+
     fpath = repo / rel_path
     if not fpath.is_file():
         return None
@@ -1785,6 +1852,8 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         _emit_simple({"version": FV_VERSION, "ok": False, "error": f"REPOSITORY_NOT_FOUND: {repo}"}, args.max_bytes)
         return 1
 
+    card_mode = getattr(args, "card_mode", None) or os.environ.get("SDD_FV_CARD_MODE", "legacy") or "legacy"
+
     anchor_doc: dict[str, Any] = {}
     if args.anchors_json:
         aj_path = Path(args.anchors_json)
@@ -1796,6 +1865,26 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         except Exception as exc:
             _emit_simple({"version": FV_VERSION, "ok": False, "error": f"ANCHORS_JSON_INVALID: {exc}"}, args.max_bytes)
             return 1
+
+    clauses_json_arg = getattr(args, "clauses_json", None)
+    if clauses_json_arg:
+        try:
+            cj_p = Path(clauses_json_arg)
+            raw_cj = json.loads(cj_p.read_text(encoding="utf-8")) if cj_p.is_file() else json.loads(clauses_json_arg)
+            if isinstance(raw_cj, list):
+                anchor_doc["clauses"] = raw_cj
+            elif isinstance(raw_cj, dict) and isinstance(raw_cj.get("clauses"), list):
+                anchor_doc["clauses"] = raw_cj["clauses"]
+        except Exception as exc:
+            _emit_simple({"version": FV_VERSION, "ok": False, "error": f"CLAUSES_JSON_INVALID: {exc}"}, args.max_bytes)
+            return 1
+
+    observed_ids_set: set[str] = {str(x).strip() for x in (anchor_doc.get("observed_ids") or []) if "::" in str(x)}
+    if getattr(args, "observed_ids", None):
+        for raw_oid in str(args.observed_ids).split(","):
+            oid = raw_oid.strip()
+            if "::" in oid:
+                observed_ids_set.add(oid)
 
     prod_symbols: list[str] = list(anchor_doc.get("prod_symbols") or [])
     if args.prod_symbols:
@@ -1933,7 +2022,7 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         if a_score > 0:
             anchor_file_scores.append((a_score, rel))
 
-        if matched_rare and len(exact_phrase_hits) < 16:
+        if matched_rare and (card_mode == "v46b" or len(exact_phrase_hits) < 16):
             try:
                 tree_ep = ast.parse(txt)
                 ep_lines = txt.splitlines()
@@ -2051,46 +2140,181 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
     stem_matched_files: list[str] = []
 
     # Ensure files with rare exact phrase hits are seeded right after explicit files
-    for eph in exact_phrase_hits[:4]:
+    eph_seed_slice = exact_phrase_hits if card_mode == "v46b" else exact_phrase_hits[:4]
+    for eph in eph_seed_slice:
         ef = eph["id"].split("::", 1)[0]
         if ef not in seed_files:
             seed_files.append(ef)
+    for oid in sorted(observed_ids_set):
+        of = oid.split("::", 1)[0]
+        if of not in seed_files:
+            seed_files.append(of)
+
+    a_score_dict = (
+        dict(anchor_file_scores)
+        if card_mode == "legacy"
+        else clause_card_v46.build_anchor_score_map(anchor_file_scores)
+    )
 
     if not args.no_repo_graph:
         graph = repo_graph.build_or_load_repo_test_graph(repo)
         # Prioritize anchor-matched files ahead of broad alphabetical stem buckets
-        for _, af in anchor_file_scores[:6]:
+        top_af_cap = 30 if card_mode == "v46b" else 6
+        for _, af in anchor_file_scores[:top_af_cap]:
             if af not in seed_files:
                 seed_files.append(af)
         stem_map = graph.get("stem_to_files", {})
-        a_score_dict = dict(anchor_file_scores)
         for st in [s for s in prod_slice["prod_stems"] if s.lower() not in generic_stems] + [pa.lower() for pa in prod_slice["plugin_aliases"]]:
             ranked_stems = sorted(
                 [f for f in stem_map.get(st, []) if a_score_dict.get(f, 0) > 0 or len(stem_map.get(st, [])) <= 6],
                 key=lambda f: (-a_score_dict.get(f, 0), f),
             )
-            for mf in ranked_stems[:6]:
+            stem_slice = ranked_stems if card_mode == "v46b" else ranked_stems[:6]
+            for mf in stem_slice:
                 if mf not in stem_matched_files:
                     stem_matched_files.append(mf)
                 if mf not in seed_files:
                     seed_files.append(mf)
-        cross_file_bases = repo_graph.resolve_cross_file_inherited_tests(graph, seed_files[:12], anchors_low)
-        for cfb in cross_file_bases[:3]:
+        cfb_seed = seed_files if card_mode == "v46b" else seed_files[:12]
+        cross_file_bases = repo_graph.resolve_cross_file_inherited_tests(graph, cfb_seed, anchors_low)
+        for cfb in (cross_file_bases if card_mode == "v46b" else cross_file_bases[:3]):
             bf = cfb["base_file"]
             if bf not in seed_files:
                 seed_files.insert(0, bf)
         prio_calls = set(planned_calls) | {p.rsplit(".", 1)[-1] for p in planned_calls}
         interception_hazards = repo_graph.detect_interception_hazards(
-            graph, prod_slice, set(seed_files[:12]), priority_calls=prio_calls, anchors_low=anchors_low
+            graph,
+            prod_slice,
+            set(seed_files if card_mode == "v46b" else seed_files[:12]),
+            priority_calls=prio_calls,
+            anchors_low=anchors_low,
         )
     else:
-        for _, af in anchor_file_scores[:8]:
+        for _, af in anchor_file_scores[: (30 if card_mode == "v46b" else 8)]:
             if af not in seed_files:
                 seed_files.append(af)
 
+    eff_max_bytes = getattr(args, "max_bytes", None)
+    if eff_max_bytes is None or eff_max_bytes == DEFAULT_MAX_BYTES:
+        eff_max_bytes = 8192
+    cap = max(MIN_MAX_BYTES, min(eff_max_bytes, MAX_BYTES_CEILING))
+
+    if card_mode == "v46b":
+        clauses_norm = clause_card_v46.normalize_clauses(
+            anchor_doc,
+            prod_symbols,
+            raw_anchors,
+            literal_phrases,
+            getattr(args, "triggers", None),
+            getattr(args, "expected_terms", None),
+        )
+        # Layer 1: Complete target-call & anchor candidate file scan BEFORE any view truncation
+        target_needles: set[str] = set()
+        for s_rec in prod_slice.get("full_signatures") or []:
+            lf = str(s_rec.get("leaf") or "")
+            if len(lf) >= 3 and lf != "__init__":
+                target_needles.add(lf)
+            ow = str(s_rec.get("owner_class") or "").rsplit(".", 1)[-1]
+            if len(ow) >= 3:
+                target_needles.add(ow)
+        for cl_n in clauses_norm:
+            t_str = str(cl_n.get("target") or "")
+            if "::" in t_str:
+                t_str = t_str.split("::", 1)[1]
+            for part in t_str.split("."):
+                if len(part) >= 3 and part != "__init__":
+                    target_needles.add(part)
+
+        needle_df: Counter[str] = Counter()
+        if target_needles:
+            for _rel, txt_b, _tl in file_texts:
+                for nd in target_needles:
+                    if nd in txt_b:
+                        needle_df[nd] += 1
+
+        scan_files: list[str] = []
+        seen_scan: set[str] = set()
+
+        def _add_scan(rp: str) -> None:
+            if rp and rp not in seen_scan:
+                seen_scan.add(rp)
+                scan_files.append(rp)
+
+        for rp in seed_files:
+            _add_scan(rp)
+        for ih in interception_hazards:
+            _add_scan(ih["test_id"].split("::", 1)[0])
+
+        broad_hit_files: list[tuple[int, str]] = []
+        for rel_f, txt_f, _tl_f in file_texts:
+            if rel_f in seen_scan:
+                continue
+            hit_specific = any(nd in txt_f for nd in target_needles if 1 <= needle_df[nd] <= 60)
+            if hit_specific:
+                _add_scan(rel_f)
+            elif any(nd in txt_f for nd in target_needles if needle_df[nd] > 60) and a_score_dict.get(rel_f, 0) > 0:
+                broad_hit_files.append((a_score_dict.get(rel_f, 0), rel_f))
+        broad_hit_files.sort(key=lambda x: (-x[0], x[1]))
+        for _sc, rel_b in broad_hit_files[:60]:
+            _add_scan(rel_b)
+
+        full_file_profiles: list[dict[str, Any]] = []
+        for rel_s in scan_files:
+            fp_v46 = clause_card_v46.analyze_file_all_methods_v46(
+                repo, rel_s, prod_slice, anchors_low, primary_low
+            )
+            if fp_v46 is not None:
+                full_file_profiles.append(fp_v46)
+
+        clause_pool = clause_card_v46.build_clause_evidence_pool_v46(
+            clauses=clauses_norm,
+            full_file_profiles=full_file_profiles,
+            exact_phrase_hits=exact_phrase_hits,
+            cross_file_bases=cross_file_bases,
+            interception_hazards=interception_hazards,
+            marker_hits=marker_hits,
+            indirect_couplings=indirect_couplings,
+            observed_ids=observed_ids_set,
+            prod_slice=prod_slice,
+        )
+        peer_rels = clause_card_v46.detect_homologous_peer_modules(repo, prod_symbols)
+        full_card_b: dict[str, Any] = {
+            "schema": clause_card_v46.CLAUSE_CARD_SCHEMA_B,
+            "version": FV_VERSION,
+            "ok": True,
+            "card_mode": "v46b",
+            "stage1_route": anchor_doc.get("stage1_route", args.stage1_route or "UNKNOWN"),
+            "prod_ast_slice": {
+                "signatures": prod_slice["signatures"][:10],
+                "parameters": (prod_slice.get("parameters") or [])[:10],
+                "raised_exceptions": prod_slice["raised_exceptions"][:6],
+                "emitted_warnings": prod_slice["emitted_warnings"][:4],
+                "dotted_modules": prod_slice["dotted_modules"][:8],
+                "plugin_aliases": prod_slice["plugin_aliases"][:6],
+            },
+            "repo_gates": gates,
+            "clauses": clause_pool,
+            "cross_file_base_suites": cross_file_bases,
+            "interception_hazards": interception_hazards,
+            "stem_isomorphic_files": stem_matched_files,
+            "peer_module_relations": peer_rels,
+            "scanned_files_count": len(full_file_profiles),
+            "scanned_methods_count": sum(fp["total_tests"] for fp in full_file_profiles),
+            "saved_card_path": str(args.out_card) if args.out_card else None,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+        }
+        if args.out_card:
+            out_p = Path(args.out_card)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(full_card_b, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        view_b = clause_card_v46.render_paginated_v46b_card_view(full_card_b, cap)
+        _emit_simple(view_b, cap)
+        return 0
+
     file_profiles = []
+    use_v46_slice = prod_slice if card_mode == "v46a" else None
     for rel in seed_files[:8]:
-        prof = _profile_file_with_sibling_matrix(repo, rel, anchors_low, primary_low)
+        prof = _profile_file_with_sibling_matrix(repo, rel, anchors_low, primary_low, prod_slice=use_v46_slice)
         if prof is not None:
             file_profiles.append(prof)
 
@@ -2145,10 +2369,6 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(full_card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    eff_max_bytes = getattr(args, "max_bytes", None)
-    if eff_max_bytes is None or eff_max_bytes == DEFAULT_MAX_BYTES:
-        eff_max_bytes = 8192
-    cap = max(MIN_MAX_BYTES, min(eff_max_bytes, MAX_BYTES_CEILING))
     tiers = [(6, 8, 5, 5), (5, 7, 4, 4), (4, 6, 4, 4), (3, 5, 3, 3), (2, 3, 2, 2), (1, 2, 1, 1)]
     compact: dict[str, Any] = full_card
     for n_fp, n_sib, n_mk, n_hz in tiers:
@@ -2171,6 +2391,22 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             break
     _emit_simple(compact, cap)
     return 0
+
+
+def cmd_show_card(args: argparse.Namespace) -> int:
+    """Paginate `strong_candidates` or expand `weak_hits` from a saved `spec-card-v4.6-b` JSON."""
+    payload = clause_card_v46.query_saved_spec_card(
+        Path(args.card),
+        clause_id=args.clause,
+        cursor=args.cursor,
+        expand_weak=args.expand_weak,
+        offset=max(0, args.offset),
+        limit=max(1, min(args.limit, 30)),
+    )
+    payload["version"] = FV_VERSION
+    eff_max = getattr(args, "max_bytes", None) or 8192
+    _emit_simple(payload, max(MIN_MAX_BYTES, min(eff_max, MAX_BYTES_CEILING)))
+    return 0 if payload.get("ok") else 1
 
 
 def cmd_verify_assertions(args: argparse.Namespace) -> int:
@@ -2584,14 +2820,42 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
             if reason and reason not in by_path_reasons[final_p]:
                 by_path_reasons[final_p].append(reason)
 
+    spec_card: dict[str, Any] = {}
+    if args.spec_card and Path(args.spec_card).is_file():
+        try:
+            spec_card = json.loads(Path(args.spec_card).read_text(encoding="utf-8"))
+        except Exception:
+            spec_card = {}
+
+    clause_mode_arg = getattr(args, "clause_mode", None) or "auto"
+    is_v46b_clause_mode = (
+        clause_mode_arg == "v46b"
+        or (clause_mode_arg == "auto" and spec_card.get("schema") == clause_card_v46.CLAUSE_CARD_SCHEMA_B)
+    )
+
+    decisions_dir_val = getattr(args, "decisions_dir", None) or os.environ.get("SDD_FV_DECISIONS_DIR")
+    unrecorded_selected: list[str] = []
+    if not unresolved_invalid and decisions_dir_val:
+        unrecorded_selected = clause_card_v46.check_selected_recorded_in_decisions(Path(decisions_dir_val), seen_ids)
+
+    not_reviewed_clauses: list[dict[str, str]] = []
+    clause_inconsistencies: list[str] = []
     must_audit_uninspected: list[dict[str, str]] = []
-    if not seen_ids and not unresolved_invalid and not args.allow_empty_after_audit:
-        spec_card: dict[str, Any] = {}
-        if args.spec_card and Path(args.spec_card).is_file():
-            try:
-                spec_card = json.loads(Path(args.spec_card).read_text(encoding="utf-8"))
-            except Exception:
-                spec_card = {}
+
+    if is_v46b_clause_mode:
+        if not unresolved_invalid:
+            cr_override: dict[str, Any] | None = None
+            cr_arg = getattr(args, "clause_reviews_json", None)
+            if cr_arg:
+                try:
+                    cr_p = Path(cr_arg)
+                    cr_override = json.loads(cr_p.read_text(encoding="utf-8")) if cr_p.is_file() else json.loads(cr_arg)
+                except Exception as exc:
+                    clause_inconsistencies.append(f"CLAUSE_REVIEWS_JSON_INVALID: {exc}")
+            nr, inc = clause_card_v46.check_clause_review_completion(spec_card, raw_doc, cr_override, seen_ids)
+            not_reviewed_clauses.extend(nr)
+            clause_inconsistencies.extend(inc)
+    elif not seen_ids and not unresolved_invalid and not args.allow_empty_after_audit:
         high_prio = {
             "EXACT_LITERAL_OR_PHRASE_HIT",
             "MARKER_OR_VERSION_GUARD",
@@ -2637,6 +2901,9 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
 
     ok = (
         (len(unresolved_invalid) == 0)
+        and (len(unrecorded_selected) == 0)
+        and (len(not_reviewed_clauses) == 0)
+        and (len(clause_inconsistencies) == 0)
         and (len(must_audit_uninspected) == 0)
         and (mass_sweep_warning is None)
     )
@@ -2660,6 +2927,24 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
     if unresolved_invalid:
         status = "INVALID_TEST_IDENTITIES"
         fix_hint = "Fix or drop unresolved_invalid_ids before contract.py save."
+    elif unrecorded_selected:
+        status = "UNRECORDED_SELECTED_DECISIONS"
+        fix_hint = (
+            "Persist all selected candidates in candidate-decisions.json via "
+            "`python3 /run/detect-tools/decisions.py save-batch` (state='selected') before finalizing."
+        )
+    elif clause_inconsistencies:
+        status = "CLAUSE_REVIEW_INCONSISTENT"
+        fix_hint = "; ".join(clause_inconsistencies)
+    elif not_reviewed_clauses:
+        status = "UNREVIEWED_REQUIREMENT_CLAUSES"
+        missing_cids = ", ".join(c["clause"] for c in not_reviewed_clauses)
+        fix_hint = (
+            f"Requirement clauses still NOT_REVIEWED: [{missing_cids}]. "
+            "Merge into ONE targeted verification pass for those clauses (expand Trigger-aligned Base methods or run 1 targeted search if DISCOVERY_GAP), "
+            "then include `\"clause_reviews\": {\"C1\": \"SELECTED\" | \"NO_METHOD_EDIT\" | \"UNRESOLVED_AFTER_REVIEW\", ...}` in /tmp/draft.json "
+            "(never pad bogus candidates just to clear a clause; empty [] is valid once all clauses reach NO_METHOD_EDIT / UNRESOLVED_AFTER_REVIEW)."
+        )
     elif must_audit_uninspected:
         status = "EMPTY_DRAFT_CHECK_MUST_AUDIT_FIRST"
         fix_hint = (
@@ -2676,21 +2961,26 @@ def cmd_resolve_draft(args: argparse.Namespace) -> int:
             "(exclude unrelated sibling tests in those files), or pass --allow-mass-sweep ONLY if every single method has a verified direct AST breakage."
         )
 
-    _emit_simple(
-        {
-            "version": FV_VERSION,
-            "ok": ok,
-            "status": status,
-            "selected_count": len(seen_ids),
-            "auto_resolved": auto_resolved,
-            "unresolved_invalid_ids": unresolved_invalid,
-            "must_audit_before_empty": must_audit_uninspected,
-            "mass_sweep_warning": mass_sweep_warning,
-            "fix_hint": fix_hint,
-            "out_draft": str(args.out_draft) if (ok and args.out_draft) else None,
-        },
-        args.max_bytes,
-    )
+    resp_payload: dict[str, Any] = {
+        "version": FV_VERSION,
+        "ok": ok,
+        "status": status,
+        "selected_count": len(seen_ids),
+        "auto_resolved": auto_resolved,
+        "unresolved_invalid_ids": unresolved_invalid,
+        "must_audit_before_empty": must_audit_uninspected,
+        "mass_sweep_warning": mass_sweep_warning,
+        "fix_hint": fix_hint,
+        "out_draft": str(args.out_draft) if (ok and args.out_draft) else None,
+    }
+    if unrecorded_selected:
+        resp_payload["unrecorded_selected_ids"] = unrecorded_selected
+    if is_v46b_clause_mode:
+        resp_payload["not_reviewed_clauses"] = not_reviewed_clauses
+        if clause_inconsistencies:
+            resp_payload["clause_inconsistencies"] = clause_inconsistencies
+
+    _emit_simple(resp_payload, args.max_bytes)
     return 0 if ok else 2
 
 
@@ -2758,8 +3048,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_csc.add_argument("--literal-phrases", default="", help="Optional |- or ,-separated exact case-sensitive literal phrases/messages to scan across tests")
     p_csc.add_argument("--paths", default=None, help="Optional comma-separated candidate test paths or globs")
     p_csc.add_argument("--stage1-route", default=None)
+    p_csc.add_argument("--card-mode", choices=("legacy", "v46a", "v46b"), default=None, help="Card schema mode (legacy, v46a, or v46b)")
+    p_csc.add_argument("--clauses-json", default=None, help="Optional JSON file or inline JSON defining clauses [{clause, target, triggers, expected_terms}]")
+    p_csc.add_argument("--triggers", default="", help="Optional comma-separated trigger condition keywords")
+    p_csc.add_argument("--expected-terms", default="", help="Optional comma-separated expected outcome keywords")
+    p_csc.add_argument("--observed-ids", default="", help="Optional comma-separated path::symbol test IDs discovered during independent search")
     p_csc.add_argument("--out-card", default="/tmp/compiled_spec_card.json")
     p_csc.add_argument("--no-repo-graph", action="store_true", help="Ablation flag disabling 3-layer cross-file RepoTestGraph")
+
+    p_sc = sub.add_parser("show-card", parents=[common])
+    p_sc.add_argument("--card", default="/tmp/compiled_spec_card.json")
+    p_sc.add_argument("--clause", default=None)
+    p_sc.add_argument("--cursor", default=None, help="Pagination cursor e.g. C1:offset=6")
+    p_sc.add_argument("--expand-weak", default=None, help="Weak category name e.g. name_or_lexical_only, marker_only, indirect_coupling_only")
+    p_sc.add_argument("--offset", type=int, default=0)
+    p_sc.add_argument("--limit", type=int, default=10)
 
     p_va = sub.add_parser("verify-assertions", parents=[common])
     p_va.add_argument("--repository", required=True)
@@ -2785,6 +3088,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--in-draft", required=True, help="Input contract.py-format draft JSON")
     p_rd.add_argument("--out-draft", default="/tmp/resolved_draft.json", help="Validated & MRO-resolved draft JSON")
     p_rd.add_argument("--spec-card", default="/tmp/compiled_spec_card.json")
+    p_rd.add_argument("--clause-mode", choices=("auto", "legacy", "v46b"), default="auto")
+    p_rd.add_argument("--clause-reviews-json", default=None, help="Optional JSON file or inline JSON mapping clause IDs to review terminal states")
+    p_rd.add_argument("--decisions-dir", default=None, help="Optional planning directory containing .detect-progress/candidate-decisions.json")
     p_rd.add_argument("--allow-empty-after-audit", action="store_true")
     p_rd.add_argument("--allow-mass-sweep", action="store_true")
 
@@ -2806,6 +3112,7 @@ def main() -> int:
         "z3-verify": cmd_z3_verify,
         "repo-constraints": cmd_repo_constraints,
         "compile-spec-card": cmd_compile_spec_card,
+        "show-card": cmd_show_card,
         "verify-assertions": cmd_verify_assertions,
         "audit-draft": cmd_audit_draft,
         "resolve-draft": cmd_resolve_draft,

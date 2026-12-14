@@ -123,7 +123,7 @@ def build_or_load_repo_test_graph(repo_root: Path, *, use_cache: bool = True) ->
     """Build or load cached 3-layer static test dependency graph under /tmp."""
     repo_root = repo_root.resolve()
     test_files = _iter_repo_test_files(repo_root)
-    fp_seed = f"v4-graph::{repo_root}::{len(test_files)}::{test_files[:5]}::{test_files[-5:]}"
+    fp_seed = f"v46-graph::{repo_root}::{len(test_files)}::{test_files[:5]}::{test_files[-5:]}"
     cache_key = hashlib.sha256(fp_seed.encode("utf-8")).hexdigest()[:16]
     cache_path = Path(tempfile.gettempdir()) / f"fv-repo-graph-{cache_key}.json"
     if use_cache and cache_path.is_file():
@@ -337,7 +337,7 @@ def build_or_load_repo_test_graph(repo_root: Path, *, use_cache: bool = True) ->
         "fixtures": dict(fixtures),
         "fixture_consumers": dict(fixture_consumers),
         "interceptions": interceptions,
-        "stem_to_files": {k: sorted(set(v))[:20] for k, v in stem_to_files.items()},
+        "stem_to_files": {k: sorted(set(v)) for k, v in stem_to_files.items()},
         "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
     }
     if use_cache:
@@ -471,6 +471,8 @@ def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[s
     warnings, external calls, dotted module paths, and plugin identifiers."""
     repo_root = repo_root.resolve()
     parameters: list[dict[str, Any]] = []
+    full_signatures: list[dict[str, Any]] = []
+    leaf_def_owners: dict[str, set[str]] = defaultdict(set)
     raised_exceptions: list[dict[str, Any]] = []
     emitted_warnings: list[dict[str, Any]] = []
     called_leaf_symbols: set[str] = set()
@@ -533,6 +535,7 @@ def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[s
                     q = ".".join((*scope, node.name))
                     defs_by_qual[q] = node
                     defs_by_leaf[node.name].append(node)
+                    leaf_def_owners[node.name].add(f"{rel_path}::{q}")
 
         index_prod(tree.body)
 
@@ -544,12 +547,12 @@ def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[s
                 # Match class prefix (all methods of ClassName) or leaf function name
                 cls_matches = [(q, n) for q, n in defs_by_qual.items() if q.startswith(sym_spec + ".")]
                 if cls_matches:
-                    target_nodes.extend(cls_matches[:12])
+                    target_nodes.extend(cls_matches)
                 elif sym_spec.split(".")[-1] in defs_by_leaf:
-                    for n in defs_by_leaf[sym_spec.split(".")[-1]][:4]:
+                    for n in defs_by_leaf[sym_spec.split(".")[-1]]:
                         target_nodes.append((n.name, n))
         else:
-            target_nodes.extend(list(defs_by_qual.items())[:15])
+            target_nodes.extend(list(defs_by_qual.items()))
 
         # Expand 1-hop intra-file helper calls so delegated raises/syscalls/warnings are captured
         expanded_nodes: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = list(target_nodes)
@@ -563,26 +566,60 @@ def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[s
                             seen_nodes.add(id(helper_node))
                             expanded_nodes.append((helper_node.name, helper_node))
 
-        # Extract signatures from primary target_nodes
-        for q, fn_node in target_nodes[:6]:
+        # Extract complete signatures from all target_nodes (posonly, pos_or_kw, *vararg, kwonly, **kwarg)
+        for q, fn_node in target_nodes:
+            dec_leaves = {
+                _dotted_expr(d.func if isinstance(d, ast.Call) else d).rsplit(".", 1)[-1]
+                for d in fn_node.decorator_list
+            }
+            is_staticmethod = "staticmethod" in dec_leaves
+            is_classmethod = "classmethod" in dec_leaves
+            in_class_scope = "." in q
+            has_bound_receiver = in_class_scope and not is_staticmethod
+
+            n_posonly = len(fn_node.args.posonlyargs)
             pos_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
             n_def = len(fn_node.args.defaults)
             def_offset = len(pos_args) - n_def
-            sig_params = []
+            sig_params: list[dict[str, Any]] = []
             for idx, arg in enumerate(pos_args):
-                if arg.arg in {"self", "cls"}:
+                if idx == 0 and has_bound_receiver:
                     continue
+                kind = "posonly" if idx < n_posonly else "pos_or_kw"
+                p_entry: dict[str, Any] = {"name": arg.arg, "kind": kind}
                 if idx >= def_offset:
                     d_node = fn_node.args.defaults[idx - def_offset]
-                    sig_params.append({"name": arg.arg, "default": ast.unparse(d_node)[:40]})
-                else:
-                    sig_params.append({"name": arg.arg})
+                    p_entry["default"] = ast.unparse(d_node)[:60]
+                sig_params.append(p_entry)
             for kw_arg, kw_def in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
+                p_entry = {"name": kw_arg.arg, "kind": "kwonly"}
                 if kw_def is not None:
-                    sig_params.append({"name": kw_arg.arg, "default": ast.unparse(kw_def)[:40]})
-                else:
-                    sig_params.append({"name": kw_arg.arg})
-            parameters.append({"symbol": f"{rel_path}::{q}", "params": sig_params[:12]})
+                    p_entry["default"] = ast.unparse(kw_def)[:60]
+                sig_params.append(p_entry)
+            vararg_name = fn_node.args.vararg.arg if fn_node.args.vararg is not None else None
+            kwarg_name = fn_node.args.kwarg.arg if fn_node.args.kwarg is not None else None
+            sig_rec = {
+                "symbol": f"{rel_path}::{q}",
+                "qualname": q,
+                "leaf": q.rsplit(".", 1)[-1],
+                "owner_class": q.rsplit(".", 1)[0] if in_class_scope else None,
+                "is_method": in_class_scope,
+                "is_staticmethod": is_staticmethod,
+                "is_classmethod": is_classmethod,
+                "params": sig_params,
+                "vararg": vararg_name,
+                "kwarg": kwarg_name,
+            }
+            full_signatures.append(sig_rec)
+            parameters.append({
+                "symbol": f"{rel_path}::{q}",
+                "params": [
+                    ({k: v for k, v in p.items() if k in ("name", "default")})
+                    for p in sig_params
+                ],
+                "vararg": vararg_name,
+                "kwarg": kwarg_name,
+            })
 
         # Extract raises, warnings, and external calls across primary + 1-hop helpers
         for _q, fn_node in expanded_nodes:
@@ -639,7 +676,9 @@ def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[s
         "prod_stems": sorted(prod_stems),
         "dotted_modules": sorted(dotted_modules),
         "plugin_aliases": sorted(plugin_aliases),
-        "signatures": parameters[:8],
+        "signatures": parameters[:16],
+        "full_signatures": full_signatures,
+        "leaf_def_owners": {k: sorted(v) for k, v in leaf_def_owners.items()},
         "raised_exceptions": raised_exceptions[:12],
         "emitted_warnings": emitted_warnings[:8],
         "called_leaf_symbols": sorted(called_leaf_symbols),
