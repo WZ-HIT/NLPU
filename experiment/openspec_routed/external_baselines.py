@@ -1293,7 +1293,38 @@ def evaluate_blind93_pair(
     v42_blind_root: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate `ID-Test (48) + OOD-Test (45) = Combined-93` and run paired permutation tests vs `v4.2`."""
-    from .v41_detect_suite import _load_per_task_rows_f1_f2, _summarize_f1_f2
+    from .v41_detect_suite import _f2, _load_per_task_rows_f1_f2
+
+    def _summarize_f1_f2(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        n = len(rows)
+        if n == 0:
+            return {"total_tasks": 0}
+        tp = sum(r["tp"] for r in rows)
+        fp = sum(r["fp"] for r in rows)
+        fn = sum(r["fn"] for r in rows)
+        mp = tp / (tp + fp) if (tp + fp) else 0.0
+        mr = tp / (tp + fn) if (tp + fn) else 0.0
+        mf1 = (2 * mp * mr / (mp + mr)) if (mp + mr) else 0.0
+        mf2 = _f2(mp, mr)
+        emp = sum(1 for r in rows if r["empty_prediction"])
+        perf = sum(1 for r in rows if abs(r["f1"] - 1.0) < 1e-9)
+        return {
+            "total_tasks": n,
+            "macro_precision": round(sum(r["precision"] for r in rows) / n, 4),
+            "macro_recall": round(sum(r["recall"] for r in rows) / n, 4),
+            "macro_f1": round(sum(r["f1"] for r in rows) / n, 4),
+            "macro_f2": round(sum(r["f2"] for r in rows) / n, 4),
+            "micro_precision": round(mp, 4),
+            "micro_recall": round(mr, 4),
+            "micro_f1": round(mf1, 4),
+            "micro_f2": round(mf2, 4),
+            "empty_prediction_count": emp,
+            "empty_prediction_rate": round(emp / n, 4),
+            "perfect_f1_count": perf,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+        }
 
     labels_doc = read_json(data_root / "host-only/HOST-ten-repo-labels.json")
     host_labels = labels_doc.get("labels", labels_doc)
