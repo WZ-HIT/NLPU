@@ -487,6 +487,11 @@ def analyze_file_all_methods_v46(
     src_lines = src.splitlines()
     file_imports = extract_file_imports(tree, rel_path)
     full_sigs: list[dict[str, Any]] = prod_slice.get("full_signatures") or []
+    sigs_by_call_leaf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for s_rec in full_sigs:
+        sigs_by_call_leaf[s_rec["leaf"]].append(s_rec)
+        if s_rec["leaf"] == "__init__" and s_rec.get("owner_class"):
+            sigs_by_call_leaf[s_rec["owner_class"].split(".")[-1]].append(s_rec)
     prim_terms = [p for p in (primary_low or anchors_low) if len(p) >= 3]
 
     methods: list[dict[str, Any]] = []
@@ -534,7 +539,7 @@ def analyze_file_all_methods_v46(
                             if not (kws & {"spec", "spec_set", "autospec"}):
                                 unconstrained_mock = True
 
-                        for sig_rec in full_sigs:
+                        for sig_rec in sigs_by_call_leaf.get(fn_s, ()):
                             res_state, bind_info = _resolve_call_against_signature(
                                 sub, sig_rec, file_imports, local_prov, prod_slice
                             )
@@ -645,8 +650,12 @@ def build_clause_evidence_pool_v46(
     indirect_couplings: list[dict[str, Any]],
     observed_ids: set[str],
     prod_slice: dict[str, Any],
+    a_score_dict: dict[str, int] | None = None,
+    priority_files: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build complete, un-truncated 4D Target-Trigger-Expected evidence & 2-type gap analysis per clause."""
+    file_scores = a_score_dict or {}
+    prio_set = priority_files or set()
     phrase_by_id = {e["id"]: e for e in exact_phrase_hits}
     hazard_by_id = {h["test_id"]: h for h in interception_hazards}
     marker_by_id = {m["id"]: m for m in marker_hits}
@@ -790,11 +799,17 @@ def build_clause_evidence_pool_v46(
                         weak_buckets["name_or_lexical_only"].append({"id": mid, "lines": m["lines"], "caller_role": m["caller_role"]})
                     continue
 
+                file_rel = fp["path"]
                 rank_tuple = (
                     int(is_obs),
+                    int(eph is not None and eph.get("min_repo_df", 99) <= 8),
+                    int(haz is not None),
                     {"RESOLVED": 4, "AMBIGUOUS": 3, "UNRESOLVED": 2, "CONSTRUCTOR_OR_OWNER_ONLY": 1}.get(t_align, 0),
+                    int(m["sym_name_hits"] > 0),
+                    int(file_rel in prio_set),
                     {"FULL": 4, "PARTIAL": 3, "UNKNOWN": 2, "NONE": 1}.get(tr_align, 0),
-                    int(eph is not None or haz is not None),
+                    int(eph is not None),
+                    file_scores.get(file_rel, 0),
                     int(m["is_parametrized"]),
                     m["sym_name_hits"],
                     m["anchor_hits"],
@@ -850,7 +865,7 @@ def build_clause_evidence_pool_v46(
                         "existing_assertions": [],
                         "candidate_gaps": ["INSPECT_BASE_METHOD_BODY_FOR_MODE_A_OR_MODE_B"],
                         "inherited_by_child": cfb["child_class"],
-                        "_rank": (0, 3, 2, 1, 0, 1, 1),
+                        "_rank": (0, 0, 0, 3, 1, 1, 2, 0, 10, 0, 1, 1),
                     })
 
         strong_candidates.sort(key=lambda r: tuple(-x for x in r["_rank"]) + (r["id"],))

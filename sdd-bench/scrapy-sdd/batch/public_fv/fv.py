@@ -2276,6 +2276,8 @@ def cmd_compile_spec_card(args: argparse.Namespace) -> int:
             indirect_couplings=indirect_couplings,
             observed_ids=observed_ids_set,
             prod_slice=prod_slice,
+            a_score_dict=a_score_dict,
+            priority_files=(explicit_set | set(stem_matched_files)),
         )
         peer_rels = clause_card_v46.detect_homologous_peer_modules(repo, prod_symbols)
         full_card_b: dict[str, Any] = {
