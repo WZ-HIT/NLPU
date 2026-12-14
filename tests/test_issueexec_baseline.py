@@ -19,6 +19,7 @@ from experiment.openspec_routed.issueexec_baseline import (
     DEFAULT_ISSUEEXEC_PYTHON,
     DEFAULT_ISSUEEXEC_ROOT,
     BaseCommitScopedDomainKnowledgeCollector,
+    _decode_responses_body_or_sse_lines,
     _load_issueexec_modules,
     build_static_ast_covered_entities,
     extract_static_testcase_inventory,
@@ -214,6 +215,15 @@ class TestIssueExecBaseline(unittest.TestCase):
             ],
         }
         self.assertEqual(parse_responses_api_output_text(sample_resp), "```\ntests/test_a.py::test_x\n```")
+        sse_stream = [
+            b'event: response.created\n',
+            b'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n',
+            b'\n',
+            (f'data: {json.dumps({"type": "response.completed", "response": sample_resp})}\n').encode("utf-8"),
+            b'data: [DONE]\n',
+        ]
+        decoded_sse = _decode_responses_body_or_sse_lines(sse_stream)
+        self.assertEqual(parse_responses_api_output_text(decoded_sse), "```\ntests/test_a.py::test_x\n```")
         # Regression test: `status: "incomplete"` MUST fail closed and NEVER return `""`!
         with self.assertRaises(ValueError):
             parse_responses_api_output_text({

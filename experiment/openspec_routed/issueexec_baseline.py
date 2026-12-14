@@ -896,16 +896,43 @@ def parse_responses_api_output_text(response_doc: dict[str, Any]) -> str:
     return "".join(chunks)
 
 
+def _decode_responses_body_or_sse_lines(lines_iter: Any) -> dict[str, Any]:
+    """Decode either an SSE (`text/event-stream`) `/responses` stream or a plain JSON `/responses` body."""
+    raw_lines: list[str] = []
+    terminal_response: dict[str, Any] | None = None
+    for raw in lines_iter:
+        line = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        raw_lines.append(line)
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        data_str = stripped[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        evt = json.loads(data_str)
+        evt_type = evt.get("type", "")
+        if evt_type in ("response.completed", "response.incomplete", "response.failed") and isinstance(evt.get("response"), dict):
+            terminal_response = evt["response"]
+        elif evt_type == "error":
+            raise ValueError(f"RESPONSES_SSE_ERROR: {evt}")
+    if terminal_response is not None:
+        return terminal_response
+    joined = "".join(raw_lines).strip()
+    if joined.startswith("{"):
+        return json.loads(joined)
+    raise ValueError(f"RESPONSES_SSE_MISSING_TERMINAL_EVENT: tail={raw_lines[-5:]!r}")
+
+
 def call_responses_api(
     *,
     spec: ModelProfileSpec,
     api_key: str,
     prompt_text: str,
     max_output_tokens: int = 65536,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 120,
     max_retries: int = 8,
 ) -> dict[str, Any]:
-    """Send one POST request to `{spec.base_url}/responses` with high reasoning effort and full token telemetry."""
+    """Send one SSE-streamed POST request to `{spec.base_url}/responses` with high reasoning effort and full token telemetry."""
     endpoint = f"{spec.base_url.rstrip('/')}/responses"
     eff_max_out = max_output_tokens
     last_err: Exception | None = None
@@ -918,7 +945,7 @@ def call_responses_api(
             "input": prompt_text,
             "store": False,
             "tools": [],
-            "stream": False,
+            "stream": True,
         }
         body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(
@@ -927,14 +954,14 @@ def call_responses_api(
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "sdd-bench-issueexec-stage1/1.0",
+                "Accept": "text/event-stream, application/json",
+                "User-Agent": "sdd-bench-issueexec-stage1/1.1",
             },
             method="POST",
         )
         try:
-            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout_seconds) as resp:
-                raw_bytes = resp.read()
-            doc = json.loads(raw_bytes.decode("utf-8"))
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=min(timeout_seconds, 120)) as resp:
+                doc = _decode_responses_body_or_sse_lines(resp)
             text = parse_responses_api_output_text(doc)
             usage = doc.get("usage") or {}
             in_tok = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
