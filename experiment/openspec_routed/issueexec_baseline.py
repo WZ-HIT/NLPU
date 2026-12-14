@@ -873,6 +873,18 @@ class BaseCommitScopedDomainKnowledgeCollector:
         return out_records
 
 
+def sanitize_issueexec_parsed_lines(raw_output: str, parsed_lines: list[str]) -> list[str]:
+    """Ensure an empty fenced code block (` ```\\n``` `) yields `[]` instead of `['```']` in IssueExec."""
+    blocks = re.findall(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", raw_output or "", flags=re.DOTALL)
+    if blocks and all(not b.strip() for b in blocks):
+        return []
+    return [
+        ln.strip()
+        for ln in (parsed_lines or [])
+        if isinstance(ln, str) and ln.strip() and not ln.strip().startswith("```")
+    ]
+
+
 def parse_responses_api_output_text(response_doc: dict[str, Any]) -> str:
     """Extract assistant `output_text` from a COMPLETED OpenAI-compatible `/responses` payload."""
     status = response_doc.get("status")
@@ -1398,6 +1410,7 @@ from experiment.openspec_routed.issueexec_baseline import (
     _install_issueexec_runtime_shims,
     _patch_issueexec_offline_tokenizer,
     call_responses_api,
+    sanitize_issueexec_parsed_lines,
 )
 from experiment.openspec_routed.model_profiles import resolve_model_profile
 _install_issueexec_runtime_shims(Path(issueexec_root))
@@ -1464,6 +1477,12 @@ retriever = ie_localizer.RelatedTestRetriever(
 )
 if cfg["prompt_mode"] == "update_necessity":
     retriever.obtain_relevant_tests_prompt = UPDATE_NECESSITY_TESTS_PROMPT
+
+_orig_parse_lines = retriever._parse_model_return_lines
+retriever._parse_model_return_lines = lambda raw_out: sanitize_issueexec_parsed_lines(
+    raw_out,
+    _orig_parse_lines(raw_out),
+)
 
 found_tests, metadata, traj = retriever.localize(top_n=int(cfg["top_n"]), mock=False)
 # Filter empty lines gracefully when model outputs an empty ```\n``` code block
@@ -1579,30 +1598,38 @@ def run_authorized_issueexec_targets(
             "log_file": str(log_file),
             "result_file": str(result_file),
         }
-        proc = subprocess.run(
-            [
-                str(DEFAULT_ISSUEEXEC_PYTHON),
-                "-c",
-                _WORKER_RUNNER_CODE,
-                str(nlpu_root),
-                str(issueexec_root),
-                json.dumps(worker_cfg),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=1200,
-        )
-        (out_dir / "worker.stderr.log").write_text(proc.stderr, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [
+                    str(DEFAULT_ISSUEEXEC_PYTHON),
+                    "-c",
+                    _WORKER_RUNNER_CODE,
+                    str(nlpu_root),
+                    str(issueexec_root),
+                    json.dumps(worker_cfg),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1200,
+            )
+            proc_rc = proc.returncode
+            proc_stdout = proc.stdout or ""
+            proc_stderr = proc.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            proc_rc = 124
+            proc_stdout = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+            proc_stderr = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")) + "\nSUBPROCESS_TIMEOUT_1200S\n"
+        (out_dir / "worker.stderr.log").write_text(proc_stderr, encoding="utf-8")
 
         draft_path = plan_dir / "detection-draft.json"
         published_ok = False
         err_msg: str | None = None
 
-        if _api_refusal(proc.stderr + "\n" + proc.stdout, spec.profile_name):
+        if _api_refusal(proc_stderr + "\n" + proc_stdout, spec.profile_name):
             abort_event.set()
             state = "REFUSED_API_BALANCE_OR_KEY"
-            err_msg = proc.stderr[-500:]
-        elif proc.returncode == 0 and result_file.is_file():
+            err_msg = proc_stderr[-500:]
+        elif proc_rc == 0 and result_file.is_file():
             payload = read_json(result_file)
             selected_ids = payload.get("selected_tests") or []
             draft_doc = testcases_to_detection_draft(selected_ids, reason="issueexec stage1 prediction")
@@ -1627,14 +1654,14 @@ def run_authorized_issueexec_targets(
                 err_msg = f"CONTRACT_INVALID: {v_chk['errors'][:3]}"
         else:
             state = "FAILED"
-            err_msg = (proc.stderr or proc.stdout)[-500:]
+            err_msg = (proc_stderr or proc_stdout)[-500:]
 
         detail = {
             "finished_at": now_utc(),
             "baseline_method": "issueexec-stage1",
             "model_profile": spec.profile_name,
             "model_slug": spec.model_slug,
-            "returncode": proc.returncode,
+            "returncode": proc_rc,
             "published_ok": published_ok,
             "error": err_msg,
             "draft_sha256": sha256_file(draft_path) if draft_path.is_file() else None,
@@ -1655,7 +1682,7 @@ def run_authorized_issueexec_targets(
                 "last_finished_task": tid,
                 "last_state": state,
             })
-        print(f"[{state}] issueexec-stage1 | {tid} (rc={proc.returncode})", flush=True)
+        print(f"[{state}] issueexec-stage1 | {tid} (rc={proc_rc})", flush=True)
         return tid, state
 
     with ThreadPoolExecutor(max_workers=max_parallel) as pool:

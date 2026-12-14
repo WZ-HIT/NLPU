@@ -24,6 +24,7 @@ from experiment.openspec_routed.issueexec_baseline import (
     build_static_ast_covered_entities,
     extract_static_testcase_inventory,
     parse_responses_api_output_text,
+    sanitize_issueexec_parsed_lines,
 )
 
 
@@ -224,6 +225,11 @@ class TestIssueExecBaseline(unittest.TestCase):
         ]
         decoded_sse = _decode_responses_body_or_sse_lines(sse_stream)
         self.assertEqual(parse_responses_api_output_text(decoded_sse), "```\ntests/test_a.py::test_x\n```")
+        self.assertEqual(sanitize_issueexec_parsed_lines("```\n```", ["```"]), [])
+        self.assertEqual(
+            sanitize_issueexec_parsed_lines("```\ntests/test_a.py::test_x\n```", ["tests/test_a.py::test_x"]),
+            ["tests/test_a.py::test_x"],
+        )
         # Regression test: `status: "incomplete"` MUST fail closed and NEVER return `""`!
         with self.assertRaises(ValueError):
             parse_responses_api_output_text({
