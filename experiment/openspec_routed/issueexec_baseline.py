@@ -903,7 +903,7 @@ def call_responses_api(
     prompt_text: str,
     max_output_tokens: int = 65536,
     timeout_seconds: int = 600,
-    max_retries: int = 4,
+    max_retries: int = 8,
 ) -> dict[str, Any]:
     """Send one POST request to `{spec.base_url}/responses` with high reasoning effort and full token telemetry."""
     endpoint = f"{spec.base_url.rstrip('/')}/responses"
@@ -967,11 +967,14 @@ def call_responses_api(
                 raise RuntimeError(f"API_HTTP_{exc.code}: {err_body[:1000]}") from exc
             last_err = RuntimeError(f"API_HTTP_{exc.code}: {err_body[:600]}")
             if attempt < max_retries:
-                time.sleep(min(20, 3 * attempt))
+                if exc.code == 429:
+                    time.sleep(min(75.0, 6.0 * (1.8 ** (attempt - 1))) + (attempt * 1.3))
+                else:
+                    time.sleep(min(30.0, 4.0 * attempt))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_err = exc
             if attempt < max_retries:
-                time.sleep(min(20, 3 * attempt))
+                time.sleep(min(30.0, 4.0 * attempt))
 
     raise RuntimeError(f"Responses API failed after {max_retries} attempts: {last_err}")
 
@@ -1500,7 +1503,7 @@ def run_authorized_issueexec_targets(
         db.execute("CREATE TABLE IF NOT EXISTS runs (task_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL)")
         completed = {
             tid for (tid, st) in db.execute("SELECT task_id, state FROM runs")
-            if st in ("DETECT_SEALED", "FAILED")
+            if st == "DETECT_SEALED"
         }
 
     pending = [t for t in plan["targets"] if t["task_id"] not in completed]
