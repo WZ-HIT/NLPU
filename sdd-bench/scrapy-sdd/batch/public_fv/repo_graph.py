@@ -556,7 +556,12 @@ def slice_production_anchors(repo_root: Path, prod_anchors: list[str]) -> dict[s
                     for n in defs_by_leaf[sym_spec.split(".")[-1]]:
                         target_nodes.append((n.name, n))
         else:
-            target_nodes.extend(list(defs_by_qual.items()))
+            # Bare file path without ::symbol -> skip generic Python dunders (except __init__) to prevent 5,000-method noise
+            for q, n in defs_by_qual.items():
+                leaf_n = q.rsplit(".", 1)[-1]
+                if leaf_n.startswith("__") and leaf_n.endswith("__") and leaf_n != "__init__":
+                    continue
+                target_nodes.append((q, n))
 
         # Expand 1-hop intra-file helper calls so delegated raises/syscalls/warnings are captured
         expanded_nodes: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = list(target_nodes)

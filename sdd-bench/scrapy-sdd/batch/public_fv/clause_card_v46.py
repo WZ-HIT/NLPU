@@ -690,13 +690,20 @@ def build_clause_evidence_pool_v46(
                 is_obs = mid in observed_ids
                 src_low = m["_src_low"]
 
-                # 1. Target alignment
+                # 1. Target alignment (strictly scoped to THIS clause's target `tgt`; zero cross-clause fallback!)
+                tgt_is_file_only = bool(tgt and "::" not in tgt and tgt.endswith(".py"))
                 matching_cs = [
                     cs for cs in m["target_callsites"]
-                    if (not tgt or tgt in cs["target_symbol"] or cs["target_symbol"].lower().endswith("." + tgt_leaf) or cs["target_symbol"].lower().endswith("::" + tgt_leaf))
+                    if (
+                        not tgt
+                        or (tgt_is_file_only and cs["target_symbol"].startswith(tgt + "::"))
+                        or (not tgt_is_file_only and (
+                            tgt in cs["target_symbol"]
+                            or cs["target_symbol"].lower().endswith("." + tgt_leaf)
+                            or cs["target_symbol"].lower().endswith("::" + tgt_leaf)
+                        ))
+                    )
                 ]
-                if not matching_cs and m["target_callsites"]:
-                    matching_cs = m["target_callsites"]
 
                 if any(cs["target_resolution"] == "RESOLVED" for cs in matching_cs):
                     t_align = "RESOLVED"
@@ -800,16 +807,19 @@ def build_clause_evidence_pool_v46(
                     continue
 
                 file_rel = fp["path"]
+                f_score = file_scores.get(file_rel, 0)
                 rank_tuple = (
                     int(is_obs),
                     int(eph is not None and eph.get("min_repo_df", 99) <= 8),
                     int(haz is not None),
+                    int(t_align == "RESOLVED"),
+                    int(file_rel in prio_set and f_score > 0),
+                    f_score // 10,
                     {"RESOLVED": 4, "AMBIGUOUS": 3, "UNRESOLVED": 2, "CONSTRUCTOR_OR_OWNER_ONLY": 1}.get(t_align, 0),
                     int(m["sym_name_hits"] > 0),
-                    int(file_rel in prio_set),
                     {"FULL": 4, "PARTIAL": 3, "UNKNOWN": 2, "NONE": 1}.get(tr_align, 0),
                     int(eph is not None),
-                    file_scores.get(file_rel, 0),
+                    f_score,
                     int(m["is_parametrized"]),
                     m["sym_name_hits"],
                     m["anchor_hits"],
@@ -865,12 +875,13 @@ def build_clause_evidence_pool_v46(
                         "existing_assertions": [],
                         "candidate_gaps": ["INSPECT_BASE_METHOD_BODY_FOR_MODE_A_OR_MODE_B"],
                         "inherited_by_child": cfb["child_class"],
-                        "_rank": (0, 0, 0, 3, 1, 1, 2, 0, 10, 0, 1, 1),
+                        "_rank": (0, 0, 0, 0, 1, 2, 3, 1, 2, 0, 20, 0, 1, 1),
                     })
 
         strong_candidates.sort(key=lambda r: tuple(-x for x in r["_rank"]) + (r["id"],))
         for r in strong_candidates:
             r.pop("_rank", None)
+        strong_candidates = _diversify_by_file_preserve_top(strong_candidates)
 
         # 2-Type Clause Gap Classification (Discovery Gap vs Mode-B Expansion Gap)
         exec_owners = [
@@ -1001,24 +1012,84 @@ def detect_homologous_peer_modules(repo: Path, prod_symbols: list[str]) -> dict[
     }
 
 
+def _compact_page1_candidate(c: dict[str, Any]) -> dict[str, Any]:
+    """Compact Page-1 summary (~190 B vs ~600 B) preserving all 4D alignment signals while maximizing Page-1 recall;
+    full per-param & provenance details remain in `/tmp/compiled_spec_card.json` via `fv.py show-card`."""
+    ab = c.get("argument_binding") or {}
+    ab_compact: dict[str, Any] = {"mode": ab.get("mode", "UNKNOWN")}
+    if ab.get("params"):
+        ab_compact["params"] = dict(list(ab["params"].items())[:4])
+    out: dict[str, Any] = {
+        "id": c["id"],
+        "lines": c["lines"],
+        "caller_role": c["caller_role"],
+        "target_alignment": c["target_alignment"],
+        "argument_binding": ab_compact,
+        "trigger_alignment": c["trigger_alignment"],
+        "expected_alignment": c["expected_alignment"],
+    }
+    if c.get("existing_assertions"):
+        out["existing_assertions"] = [a[:48] for a in c["existing_assertions"][:2]]
+    if c.get("candidate_gaps"):
+        out["candidate_gaps"] = c["candidate_gaps"][:2]
+    if c.get("exact_phrase_match"):
+        out["exact_phrase_match"] = c["exact_phrase_match"][:2]
+    if c.get("interception_hazard"):
+        out["interception_hazard"] = c["interception_hazard"]
+    if c.get("observed_by_agent"):
+        out["observed_by_agent"] = True
+    return out
+
+
+def _diversify_by_file_preserve_top(cands: list[dict[str, Any]], per_file_pass1: int = 2) -> list[dict[str, Any]]:
+    """Keep top-2 methods per test file in pass 1 before showing 3rd+ siblings from the same file,
+    preventing a single large test file from monopolizing Page 1."""
+    pass1: list[dict[str, Any]] = []
+    pass2: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
+    for c in cands:
+        f_rel = c["id"].split("::", 1)[0]
+        counts[f_rel] += 1
+        if counts[f_rel] <= per_file_pass1:
+            pass1.append(c)
+        else:
+            pass2.append(c)
+    return pass1 + pass2
+
+
 def render_paginated_v46b_card_view(full_card: dict[str, Any], max_bytes: int) -> dict[str, Any]:
-    """Layer-3 budgeted view: preserves every clause, paginates `strong_candidates` with
-    explicit `total / shown / truncated / next_cursor` so zero candidates are silently lost."""
-    per_clause_quotas = (8, 6, 4, 3, 2, 1)
+    """Layer-3 budgeted view: preserves every clause, diversifies across files, and paginates
+    `strong_candidates` with explicit `total / shown / truncated / next_cursor`."""
+    per_clause_quotas = (12, 9, 7, 5, 4, 3, 2, 1)
     clauses_full = full_card.get("clauses") or []
+    raw_ps = full_card.get("prod_ast_slice") or {}
+    compact_ps = {
+        "signatures": (raw_ps.get("signatures") or [])[:6],
+        "raised_exceptions": (raw_ps.get("raised_exceptions") or [])[:4],
+        "emitted_warnings": (raw_ps.get("emitted_warnings") or [])[:3],
+        "dotted_modules": (raw_ps.get("dotted_modules") or [])[:6],
+    }
     best_view: dict[str, Any] = {}
 
     for quota in per_clause_quotas:
         clauses_view = []
+        seen_across_clauses: set[str] = set()
         for cl in clauses_full:
             sc_all = cl.get("strong_candidates") or []
-            shown = sc_all[:quota]
+            # Avoid repeating identical candidate IDs across multi-clause Page-1 summaries when alternatives exist
+            unique_first = [c for c in sc_all if c["id"] not in seen_across_clauses]
+            dups_later = [c for c in sc_all if c["id"] in seen_across_clauses]
+            ordered = unique_first + dups_later
+            shown_raw = ordered[:quota]
+            for sr in shown_raw:
+                seen_across_clauses.add(sr["id"])
+            shown = [_compact_page1_candidate(c) for c in shown_raw]
             trunc = max(0, len(sc_all) - len(shown))
             clauses_view.append({
                 "clause": cl["clause"],
                 "target": cl["target"],
-                "trigger_terms": cl["trigger_terms"],
-                "expected_terms": cl["expected_terms"],
+                "trigger_terms": cl["trigger_terms"][:5],
+                "expected_terms": cl["expected_terms"][:4],
                 "clause_gap_type": cl["clause_gap_type"],
                 "clause_gap_code": cl["clause_gap_code"],
                 "recommended_action": cl["recommended_action"],
@@ -1036,11 +1107,11 @@ def render_paginated_v46b_card_view(full_card: dict[str, Any], max_bytes: int) -
             "version": full_card.get("version"),
             "ok": True,
             "stage1_route": full_card.get("stage1_route"),
-            "prod_ast_slice": full_card.get("prod_ast_slice"),
+            "prod_ast_slice": compact_ps,
             "repo_gates": full_card.get("repo_gates"),
             "clauses": clauses_view,
-            "cross_file_base_suites": (full_card.get("cross_file_base_suites") or [])[:4],
-            "interception_hazards": (full_card.get("interception_hazards") or [])[:4],
+            "cross_file_base_suites": (full_card.get("cross_file_base_suites") or [])[:3],
+            "interception_hazards": (full_card.get("interception_hazards") or [])[:3],
             "peer_module_relations": full_card.get("peer_module_relations"),
             "saved_card_path": full_card.get("saved_card_path"),
             "pagination_hint": "Use `python3 /run/fv-tools/fv.py show-card --card /tmp/compiled_spec_card.json --cursor <NEXT_CURSOR>` (or `--expand-weak <kind>`) to inspect truncated items.",
