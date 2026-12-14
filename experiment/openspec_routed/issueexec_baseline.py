@@ -947,12 +947,13 @@ def call_responses_api(
     """Send one SSE-streamed POST request to `{spec.base_url}/responses` with high reasoning effort and full token telemetry."""
     endpoint = f"{spec.base_url.rstrip('/')}/responses"
     eff_max_out = max_output_tokens
+    eff_effort = spec.reasoning_effort
     last_err: Exception | None = None
 
     for attempt in range(1, max_retries + 1):
         payload = {
             "model": spec.model_slug,
-            "reasoning": {"effort": spec.reasoning_effort},
+            "reasoning": {"effort": eff_effort},
             "max_output_tokens": eff_max_out,
             "input": prompt_text,
             "store": False,
@@ -1012,6 +1013,15 @@ def call_responses_api(
                     time.sleep(min(30.0, 4.0 * attempt))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_err = exc
+            err_s = str(exc)
+            if "RESPONSES_API_NOT_COMPLETED" in err_s and "max_output_tokens" in err_s:
+                if eff_effort == "high":
+                    eff_effort = "medium"
+                elif eff_effort == "medium":
+                    eff_effort = "low"
+                if attempt < max_retries:
+                    time.sleep(2.0)
+                continue
             if attempt < max_retries:
                 time.sleep(min(30.0, 4.0 * attempt))
 
