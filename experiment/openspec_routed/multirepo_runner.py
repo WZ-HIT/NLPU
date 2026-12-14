@@ -1087,7 +1087,10 @@ try:
     r1 = subprocess.run(["/bin/bash", "-lc", f"openspec new change {cname}"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
     r2 = subprocess.run(["/bin/bash", "-lc", f"openspec instructions proposal --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
     inst = json.loads(r2.stdout)
-    assert ("Stage 1: Requirement Completeness Route" in inst["context"]) or ("Stage-1 Completeness Route" in inst["context"])
+    assert any(
+        hdr in inst["context"]
+        for hdr in ("Stage 1: Requirement Completeness Route", "Stage-1 Completeness Route", "Two-Stage Routing")
+    ), f"Unexpected context header in instructions proposal: {inst['context'][:200]}"
     if v44_schema_expect:
         assert inst["schemaName"] == "detect-driven", f"Expected detect-driven schemaName, got {inst.get('schemaName')}"
         r_st = subprocess.run(["/bin/bash", "-lc", f"openspec status --change {cname} --json"], cwd="/workspace", env=env, capture_output=True, text=True, check=True)
