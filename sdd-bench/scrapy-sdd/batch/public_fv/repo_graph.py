@@ -15,6 +15,7 @@ import ast
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -342,7 +343,10 @@ def build_or_load_repo_test_graph(repo_root: Path, *, use_cache: bool = True) ->
     }
     if use_cache:
         try:
-            cache_path.write_text(json.dumps(graph, ensure_ascii=False), encoding="utf-8")
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cache = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+            tmp_cache.write_text(json.dumps(graph, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_cache, cache_path)
         except OSError:
             pass
     return graph

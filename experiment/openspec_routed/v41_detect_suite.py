@@ -428,14 +428,17 @@ def run_v46_train157_static_diagnostic(*, data_root: Path, output_path: Path) ->
     recovered_examples: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory() as tmp:
+        from concurrent.futures import ThreadPoolExecutor
+
         tmp_dir = Path(tmp)
-        for idx, row in enumerate(train_rows):
+
+        def _eval_one_train(idx_row: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+            idx, row = idx_row
             tid = row["task_id"]
             repo = row["repo"]
             pr_id = int(row["pr_id"])
             snap = Path(row["base_snapshot_path"])
             gold_set = set(host_labels[tid]["gold_testcases"])
-            total_gold_methods += len(gold_set)
 
             cache_rec = issue_cache[(repo, pr_id)]
             rendered = render_task_markdown(
@@ -469,31 +472,66 @@ def run_v46_train157_static_diagnostic(*, data_root: Path, output_path: Path) ->
             ]
 
             c_leg = tmp_dir / f"leg_{idx}.json"
-            p_leg = subprocess.run(common_args + ["--card-mode", "legacy", "--out-card", str(c_leg)], check=True, capture_output=True, text=True)
+            subprocess.run(common_args + ["--card-mode", "legacy", "--out-card", str(c_leg)], check=True, capture_output=True, text=True)
             doc_leg = read_json(c_leg)
-            latencies_legacy.append(float(doc_leg.get("elapsed_ms", 0.0)))
             leg_ma, leg_all, leg_roles = _collect_legacy_or_v46a_ids(doc_leg)
-            legacy_roles_tot.update(leg_roles)
 
             c_a = tmp_dir / f"v46a_{idx}.json"
-            p_a = subprocess.run(common_args + ["--card-mode", "v46a", "--out-card", str(c_a)], check=True, capture_output=True, text=True)
+            subprocess.run(common_args + ["--card-mode", "v46a", "--out-card", str(c_a)], check=True, capture_output=True, text=True)
             doc_a = read_json(c_a)
-            latencies_v46a.append(float(doc_a.get("elapsed_ms", 0.0)))
             a_ma, a_all, a_roles = _collect_legacy_or_v46a_ids(doc_a)
-            v46a_roles_tot.update(a_roles)
 
             c_b = tmp_dir / f"v46b_{idx}.json"
             p_b = subprocess.run(common_args + ["--card-mode", "v46b", "--out-card", str(c_b)], check=True, capture_output=True, text=True)
-            stdout_bytes_v46b.append(len(p_b.stdout.encode("utf-8")))
             view_b = json.loads(p_b.stdout)
             doc_b = read_json(c_b)
-            latencies_v46b.append(float(doc_b.get("elapsed_ms", 0.0)))
-            if doc_b.get("peer_module_relations"):
-                peer_module_triggered_count += 1
             b_p1, b_pool, b_roles, b_talign, b_gaps = _collect_v46b_ids(view_b, doc_b)
-            v46b_roles_tot.update(b_roles)
-            v46b_target_align_tot.update(b_talign)
-            v46b_gap_tot.update(b_gaps)
+
+            return {
+                "tid": tid,
+                "repo": repo,
+                "gold_set": gold_set,
+                "lat_leg": float(doc_leg.get("elapsed_ms", 0.0)),
+                "lat_a": float(doc_a.get("elapsed_ms", 0.0)),
+                "lat_b": float(doc_b.get("elapsed_ms", 0.0)),
+                "stdout_b_bytes": len(p_b.stdout.encode("utf-8")),
+                "peer_trig": bool(doc_b.get("peer_module_relations")),
+                "leg_ma": leg_ma,
+                "leg_all": leg_all,
+                "leg_roles": leg_roles,
+                "a_ma": a_ma,
+                "a_all": a_all,
+                "a_roles": a_roles,
+                "b_p1": b_p1,
+                "b_pool": b_pool,
+                "b_roles": b_roles,
+                "b_talign": b_talign,
+                "b_gaps": b_gaps,
+            }
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            task_results = list(pool.map(_eval_one_train, list(enumerate(train_rows))))
+
+        for r_it in task_results:
+            tid = r_it["tid"]
+            repo = r_it["repo"]
+            gold_set = r_it["gold_set"]
+            leg_ma, leg_all = r_it["leg_ma"], r_it["leg_all"]
+            a_ma, a_all = r_it["a_ma"], r_it["a_all"]
+            b_p1, b_pool = r_it["b_p1"], r_it["b_pool"]
+
+            total_gold_methods += len(gold_set)
+            latencies_legacy.append(r_it["lat_leg"])
+            latencies_v46a.append(r_it["lat_a"])
+            latencies_v46b.append(r_it["lat_b"])
+            stdout_bytes_v46b.append(r_it["stdout_b_bytes"])
+            if r_it["peer_trig"]:
+                peer_module_triggered_count += 1
+            legacy_roles_tot.update(r_it["leg_roles"])
+            v46a_roles_tot.update(r_it["a_roles"])
+            v46b_roles_tot.update(r_it["b_roles"])
+            v46b_target_align_tot.update(r_it["b_talign"])
+            v46b_gap_tot.update(r_it["b_gaps"])
 
             legacy_ma_tp += len(gold_set & leg_ma)
             legacy_card_tp += len(gold_set & leg_all)
