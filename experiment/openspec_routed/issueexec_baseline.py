@@ -1025,34 +1025,15 @@ def prepare_issueexec_split_run(
         needed_by_repo[r["repo"]].add(r["base_sha"])
 
     git_cache_root.mkdir(parents=True, exist_ok=True)
-    repo_git_paths: dict[str, Path] = {}
-    for repo, shas in sorted(needed_by_repo.items()):
-        known = KNOWN_LOCAL_FULL_GIT_REPOS.get(repo)
-        ok_known = False
-        if known is not None and known.exists():
-            sh_chk = subprocess.run(
-                ["git", "-C", str(known), "rev-parse", "--is-shallow-repository"],
-                capture_output=True,
-                text=True,
-            )
-            if sh_chk.returncode == 0 and sh_chk.stdout.strip() == "false":
-                ok_known = all(
-                    subprocess.run(
-                        ["git", "-C", str(known), "cat-file", "-t", f"{s}^{{commit}}"],
-                        capture_output=True,
-                        text=True,
-                    ).returncode == 0
-                    for s in shas
-                )
-        if ok_known and known is not None:
-            repo_git_paths[repo] = known
-        else:
-            all_resolved = ensure_ten_repo_git_cache(
-                data_root=data_root,
-                git_cache_root=git_cache_root,
-                splits=(split_name,),
-            )
-            repo_git_paths[repo] = all_resolved[repo]
+    all_resolved = ensure_ten_repo_git_cache(
+        data_root=data_root,
+        git_cache_root=git_cache_root,
+        splits=(split_name,),
+    )
+    repo_git_paths: dict[str, Path] = {
+        repo: all_resolved[repo]
+        for repo in sorted(needed_by_repo)
+    }
 
     mod_hist, mod_enh = _load_issueexec_modules(issueexec_root)
 
