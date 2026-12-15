@@ -39,8 +39,12 @@ from .external_baselines import (
     PORTABLE_NATIVE_ENTRYPOINT,
     PORTABLE_NATIVE_SHELL_ENV,
     _prepare_native_workspace,
+    authorize_baseline_output,
     extract_last_agent_message_from_jsonl,
     parse_native_final_response,
+    prepare_baseline_split_run,
+    run_authorized_baseline_targets,
+    run_baseline_offline_probes,
     testcases_to_detection_draft,
 )
 from .model_profiles import (
@@ -572,7 +576,7 @@ def render_v5_p2_compose(
         assert v5_tools_dir is not None and evidence_pack_path is not None
         volumes.extend([
             {"type": "bind", "source": str(v5_tools_dir), "target": "/run/v5-tools", "read_only": True, "bind": {"create_host_path": False}},
-            {"type": "bind", "source": str(evidence_pack_path), "target": "/run/v5-meta/p0-evidence-pack.json", "read_only": True, "bind": {"create_host_path": False}},
+            {"type": "bind", "source": str(evidence_pack_path.parent), "target": "/run/v5-meta", "read_only": True, "bind": {"create_host_path": False}},
         ])
         if mount_fv_mypy and FV_RUNTIME_DIR.is_dir():
             volumes.extend([
@@ -1028,7 +1032,7 @@ def run_authorized_v5_arm(
             for attempt in range(1, 4):
                 res = subprocess.run(
                     base_cmd + [
-                        "run", "--rm", "--no-deps", "v5-verify-agent",
+                        "run", "--no-deps", "v5-verify-agent",
                         "/bin/sh", "-c", _v5_p2_launch_cmd(spec.profile_name),
                     ],
                     input=prompt_txt,
@@ -1120,11 +1124,19 @@ def run_authorized_v5_arm(
             return tid, "DETECT_SEALED"
         finally:
             if cfile.is_file():
-                subprocess.run(
-                    ["docker", "compose", "-f", str(cfile), "--profile", "v5-verify", "--project-name", proj, "down", "-v", "--remove-orphans"],
-                    capture_output=True,
-                    check=False,
-                )
+                try:
+                    subprocess.run(
+                        ["docker", "compose", "-f", str(cfile), "--profile", "v5-verify", "--project-name", proj, "down", "-v", "--remove-orphans"],
+                        capture_output=True,
+                        check=False,
+                        timeout=60,
+                    )
+                except subprocess.TimeoutExpired:
+                    subprocess.Popen(
+                        ["docker", "compose", "-f", str(cfile), "--profile", "v5-verify", "--project-name", proj, "down", "-v", "--remove-orphans"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
             slots.put(slot)
 
     results: dict[str, str] = {}
@@ -1554,6 +1566,141 @@ def evaluate_v5_suite(
     return out
 
 
+def prepare_v5_dev_model_stage1(
+    *,
+    suite_root: Path,
+    model_profile: str,
+    pos_data_root: Path,
+    neg_data_root: Path,
+) -> dict[str, Any]:
+    """Idempotently prepare and offline-probe Stage-1 (`A`) directories for `Active Dev-33` and `Negative Dev-30`."""
+    spec = resolve_model_profile(model_profile)
+    m_root = suite_root / spec.profile_name
+    pos_s1 = m_root / "pos_dev33__A_stage1"
+    neg_s1 = m_root / "neg_dev30__A_stage1"
+
+    for s1_dir, d_root in ((pos_s1, pos_data_root), (neg_s1, neg_data_root)):
+        if not s1_dir.exists():
+            prepare_baseline_split_run(
+                data_root=d_root,
+                split_name="dev",
+                baseline_method="native",
+                output_dir=s1_dir,
+                subset_mode="active",
+                model_profile=spec.profile_name,
+            )
+        if not (s1_dir / "offline-acceptance.json").is_file():
+            run_baseline_offline_probes(s1_dir)
+
+    return {
+        "model_profile": spec.profile_name,
+        "pos_stage1_dir": str(pos_s1),
+        "neg_stage1_dir": str(neg_s1),
+    }
+
+
+def execute_v5_dev_model_suite(
+    *,
+    suite_root: Path,
+    model_profile: str,
+    pos_data_root: Path,
+    neg_data_root: Path,
+    authorize_live: bool = False,
+    max_parallel: int = 5,
+    slot_base: int = 20,
+    note: str = "Explicitly authorized by user for Milestone V5-2 Dev suite",
+) -> dict[str, Any]:
+    """Run authorized V5-2 Dev suite for one model:
+    - `Active Dev-33`: Stage 1 (`A`) + Stage 2 (`B`, `C`, `D`, `E`)
+    - `Negative Dev-30`: Stage 1 (`A`) + Stage 2 (`E`)
+    - Gold-blind aggregate & paired process-metric report saved under `suite_root/<profile>/v5-dev-evaluation.json`.
+    """
+    if not authorize_live:
+        raise RuntimeError("Pass --authorize-live-models explicitly")
+    spec = resolve_model_profile(model_profile)
+    m_root = suite_root / spec.profile_name
+    pos_s1 = m_root / "pos_dev33__A_stage1"
+    neg_s1 = m_root / "neg_dev30__A_stage1"
+    assert (pos_s1 / "offline-acceptance.json").is_file(), f"Run prepare-dev-stage1 first for {pos_s1}"
+    assert (neg_s1 / "offline-acceptance.json").is_file(), f"Run prepare-dev-stage1 first for {neg_s1}"
+
+    # 1. Stage-1 Positive Dev-33 (A)
+    print(f"[{spec.profile_name}] Authorizing & running Stage-1 Active Dev-33 (A)...", flush=True)
+    authorize_baseline_output(pos_s1, note=note)
+    run_authorized_baseline_targets(
+        pos_s1, authorize_live=True, max_parallel=max_parallel, slot_base=slot_base
+    )
+    print(f"[{spec.profile_name}] Triaging Active Dev-33 P0...", flush=True)
+    pos_triage = freeze_p0_and_triage(stage1_dir=pos_s1, data_root=pos_data_root)
+
+    # 2. Stage-2 Positive Dev-33 Arms B, C, D, E
+    pos_arm_dirs: dict[str, Path] = {}
+    for idx_a, arm in enumerate(("B", "C", "D", "E"), start=1):
+        adir = m_root / f"pos_dev33__arm_{arm}"
+        pos_arm_dirs[arm] = adir
+        if not (adir / "plan.json").is_file():
+            prepare_v5_arm_run(stage1_dir=pos_s1, arm=arm, output_dir=adir)
+        authorize_v5_arm(adir, note=note)
+        print(f"[{spec.profile_name}] Running Stage-2 Active Dev-33 Arm {arm}...", flush=True)
+        run_authorized_v5_arm(
+            adir,
+            authorize_live=True,
+            max_parallel=max_parallel,
+            slot_base=slot_base + idx_a * 10,
+        )
+
+    pos_eval = evaluate_v5_suite(
+        stage1_dir=pos_s1,
+        data_root=pos_data_root,
+        arm_dirs=pos_arm_dirs,
+        is_negative_set=False,
+    )
+    write_json(m_root / "v5-pos-dev33-evaluation.json", pos_eval)
+
+    # 3. Stage-1 Negative Dev-30 (A) + Stage-2 Arm E
+    print(f"[{spec.profile_name}] Authorizing & running Stage-1 Negative Dev-30 (A)...", flush=True)
+    authorize_baseline_output(neg_s1, note=note)
+    run_authorized_baseline_targets(
+        neg_s1, authorize_live=True, max_parallel=max_parallel, slot_base=slot_base + 50
+    )
+    print(f"[{spec.profile_name}] Triaging Negative Dev-30 P0...", flush=True)
+    neg_triage = freeze_p0_and_triage(stage1_dir=neg_s1, data_root=neg_data_root)
+
+    neg_e_dir = m_root / "neg_dev30__arm_E"
+    if not (neg_e_dir / "plan.json").is_file():
+        prepare_v5_arm_run(stage1_dir=neg_s1, arm="E", output_dir=neg_e_dir)
+    authorize_v5_arm(neg_e_dir, note=note)
+    print(f"[{spec.profile_name}] Running Stage-2 Negative Dev-30 Arm E...", flush=True)
+    run_authorized_v5_arm(
+        neg_e_dir,
+        authorize_live=True,
+        max_parallel=max_parallel,
+        slot_base=slot_base + 60,
+    )
+
+    neg_eval = evaluate_v5_suite(
+        stage1_dir=neg_s1,
+        data_root=neg_data_root,
+        arm_dirs={"E": neg_e_dir},
+        is_negative_set=True,
+    )
+    write_json(m_root / "v5-neg-dev30-evaluation.json", neg_eval)
+
+    combined = {
+        "schema": "v5-dev-model-evaluation-v1",
+        "completed_at": now_utc(),
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
+        "positive_dev33_triage_summary": {k: v for k, v in pos_triage.items() if k != "tasks"},
+        "negative_dev30_triage_summary": {k: v for k, v in neg_triage.items() if k != "tasks"},
+        "positive_dev33": pos_eval,
+        "negative_dev30": neg_eval,
+    }
+    write_json(m_root / "v5-dev-evaluation.json", combined)
+    print(f"[{spec.profile_name}] COMPLETE -> {m_root / 'v5-dev-evaluation.json'}", flush=True)
+    return combined
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Native+Verify v5 pipeline CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1583,6 +1730,22 @@ def _main() -> int:
     p_ev.add_argument("--arm", action="append", default=[], help="ARM=PATH pairs, e.g. B=/path/to/arm_b")
     p_ev.add_argument("--negative", action="store_true")
     p_ev.add_argument("--out", type=Path, required=True)
+
+    p_pds = sub.add_parser("prepare-dev-stage1", help="Prepare & offline-probe Stage-1 Dev-33 + Neg-Dev-30")
+    p_pds.add_argument("--suite-root", type=Path, required=True)
+    p_pds.add_argument("--model-profile", required=True)
+    p_pds.add_argument("--pos-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/ten-repo-data-20261204-v1"))
+    p_pds.add_argument("--neg-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/v4-negative-data-20261208-v1"))
+
+    p_rds = sub.add_parser("run-dev-model", help="Run authorized V5-2 Dev suite (Dev-33 A-E + Neg-Dev-30 A/E) for one model")
+    p_rds.add_argument("--suite-root", type=Path, required=True)
+    p_rds.add_argument("--model-profile", required=True)
+    p_rds.add_argument("--pos-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/ten-repo-data-20261204-v1"))
+    p_rds.add_argument("--neg-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/v4-negative-data-20261208-v1"))
+    p_rds.add_argument("--authorize-live-models", action="store_true")
+    p_rds.add_argument("--max-parallel", type=int, default=5)
+    p_rds.add_argument("--slot-base", type=int, default=20)
+    p_rds.add_argument("--note", default="Explicitly authorized by user for Milestone V5-2 Dev suite")
 
     args = parser.parse_args()
     if args.cmd == "triage-p0":
@@ -1619,6 +1782,38 @@ def _main() -> int:
         )
         write_json(args.out, res)
         print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "prepare-dev-stage1":
+        res = prepare_v5_dev_model_stage1(
+            suite_root=args.suite_root,
+            model_profile=args.model_profile,
+            pos_data_root=args.pos_data_root,
+            neg_data_root=args.neg_data_root,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "run-dev-model":
+        res = execute_v5_dev_model_suite(
+            suite_root=args.suite_root,
+            model_profile=args.model_profile,
+            pos_data_root=args.pos_data_root,
+            neg_data_root=args.neg_data_root,
+            authorize_live=args.authorize_live_models,
+            max_parallel=args.max_parallel,
+            slot_base=args.slot_base,
+            note=args.note,
+        )
+        print(json.dumps({
+            "model_profile": res["model_profile"],
+            "completed_at": res["completed_at"],
+            "pos_A_macro_f1": res["positive_dev33"]["A"]["all"]["macro_f1"],
+            "pos_B_macro_f1": res["positive_dev33"]["arms"]["B"]["all"]["macro_f1"],
+            "pos_C_macro_f1": res["positive_dev33"]["arms"]["C"]["all"]["macro_f1"],
+            "pos_D_macro_f1": res["positive_dev33"]["arms"]["D"]["all"]["macro_f1"],
+            "pos_E_macro_f1": res["positive_dev33"]["arms"]["E"]["all"]["macro_f1"],
+            "neg_A_specificity": res["negative_dev30"]["A"]["specificity_over_all"],
+            "neg_E_specificity": res["negative_dev30"]["arms"]["E"]["specificity"]["specificity_over_all"],
+        }, indent=2))
         return 0
     return 0
 

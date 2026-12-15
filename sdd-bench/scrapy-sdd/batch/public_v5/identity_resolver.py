@@ -24,7 +24,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 _BENCH_ROOT = _THIS_DIR.parents[1]
 _PUBLIC_DETECT = _BENCH_ROOT / "batch/public_detect"
 _PUBLIC_FV = _BENCH_ROOT / "batch/public_fv"
-for _p in (str(_BENCH_ROOT), str(_PUBLIC_DETECT), str(_PUBLIC_FV)):
+for _p in (str(_THIS_DIR), str(_BENCH_ROOT), str(_PUBLIC_DETECT), str(_PUBLIC_FV)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 

@@ -1021,7 +1021,7 @@ def run_baseline_offline_probes(output_dir: Path) -> dict[str, Any]:
             proc = subprocess.run(
                 [
                     "docker", "compose", "-f", str(cfile), "--profile", "baseline-detect",
-                    "--project-name", proj, "run", "--rm", "--no-deps", "baseline-detect-agent",
+                    "--project-name", proj, "run", "--no-deps", "baseline-detect-agent",
                     "python3", "-c", BASELINE_PROBE_SCRIPT_INSIDE,
                 ],
                 capture_output=True,
@@ -1039,11 +1039,19 @@ def run_baseline_offline_probes(output_dir: Path) -> dict[str, Any]:
             results.append({"repo": repo, "task_id": t["task_id"], **parsed})
             print(f"[baseline probe PASS] {baseline_method} | {repo} ({t['task_id']}): {parsed}", flush=True)
         finally:
-            subprocess.run(
-                ["docker", "compose", "-f", str(cfile), "--profile", "baseline-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
-                capture_output=True,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["docker", "compose", "-f", str(cfile), "--profile", "baseline-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
+                    capture_output=True,
+                    check=False,
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                subprocess.Popen(
+                    ["docker", "compose", "-f", str(cfile), "--profile", "baseline-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
     summary = {
         "status": "PASS",
@@ -1228,7 +1236,7 @@ def run_authorized_baseline_targets(
                         stale_out.unlink(missing_ok=True)
                 res = subprocess.run(
                     base_cmd + [
-                        "run", "--rm", "--no-deps", "baseline-detect-agent",
+                        "run", "--no-deps", "baseline-detect-agent",
                         "/bin/sh", "-c", _baseline_launch_cmd(baseline_method=baseline_method, model_profile=spec.profile_name),
                     ],
                     env=env,
@@ -1317,11 +1325,19 @@ def run_authorized_baseline_targets(
             return tid, state
         finally:
             if cfile.is_file():
-                subprocess.run(
-                    ["docker", "compose", "-f", str(cfile), "--profile", "baseline-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
-                    capture_output=True,
-                    check=False,
-                )
+                try:
+                    subprocess.run(
+                        ["docker", "compose", "-f", str(cfile), "--profile", "baseline-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
+                        capture_output=True,
+                        check=False,
+                        timeout=60,
+                    )
+                except subprocess.TimeoutExpired:
+                    subprocess.Popen(
+                        ["docker", "compose", "-f", str(cfile), "--profile", "baseline-detect", "--project-name", proj, "down", "-v", "--remove-orphans"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
             slots.put(slot)
 
     with ThreadPoolExecutor(max_workers=max_parallel) as pool:
