@@ -148,10 +148,19 @@ def extract_pass1_objective_trace(agent_jsonl_path: Path, *, max_files: int = 20
     }
 
 
+def _triage_filename(round_tag: str = "") -> str:
+    return f"v5-{round_tag}-p0-triage.json" if round_tag else "v5-p0-triage.json"
+
+
+def _meta_dirname(round_tag: str = "") -> str:
+    return f"v5-meta-{round_tag}" if round_tag else "v5-meta"
+
+
 def freeze_p0_and_triage(
     *,
     stage1_dir: Path,
     data_root: Path,
+    round_tag: str = "",
 ) -> dict[str, Any]:
     """Build canonical shared `P₀` (`Group A`) and run deterministic `Gate-C`/`Gate-D` triage."""
     plan = read_json(stage1_dir / "plan.json")
@@ -187,7 +196,7 @@ def freeze_p0_and_triage(
         tid = t["task_id"]
         t_dir = Path(t["task_dir"])
         ws_dir = t_dir / "workspace"
-        meta_dir = t_dir / "v5-meta"
+        meta_dir = t_dir / _meta_dirname(round_tag)
         meta_dir.mkdir(parents=True, exist_ok=True)
 
         seal_path = t_dir / "seal.json"
@@ -330,7 +339,7 @@ def freeze_p0_and_triage(
         "singleton_protection_rate": round(singleton_passthrough / singleton_total, 4) if singleton_total else 1.0,
         "tasks": triage_rows,
     }
-    out_file = stage1_dir / "v5-p0-triage.json"
+    out_file = stage1_dir / _triage_filename(round_tag)
     write_json(out_file, summary)
     return summary
 
@@ -403,9 +412,13 @@ def render_v5_delta_prompt(
     lines.extend([
         "",
         "Three-State Epistemic Rule (CRITICAL):",
-        "1. CONFIRMED_EDIT: Direct assertion/exception/signature/mock/annotation conflict or explicit task scope -> KEEP (or ADD if missing).",
+        "1. CONFIRMED_EDIT:",
+        "   (a) Direct breaking or maintenance impact: existing assertion, exception, signature, mock target, warning under strict filterwarnings, or explicit test-refactoring scope directly affects this method body -> KEEP (or ADD if missing).",
+        "   (b) Established In-Place Host (when modifying/fixing an EXISTING symbol or improving module test coverage): an existing `@pytest.mark.parametrize` table or dedicated contract/validation/precision test method in /workspace already tests that target symbol's exact behavior dimension and only lacks the new boundary case or assertion -> ADD that canonical host method (do NOT dismiss it merely because old inputs still pass!).",
         "2. CONFIRMED_NO_EDIT: Concrete source counterevidence proves this test method body needs NO edit -> REMOVE.",
-        "3. INSUFFICIENT_EVIDENCE: Cannot prove must-edit AND cannot prove concrete counterevidence -> KEEP P0 UNCHANGED.",
+        "3. INSUFFICIENT_EVIDENCE:",
+        "   - For items ALREADY in P0: if neither must-edit nor concrete counterevidence is proven -> KEEP P0 UNCHANGED.",
+        "   - For empty P0 (`P0 = []`): if the task introduces a brand-new standalone function/class/feature/command/module that has NO existing `@parametrize` table or dedicated contract test method for that specific behavior in /workspace (true add-only new test), or is a pure internal fix with only orthogonal callers -> KEEP `\"add\": []` (never pad weak neighbours!).",
         "Both additions and removals require independent `/workspace` `file:line` evidence.",
         "",
         f"--- Frozen Initial Draft P0 (count = {len(p0)}) ---",
@@ -435,22 +448,24 @@ def render_v5_delta_prompt(
             )
 
     if allow_add:
+        touched_files = list((pack.get("pass1_trace") or {}).get("touched_py_files") or [])
         lines.extend([
             "",
             "--- Active Gate-C Omission Checks (Additions Permitted) ---",
             json.dumps(pack.get("gate_c_reasons", []), ensure_ascii=False, indent=2),
+            f"Files already visited during Pass 1: {touched_files[:15] if touched_files else '(none recorded)'}",
         ])
         if pack.get("structural_notes"):
             lines.extend([
                 "Supplementary structural facts:",
                 json.dumps(pack["structural_notes"], ensure_ascii=False, indent=2),
             ])
-        lines.append(
-            "Omission Guidance: Check each flagged gap against /workspace. Add an existing `def test_*` "
-            "method ONLY if its own method body requires modification (or serves as the established "
-            "parameterized/symmetric host for the requirement). If all existing tests remain valid without "
-            "in-body edits (e.g. brand-new test or production-only fix), leave `\"add\": []`."
-        )
+        lines.extend([
+            "Omission Guidance:",
+            "- Re-examine the flagged gap(s) and the test files already visited in Pass 1.",
+            "- Do NOT reflexively conclude 'old inputs still pass, so a brand-new regression test will be written -> add: []': when an existing function/class already has a dedicated `@pytest.mark.parametrize` table or canonical validation/precision/contract test method for that exact aspect (or when the task asks to improve test coverage of existing modules), developers extend that established test method in-place.",
+            "- Conversely, leave `\"add\": []` when the task adds a genuinely new standalone API/feature/module with no existing dedicated contract test or `@parametrize` table for that behavior, or when existing tests only exercise unrelated callers. When adding an in-place host for a single uncovered branch, select only the most specific canonical host method(s) rather than spraying siblings.",
+        ])
     else:
         lines.extend([
             "",
@@ -727,6 +742,8 @@ def prepare_v5_arm_run(
     stage1_dir: Path,
     arm: str,
     output_dir: Path,
+    round_tag: str = "",
+    reuse_sealed_from_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Prepare a Stage-2 verification directory (`B`, `C`, `D`, or `E`) branched from frozen `stage1_dir`."""
     if arm not in SUPPORTED_V5_ARMS:
@@ -734,7 +751,7 @@ def prepare_v5_arm_run(
     if output_dir.exists():
         raise ValueError(f"Output directory already exists: {output_dir}")
 
-    triage_path = stage1_dir / "v5-p0-triage.json"
+    triage_path = stage1_dir / _triage_filename(round_tag)
     if not triage_path.is_file():
         raise FileNotFoundError(f"Run freeze_p0_and_triage on {stage1_dir} first (missing {triage_path})")
     triage = read_json(triage_path)
@@ -795,7 +812,7 @@ def prepare_v5_arm_run(
     for row in triage["tasks"]:
         tid = row["task_id"]
         s1_tdir = Path(row["task_dir"])
-        pack = read_json(s1_tdir / "v5-meta/p0-evidence-pack.json")
+        pack = read_json(s1_tdir / _meta_dirname(round_tag) / "p0-evidence-pack.json")
 
         t_dir = output_dir / "tasks" / tid
         plan_dir = t_dir / "planning-artifacts"
@@ -837,6 +854,19 @@ def prepare_v5_arm_run(
                 )
             )
             (t_dir / "prompt.txt").write_text(prompt_txt, encoding="utf-8")
+            if reuse_sealed_from_dir is not None:
+                prev_td = reuse_sealed_from_dir / "tasks" / tid
+                prev_vf = prev_td / "output/v5-final.json"
+                prev_seal = prev_td / "seal.json"
+                if prev_vf.is_file() and prev_seal.is_file() and read_json(prev_seal).get("p2_invoked") is True:
+                    shutil.rmtree(out_attempt_dir, ignore_errors=True)
+                    shutil.copytree(prev_td / "output", out_attempt_dir)
+                    shutil.rmtree(plan_dir, ignore_errors=True)
+                    shutil.copytree(prev_td / "planning-artifacts", plan_dir)
+                    shutil.copy2(prev_seal, t_dir / "seal.json")
+                    with sqlite3.connect(output_dir / "ledger.sqlite3") as rdb:
+                        rdb.execute("CREATE TABLE IF NOT EXISTS runs (task_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL)")
+                        rdb.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)", (tid, "DETECT_SEALED", prev_seal.read_text(encoding="utf-8")))
         elif row["p0_sealed"]:
             passthrough_count += 1
             # Pre-seal deterministic passthrough P1 = P0 (zero Stage-2 LLM call)
@@ -1445,9 +1475,10 @@ def evaluate_v5_suite(
     data_root: Path,
     arm_dirs: dict[str, Path],
     is_negative_set: bool = False,
+    round_tag: str = "",
 ) -> dict[str, Any]:
     """Aggregate-only Gold-blind evaluation across `A_raw`, `A (P₀)`, and supplied Stage-2 arms."""
-    triage = read_json(stage1_dir / "v5-p0-triage.json")
+    triage = read_json(stage1_dir / _triage_filename(round_tag))
     labels_path = data_root / "host-only/HOST-ten-repo-labels.json"
     if not labels_path.is_file():
         labels_path = data_root / "HOST-ten-repo-labels.json"
@@ -1611,13 +1642,10 @@ def execute_v5_dev_model_suite(
     authorize_live: bool = False,
     max_parallel: int = 5,
     slot_base: int = 20,
+    round_tag: str = "",
     note: str = "Explicitly authorized by user for Milestone V5-2 Dev suite",
 ) -> dict[str, Any]:
-    """Run authorized V5-2 Dev suite for one model:
-    - `Active Dev-33`: Stage 1 (`A`) + Stage 2 (`B`, `C`, `D`, `E`)
-    - `Negative Dev-30`: Stage 1 (`A`) + Stage 2 (`E`)
-    - Gold-blind aggregate & paired process-metric report saved under `suite_root/<profile>/v5-dev-evaluation.json`.
-    """
+    """Run authorized V5-2 Dev suite for one model (supporting non-destructive `round_tag` Stage-2 calibration)."""
     if not authorize_live:
         raise RuntimeError("Pass --authorize-live-models explicitly")
     spec = resolve_model_profile(model_profile)
@@ -1626,25 +1654,34 @@ def execute_v5_dev_model_suite(
     neg_s1 = m_root / "neg_dev30__A_stage1"
     assert (pos_s1 / "offline-acceptance.json").is_file(), f"Run prepare-dev-stage1 first for {pos_s1}"
     assert (neg_s1 / "offline-acceptance.json").is_file(), f"Run prepare-dev-stage1 first for {neg_s1}"
+    arm_prefix = f"{round_tag}_" if round_tag else ""
+    eval_prefix = f"v5-{round_tag}-" if round_tag else "v5-"
 
-    # 1. Stage-1 Positive Dev-33 (A)
+    # 1. Stage-1 Positive Dev-33 (A) — idempotently skips all 33 if already sealed
     print(f"[{spec.profile_name}] Authorizing & running Stage-1 Active Dev-33 (A)...", flush=True)
     authorize_baseline_output(pos_s1, note=note)
     run_authorized_baseline_targets(
         pos_s1, authorize_live=True, max_parallel=max_parallel, slot_base=slot_base
     )
-    print(f"[{spec.profile_name}] Triaging Active Dev-33 P0...", flush=True)
-    pos_triage = freeze_p0_and_triage(stage1_dir=pos_s1, data_root=pos_data_root)
+    print(f"[{spec.profile_name}] Triaging Active Dev-33 P0 (round={round_tag or 'r1'})...", flush=True)
+    pos_triage = freeze_p0_and_triage(stage1_dir=pos_s1, data_root=pos_data_root, round_tag=round_tag)
 
     # 2. Stage-2 Positive Dev-33 Arms B, C, D, E
     pos_arm_dirs: dict[str, Path] = {}
+    prev_b_dir = (m_root / "pos_dev33__arm_B") if round_tag and (m_root / "pos_dev33__arm_B").is_dir() else None
     for idx_a, arm in enumerate(("B", "C", "D", "E"), start=1):
-        adir = m_root / f"pos_dev33__arm_{arm}"
+        adir = m_root / f"pos_dev33__{arm_prefix}arm_{arm}"
         pos_arm_dirs[arm] = adir
         if not (adir / "plan.json").is_file():
-            prepare_v5_arm_run(stage1_dir=pos_s1, arm=arm, output_dir=adir)
+            prepare_v5_arm_run(
+                stage1_dir=pos_s1,
+                arm=arm,
+                output_dir=adir,
+                round_tag=round_tag,
+                reuse_sealed_from_dir=(prev_b_dir if arm == "B" else None),
+            )
         authorize_v5_arm(adir, note=note)
-        print(f"[{spec.profile_name}] Running Stage-2 Active Dev-33 Arm {arm}...", flush=True)
+        print(f"[{spec.profile_name}] Running Stage-2 Active Dev-33 Arm {arm} (round={round_tag or 'r1'})...", flush=True)
         run_authorized_v5_arm(
             adir,
             authorize_live=True,
@@ -1657,8 +1694,9 @@ def execute_v5_dev_model_suite(
         data_root=pos_data_root,
         arm_dirs=pos_arm_dirs,
         is_negative_set=False,
+        round_tag=round_tag,
     )
-    write_json(m_root / "v5-pos-dev33-evaluation.json", pos_eval)
+    write_json(m_root / f"{eval_prefix}pos-dev33-evaluation.json", pos_eval)
 
     # 3. Stage-1 Negative Dev-30 (A) + Stage-2 Arm E
     print(f"[{spec.profile_name}] Authorizing & running Stage-1 Negative Dev-30 (A)...", flush=True)
@@ -1666,14 +1704,14 @@ def execute_v5_dev_model_suite(
     run_authorized_baseline_targets(
         neg_s1, authorize_live=True, max_parallel=max_parallel, slot_base=slot_base + 50
     )
-    print(f"[{spec.profile_name}] Triaging Negative Dev-30 P0...", flush=True)
-    neg_triage = freeze_p0_and_triage(stage1_dir=neg_s1, data_root=neg_data_root)
+    print(f"[{spec.profile_name}] Triaging Negative Dev-30 P0 (round={round_tag or 'r1'})...", flush=True)
+    neg_triage = freeze_p0_and_triage(stage1_dir=neg_s1, data_root=neg_data_root, round_tag=round_tag)
 
-    neg_e_dir = m_root / "neg_dev30__arm_E"
+    neg_e_dir = m_root / f"neg_dev30__{arm_prefix}arm_E"
     if not (neg_e_dir / "plan.json").is_file():
-        prepare_v5_arm_run(stage1_dir=neg_s1, arm="E", output_dir=neg_e_dir)
+        prepare_v5_arm_run(stage1_dir=neg_s1, arm="E", output_dir=neg_e_dir, round_tag=round_tag)
     authorize_v5_arm(neg_e_dir, note=note)
-    print(f"[{spec.profile_name}] Running Stage-2 Negative Dev-30 Arm E...", flush=True)
+    print(f"[{spec.profile_name}] Running Stage-2 Negative Dev-30 Arm E (round={round_tag or 'r1'})...", flush=True)
     run_authorized_v5_arm(
         neg_e_dir,
         authorize_live=True,
@@ -1686,11 +1724,13 @@ def execute_v5_dev_model_suite(
         data_root=neg_data_root,
         arm_dirs={"E": neg_e_dir},
         is_negative_set=True,
+        round_tag=round_tag,
     )
-    write_json(m_root / "v5-neg-dev30-evaluation.json", neg_eval)
+    write_json(m_root / f"{eval_prefix}neg-dev30-evaluation.json", neg_eval)
 
     combined = {
         "schema": "v5-dev-model-evaluation-v1",
+        "round_tag": round_tag or "r1",
         "completed_at": now_utc(),
         "model_profile": spec.profile_name,
         "model_slug": spec.model_slug,
@@ -1699,8 +1739,9 @@ def execute_v5_dev_model_suite(
         "positive_dev33": pos_eval,
         "negative_dev30": neg_eval,
     }
-    write_json(m_root / "v5-dev-evaluation.json", combined)
-    print(f"[{spec.profile_name}] COMPLETE -> {m_root / 'v5-dev-evaluation.json'}", flush=True)
+    out_comb = m_root / f"{eval_prefix}dev-evaluation.json"
+    write_json(out_comb, combined)
+    print(f"[{spec.profile_name}] COMPLETE -> {out_comb}", flush=True)
     return combined
 
 
@@ -1748,6 +1789,7 @@ def _main() -> int:
     p_rds.add_argument("--authorize-live-models", action="store_true")
     p_rds.add_argument("--max-parallel", type=int, default=5)
     p_rds.add_argument("--slot-base", type=int, default=20)
+    p_rds.add_argument("--round-tag", default="", help="Optional Stage-2 calibration round tag, e.g. r2")
     p_rds.add_argument("--note", default="Explicitly authorized by user for Milestone V5-2 Dev suite")
 
     args = parser.parse_args()
@@ -1804,6 +1846,7 @@ def _main() -> int:
             authorize_live=args.authorize_live_models,
             max_parallel=args.max_parallel,
             slot_base=args.slot_base,
+            round_tag=args.round_tag,
             note=args.note,
         )
         print(json.dumps({

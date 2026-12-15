@@ -193,7 +193,7 @@ def extract_task_signals(
                 seen_pf.add(matches[0])
                 explicit_prod_files.append(matches[0])
 
-    # 3. Backticked code identifiers (functions, classes, methods)
+    # 3. Code identifiers from backticks AND plain-text snake_case / CamelCase / dotted calls
     code_identifiers: set[str] = set()
     dotted_identifiers: set[str] = set()
     for span in _BACKTICK_TOKEN_RE.findall(clean_md):
@@ -214,6 +214,20 @@ def extract_task_signals(
                     and len(ident) >= 3
                 ):
                     code_identifiers.add(ident)
+
+    # Plain-text dotted paths (e.g. pkg.utils.inspect), snake_case symbols, and CamelCase classes
+    for dm in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]+)+)\b", clean_md):
+        if not dm.endswith(".py"):
+            dotted_identifiers.add(dm)
+            leaf = dm.rsplit(".", 1)[-1]
+            if leaf not in _COMMON_STOPWORDS and not leaf.startswith("test_") and len(leaf) >= 3:
+                code_identifiers.add(leaf)
+    for sm in re.findall(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", clean_md):
+        if sm not in _COMMON_STOPWORDS and not sm.startswith("test_") and len(sm) >= 4:
+            code_identifiers.add(sm)
+    for cm in re.findall(r"\b([A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+)\b", clean_md):
+        if cm not in _COMMON_STOPWORDS and not cm.startswith("Test"):
+            code_identifiers.add(cm)
 
     # Also add stems of explicit_prod_files
     prod_stems = {
@@ -293,10 +307,21 @@ def profile_p0_candidates(
                 or any(st in x.lower() for st in prod_stems)
             }
         )
+        f_imps = file_import_cache[rel_file]
+        file_target_import_hit = any(
+            (imp_sym in calls)
+            and (
+                any(tok in imp_target for tok in target_idents)
+                or any(dt in imp_target for dt in target_dotted)
+                or any(st in imp_target.lower() for st in prod_stems)
+            )
+            for imp_sym, imp_target in f_imps.items()
+        )
         has_direct_in_body = bool(
             is_named
             or direct_ident_hits
             or local_import_or_patch_hits
+            or file_target_import_hit
             or (not target_idents and not prod_stems and bool(calls))
         )
         has_exc_or_warn = bool(raises_t or warns_t)
@@ -528,41 +553,27 @@ def evaluate_v5_gates(
         if non_std_roots:
             structural_notes["discovered_test_roots"] = non_std_roots
 
-    # -------------------- Gate-D (Risk-Coupled Over-Selection Triggers) --------------------
-    # Rule: NEVER fire Gate-D on singleton |P0| <= 1!
-    if len(p0) >= 2:
+    # -------------------- Gate-D (Scale & Cross-File Dependency-Propagation Triggers) --------------------
+    # Rule: Protect singletons AND small focused multi-method edits (2..9 methods in 1-2 files);
+    # trigger Gate-D only on genuine large-scale selections (>= 10) or multi-file indirect propagation.
+    if len(p0) >= 6:
         indirect_ids = [
             c for c in p0 if not cand_profs[c]["has_direct_in_body_target"]
         ]
-        exc_warn_ids = [
-            c for c in p0 if cand_profs[c]["has_exception_or_warning_assert"]
-        ]
-        unnamed_plain_ids = [
-            c for c in p0
-            if not cand_profs[c]["has_exception_or_warning_assert"]
-            and not cand_profs[c]["is_explicitly_named"]
-        ]
-
-        if len(p0) >= 4:
+        if len(p0) >= 10:
             gate_d_reasons.append({
                 "code": "D1_LARGE_SELECTION",
-                "detail": f"P0 selects {len(p0)} test methods across {len(p0_files)} file(s); check each cluster for concrete counterevidence.",
+                "detail": f"P0 selects {len(p0)} test methods across {len(p0_files)} file(s); check clusters for concrete counterevidence.",
                 "count": len(p0),
                 "cluster_count": len(prof_pack["clusters"]),
             })
-        if len(indirect_ids) >= 2:
+        if len(p0_files) >= 3 and len(indirect_ids) >= 4:
             gate_d_reasons.append({
                 "code": "D1_SHARED_INDIRECT_DEPENDENCY",
-                "detail": f"{len(indirect_ids)} candidates lack direct in-body symbol call/import/patch and may rely only on shared fixtures or module imports.",
+                "detail": f"{len(indirect_ids)} candidates across {len(p0_files)} files lack direct target call/import/patch and may rely only on shared fixtures or module imports.",
                 "indirect_count": len(indirect_ids),
+                "file_count": len(p0_files),
                 "sample_indirect_ids": indirect_ids[:8],
-            })
-        if len(p0) in {2, 3} and exc_warn_ids and unnamed_plain_ids:
-            gate_d_reasons.append({
-                "code": "D2_CONFLICT_PLUS_PLAIN_SIBLING",
-                "detail": "P0 mixes direct exception/warning assertion test(s) with unnamed non-raising sibling test(s).",
-                "conflict_ids": exc_warn_ids,
-                "plain_sibling_ids": unnamed_plain_ids,
             })
 
     return {

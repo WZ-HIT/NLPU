@@ -242,16 +242,33 @@ class V5VerifyPipelineOfflineTests(unittest.TestCase):
             self.assertFalse(g_two_named["gate_c_triggered"])
             self.assertFalse(g_two_named["gate_d_triggered"])
 
-            # Case C: Conflict + unnamed plain sibling (`D2_CONFLICT_PLUS_PLAIN_SIBLING`) -> triggers Gate-D
+            # Case C: Small 2-3 method co-selection is protected from Gate-D pruning;
+            # large >=10 selection or >=6 multi-file indirect propagation triggers Gate-D!
             task_exc = "Raise `ValueError` instead of `AssertionError` in `make_option`."
-            id_mixed = id_res.resolve_test_identity_list(
+            id_small_pair = id_res.resolve_test_identity_list(
                 repo,
                 ["tests/test_options.py::test_mismatch_error", "tests/test_options.py::test_happy_sibling"],
             )
-            g_mixed = vd.evaluate_v5_gates(repo, task_exc, "1A_FULL_PROSE", id_mixed)
-            self.assertFalse(g_mixed["gate_c_triggered"])
-            self.assertTrue(g_mixed["gate_d_triggered"])
-            self.assertEqual(g_mixed["gate_d_reasons"][0]["code"], "D2_CONFLICT_PLUS_PLAIN_SIBLING")
+            g_small_pair = vd.evaluate_v5_gates(repo, task_exc, "1A_FULL_PROSE", id_small_pair)
+            self.assertFalse(g_small_pair["gate_c_triggered"])
+            self.assertFalse(g_small_pair["gate_d_triggered"])
+
+            for fi in range(1, 5):
+                (repo / f"tests/test_ind_{fi}.py").write_text(
+                    "def test_ind_a():\n    assert True\n\ndef test_ind_b():\n    assert True\n",
+                    encoding="utf-8",
+                )
+            id_multi_indirect = id_res.resolve_test_identity_list(
+                repo,
+                [
+                    f"tests/test_ind_{fi}.py::{fn}"
+                    for fi in range(1, 4)
+                    for fn in ("test_ind_a", "test_ind_b")
+                ],
+            )
+            g_multi_ind = vd.evaluate_v5_gates(repo, task_exc, "1A_FULL_PROSE", id_multi_indirect)
+            self.assertTrue(g_multi_ind["gate_d_triggered"])
+            self.assertEqual(g_multi_ind["gate_d_reasons"][0]["code"], "D1_SHARED_INDIRECT_DEPENDENCY")
 
             # Case D: Empty draft with explicit `test_keyword_flag` in task -> triggers C1 + C2
             id_empty = id_res.resolve_test_identity_list(repo, [])
