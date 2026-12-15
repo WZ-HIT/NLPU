@@ -95,11 +95,49 @@ MODEL_PROFILES: dict[str, ModelProfileSpec] = {
         ),
         allow_reuse_sealed_v24=False,
     ),
+    "glm-5-4": ModelProfileSpec(
+        profile_name="glm-5-4",
+        model_slug="glm-5.4",
+        provider_name="bigmodel",
+        provider_host="open.bigmodel.cn",
+        base_url="https://open.bigmodel.cn/api/v1",
+        reasoning_effort="high",
+        config_filename="glm-5-4.config.toml",
+        catalog_relpath="model-catalogs/glm-5-4/models.json",
+        haproxy_cfg_relpath="environments/network/haproxy-3.2.23/bigmodel-tls-egress.cfg",
+        secret_name="bigmodel_api_key",
+        secret_target="/run/secrets/bigmodel_api_key",
+        default_secret_file=Path.home() / ".config/sdd-bench/bigmodel-api-key",
+        secret_env_var="BIGMODEL_API_KEY_FILE",
+        api_refusal_tokens=(
+            "insufficient balance",
+            "insufficient_balance",
+            "insufficient_quota",
+            "invalid api key",
+            "invalid_api_key",
+            "authentication_error",
+            "arrearage",
+            "余额不足",
+            "无可用资源包",
+            "账户已欠费",
+            "token已过期",
+            '"code":"1113"',
+            '"code": "1113"',
+            '"code":1113',
+            '"code":"1001"',
+            '"code": "1001"',
+            '"code":"1002"',
+            '"code": "1002"',
+        ),
+        allow_reuse_sealed_v24=False,
+    ),
 }
 
 # Friendly aliases accepted by CLI / Python callers; always normalized to canonical Codex profile_name.
 MODEL_PROFILE_ALIASES: dict[str, str] = {
     "glm-5.3-flash": "glm-5-3-flash",
+    "glm-5.4": "glm-5-4",
+    "GLM-5.4": "glm-5-4",
 }
 
 SUPPORTED_MODEL_PROFILES: tuple[str, ...] = tuple(MODEL_PROFILES.keys())

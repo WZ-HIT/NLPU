@@ -1448,7 +1448,11 @@ def run_authorized_targets(output_dir: Path, *, authorize_live: bool = False, ma
 
     pending = [t for t in plan["targets"] if t["task_id"] not in completed]
     total_targets = len(plan["targets"])
-    subnet_base = 50 if spec.profile_name == DEFAULT_MODEL_PROFILE else 80
+    subnet_base = {
+        DEFAULT_MODEL_PROFILE: 50,
+        "glm-5-3-flash": 80,
+        "glm-5-4": 110,
+    }.get(spec.profile_name, 140)
     slots: queue.Queue[int] = queue.Queue()
     for s in range(1, max_parallel + 1):
         slots.put(subnet_base + s)

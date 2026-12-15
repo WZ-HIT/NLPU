@@ -40,6 +40,7 @@ class TestModelProfiles(unittest.TestCase):
     def test_all_registered_profile_bundles_verify_cleanly(self) -> None:
         self.assertIn("deepseek-flash", MODEL_PROFILES)
         self.assertIn("glm-5-3-flash", MODEL_PROFILES)
+        self.assertIn("glm-5-4", MODEL_PROFILES)
         for name, spec in MODEL_PROFILES.items():
             # Codex CLI 0.153.4 rejects dots in `--profile <CONFIG_PROFILE_V2>`.
             self.assertNotIn(".", spec.profile_name, f"Codex --profile forbids dots: {spec.profile_name}")
@@ -66,6 +67,10 @@ class TestModelProfiles(unittest.TestCase):
         self.assertEqual(resolve_model_profile(None).profile_name, DEFAULT_MODEL_PROFILE)
         self.assertEqual(resolve_model_profile("glm-5.3-flash").profile_name, "glm-5-3-flash")
         self.assertEqual(resolve_model_profile("glm-5-3-flash").model_slug, "glm-5.3-flash")
+        self.assertEqual(resolve_model_profile("glm-5.4").profile_name, "glm-5-4")
+        self.assertEqual(resolve_model_profile("GLM-5.4").profile_name, "glm-5-4")
+        self.assertEqual(resolve_model_profile("glm-5-4").model_slug, "glm-5.4")
+        self.assertFalse(resolve_model_profile("glm-5-4").allow_reuse_sealed_v24)
         with self.assertRaises(ValueError):
             resolve_model_profile("unknown-model-v9")
 
@@ -172,6 +177,12 @@ class TestModelProfiles(unittest.TestCase):
         self.assertIn("glm-5-3-flash.config.toml", cmd_glm)
         self.assertIn("model-catalogs/glm-5-3-flash/models.json", cmd_glm)
         self.assertNotIn("deepseek", cmd_glm)
+
+        cmd_glm54 = _formal_launch_cmd("glm-5.4")
+        self.assertIn("--profile glm-5-4", cmd_glm54)
+        self.assertIn("glm-5-4.config.toml", cmd_glm54)
+        self.assertIn("model-catalogs/glm-5-4/models.json", cmd_glm54)
+        self.assertNotIn("deepseek", cmd_glm54)
 
         cmd_ds = _formal_launch_cmd()
         self.assertIn("--profile deepseek-flash", cmd_ds)
@@ -295,6 +306,7 @@ class TestModelProfiles(unittest.TestCase):
             )
             self.assertIn("--model-profile", proc.stdout, f"{module} {argv} missing --model-profile")
             self.assertIn("glm-5-3-flash", proc.stdout, f"{module} {argv} missing glm-5-3-flash")
+            self.assertIn("glm-5-4", proc.stdout, f"{module} {argv} missing glm-5-4")
 
 
 if __name__ == "__main__":
