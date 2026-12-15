@@ -1419,8 +1419,8 @@ def _read_token_usage_summary(task_dirs: list[Path]) -> dict[str, Any]:
         if not uf.is_file():
             continue
         doc = read_json(uf)
-        totals = doc.get("totals") or {}
-        if totals:
+        totals = doc.get("totals") if isinstance(doc.get("totals"), dict) else doc
+        if totals.get("input_tokens") is not None or totals.get("total_tokens") is not None:
             counted += 1
             in_tok = int(totals.get("input_tokens") or 0)
             c_tok = int(totals.get("cached_input_tokens") or 0)
