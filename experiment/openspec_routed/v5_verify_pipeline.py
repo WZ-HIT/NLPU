@@ -1448,7 +1448,10 @@ def evaluate_v5_suite(
 ) -> dict[str, Any]:
     """Aggregate-only Gold-blind evaluation across `A_raw`, `A (P₀)`, and supplied Stage-2 arms."""
     triage = read_json(stage1_dir / "v5-p0-triage.json")
-    labels_doc = read_json(data_root / "HOST-ten-repo-labels.json")
+    labels_path = data_root / "host-only/HOST-ten-repo-labels.json"
+    if not labels_path.is_file():
+        labels_path = data_root / "HOST-ten-repo-labels.json"
+    labels_doc = read_json(labels_path)
     raw_labels = labels_doc.get("labels", labels_doc)
 
     golds_by_tid: dict[str, set[str]] = {}
