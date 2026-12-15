@@ -15,6 +15,7 @@ import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import functools
 import glob
 import hashlib
 import json
@@ -387,7 +388,7 @@ umask 077
 exec "$@"
 """
 
-PORTABLE_SITECUSTOMIZE = """\"\"\"Runtime guard: agent stages may inspect Python packages but may not run tests/installers.\"\"\"
+PORTABLE_SITECUSTOMIZE = """\"\"\"Runtime guard: agent stages may inspect workspace files statically but may not run tests/installers or import pre-installed benchmark copies.\"\"\"
 
 import importlib.abc
 import os
@@ -397,13 +398,39 @@ import sys
 
 class _ForbiddenAgentModule(importlib.abc.MetaPathFinder):
     blocked = {"pip", "pytest", "tox", "unittest"}
+    benchmark_tops = {
+        "scrapy", "requests", "requests_file", "pandas", "matplotlib",
+        "mpl_toolkits", "pylab", "ansible", "django", "sklearn",
+        "click", "fastapi", "networkx",
+    }
+
+    @staticmethod
+    def _workspace_has_package(top: str) -> bool:
+        for base in ("/workspace", "/workspace/src", "/workspace/lib"):
+            p = pathlib.Path(base) / top
+            if (p / "__init__.py").is_file() or p.with_suffix(".py").is_file():
+                return True
+        return False
+
+    @staticmethod
+    def _workspace_on_sys_path() -> bool:
+        ws = pathlib.Path("/workspace")
+        for entry in sys.path:
+            try:
+                resolved = pathlib.Path(entry or ".").resolve()
+            except OSError:
+                continue
+            if resolved == ws or ws in resolved.parents:
+                return True
+        return False
 
     def find_spec(self, fullname, path=None, target=None):
         top = fullname.split(".", 1)[0]
         if os.environ.get("SDD_AGENT_NO_TESTS") == "1" and top in self.blocked:
             raise RuntimeError(f"agent-stage import forbidden by policy: {fullname}")
-        if top == "scrapy" and not pathlib.Path("/workspace/scrapy/__init__.py").is_file():
-            raise ModuleNotFoundError("No module named 'scrapy'", name="scrapy")
+        if top in self.benchmark_tops:
+            if not self._workspace_has_package(top) or not self._workspace_on_sys_path():
+                raise ModuleNotFoundError(f"No module named '{top}'", name=top)
         return None
 
 
@@ -590,19 +617,105 @@ def render_task_compose(
     return doc
 
 
-def detect_masked_scrapy_paths() -> list[str]:
-    res = subprocess.run(
-        [
-            "docker", "run", "--rm", "--network", "none",
-            "--entrypoint", "python3",
-            AGENT_IMAGE, "-c",
-            "import glob, json; print(json.dumps(sorted(glob.glob('/usr/local/lib/python*/site-packages/[sS]crapy*'))))",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
+BENCHMARK_MASK_PREFIXES: tuple[str, ...] = (
+    "scrapy",
+    "requests",
+    "requests_file",
+    "pandas",
+    "matplotlib",
+    "mpl_toolkits",
+    "pylab",
+    "ansible",
+    "ansible_test",
+    "django",
+    "sklearn",
+    "scikit_learn",
+    "click",
+    "fastapi",
+    "networkx",
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _detect_masked_benchmark_paths_for_image(agent_image: str) -> tuple[str, ...]:
+    img_tag_hash = hashlib.sha256(agent_image.encode("utf-8")).hexdigest()[:16]
+    cache_file = Path("/tmp") / f"nlpu-masked-bench-paths-{img_tag_hash}.json"
+    if cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and all(isinstance(x, str) for x in cached) and cached:
+                return tuple(cached)
+        except Exception:
+            pass
+
+    scan_code = (
+        "import glob, json, os\n"
+        f"prefixes = {BENCHMARK_MASK_PREFIXES!r}\n"
+        "hits = []\n"
+        "scan_roots = ['/opt'] + sorted(glob.glob('/usr/local/lib/python*')) + sorted(glob.glob('/usr/lib/python*'))\n"
+        "for scan_root in scan_roots:\n"
+        "    if not os.path.isdir(scan_root):\n"
+        "        continue\n"
+        "    for root, dirs, _files in os.walk(scan_root):\n"
+        "        if root in ('/opt/sdd-tools', '/opt/agent') or root.startswith(('/opt/sdd-tools/', '/opt/agent/')):\n"
+        "            dirs[:] = []\n"
+        "            continue\n"
+        "        base = os.path.basename(root).lower()\n"
+        "        matched = base == 'scrapy-source' or any(\n"
+        "            base == p or base.startswith(p + '-') or base.startswith(p + '.')\n"
+        "            for p in prefixes\n"
+        "        )\n"
+        "        if matched:\n"
+        "            hits.append(root)\n"
+        "            dirs[:] = []\n"
+        "hits = sorted(set(hits))\n"
+        "collapsed = []\n"
+        "for h in hits:\n"
+        "    if not any(h.startswith(parent + '/') for parent in collapsed):\n"
+        "        collapsed.append(h)\n"
+        "print(json.dumps(collapsed))\n"
     )
-    return json.loads(res.stdout.strip())
+    cname = f"nlpu-mask-scan-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+    try:
+        res = subprocess.run(
+            [
+                "docker", "run", "--name", cname, "--network", "none",
+                "--entrypoint", "python3",
+                agent_image, "-c", scan_code,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+    finally:
+        subprocess.Popen(
+            ["docker", "rm", "-f", cname],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    paths = list(json.loads(res.stdout.strip()))
+    try:
+        cache_file.write_text(json.dumps(paths), encoding="utf-8")
+    except OSError:
+        pass
+    return tuple(paths)
+
+
+def detect_masked_benchmark_paths() -> list[str]:
+    """Recursively discover all pre-installed/vendored directories of the 10 benchmark packages inside AGENT_IMAGE.
+
+    Covers top-level `site-packages`, `/opt/scrapy-source`, and nested vendored copies such as
+    `site-packages/pip/_vendor/requests`. Excludes `/opt/sdd-tools` (masked as a root tmpfs in
+    Native/v5 runs, while preserved for `vanilla-speckit` CLI dependencies). Collapses child
+    directories under already-masked parent directories so Docker tmpfs mounts never overlap.
+    """
+    return list(_detect_masked_benchmark_paths_for_image(AGENT_IMAGE))
+
+
+def detect_masked_scrapy_paths() -> list[str]:
+    """Backward-compatible entry point returning all 10-repo masked container directories."""
+    return detect_masked_benchmark_paths()
 
 
 def prepare_split_run(

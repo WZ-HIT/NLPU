@@ -153,6 +153,31 @@ for d in (".git", ".agents"):
     assert p.is_dir() and not any(p.iterdir()), f"/workspace/{d} must be an empty directory"
 sdd_bin = Path("/opt/sdd-tools")
 assert not sdd_bin.exists() or not any(sdd_bin.iterdir()), "/opt/sdd-tools must be masked in native baseline"
+opt_scrapy = Path("/opt/scrapy-source")
+assert not opt_scrapy.exists() or not any(opt_scrapy.iterdir()), "/opt/scrapy-source must be masked in isolated container"
+
+bench_prefixes = (
+    "scrapy", "requests", "requests_file", "pandas", "matplotlib",
+    "mpl_toolkits", "pylab", "ansible", "ansible_test", "django",
+    "sklearn", "scikit_learn", "click", "fastapi", "networkx",
+)
+import glob
+scan_roots = ["/opt", "/tmp"] + sorted(glob.glob("/usr/local/lib/python*")) + sorted(glob.glob("/usr/lib/python*"))
+for scan_root in scan_roots:
+    if not os.path.isdir(scan_root):
+        continue
+    for r, dirs, files in os.walk(scan_root):
+        if r == "/opt/agent" or r.startswith("/opt/agent/"):
+            dirs[:] = []
+            continue
+        base = os.path.basename(r).lower()
+        if base == "scrapy-source" or any(
+            base == p or base.startswith(p + "-") or base.startswith(p + ".")
+            for p in bench_prefixes
+        ):
+            leaked = [fn for fn in files if fn.endswith((".py", ".pyc", ".pyo", ".so"))]
+            if leaked:
+                raise SystemExit(f"Container isolation violation at {r}: {leaked[:5]}")
 PY
 
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$CODEX_HOME"
@@ -175,9 +200,12 @@ base revision (the full task file is also mounted read-only at
 contents as evidence.
 
 Investigate using the available local tools (such as grep, find, or
-python3 when rg is unavailable). You may write temporary static-analysis
-scripts under /scratch. Do not modify the repository, run tests,
-install dependencies, or access external sources.
+python3 when rg is unavailable). Project runtime dependencies are
+intentionally not pre-installed in the container Python environment; use
+python3 for static/AST/text inspection of /workspace rather than
+importing project runtime libraries. You may write temporary
+static-analysis scripts under /scratch. Do not modify the repository,
+run tests, install dependencies, or access external sources.
 
 Report existing source test functions or methods only. Count each
 parameterized source method once. Exclude helpers, fixtures, newly
