@@ -242,8 +242,8 @@ class V5VerifyPipelineOfflineTests(unittest.TestCase):
             self.assertFalse(g_two_named["gate_c_triggered"])
             self.assertFalse(g_two_named["gate_d_triggered"])
 
-            # Case C: Small 2-3 method co-selection is protected from Gate-D pruning;
-            # large >=10 selection or >=6 multi-file indirect propagation triggers Gate-D!
+            # Case C: Small/medium focused selections (<= 24 methods) are protected from Gate-D pruning;
+            # large multi-file dependency-propagation avalanches (>= 25 across >= 4 files) trigger Gate-D!
             task_exc = "Raise `ValueError` instead of `AssertionError` in `make_option`."
             id_small_pair = id_res.resolve_test_identity_list(
                 repo,
@@ -253,22 +253,23 @@ class V5VerifyPipelineOfflineTests(unittest.TestCase):
             self.assertFalse(g_small_pair["gate_c_triggered"])
             self.assertFalse(g_small_pair["gate_d_triggered"])
 
-            for fi in range(1, 5):
-                (repo / f"tests/test_ind_{fi}.py").write_text(
-                    "def test_ind_a():\n    assert True\n\ndef test_ind_b():\n    assert True\n",
-                    encoding="utf-8",
-                )
-            id_multi_indirect = id_res.resolve_test_identity_list(
-                repo,
-                [
-                    f"tests/test_ind_{fi}.py::{fn}"
-                    for fi in range(1, 4)
-                    for fn in ("test_ind_a", "test_ind_b")
-                ],
-            )
-            g_multi_ind = vd.evaluate_v5_gates(repo, task_exc, "1A_FULL_PROSE", id_multi_indirect)
-            self.assertTrue(g_multi_ind["gate_d_triggered"])
-            self.assertEqual(g_multi_ind["gate_d_reasons"][0]["code"], "D1_SHARED_INDIRECT_DEPENDENCY")
+            avalanche_ids: list[str] = []
+            for fi in range(1, 6):
+                defs = "\n\n".join(f"def test_ind_{k}():\n    assert True" for k in range(1, 6))
+                (repo / f"tests/test_ind_{fi}.py").write_text(defs + "\n", encoding="utf-8")
+                for k in range(1, 6):
+                    avalanche_ids.append(f"tests/test_ind_{fi}.py::test_ind_{k}")
+
+            # 10 methods across 2 files -> still protected from Gate-D
+            id_ten_two_files = id_res.resolve_test_identity_list(repo, avalanche_ids[:10])
+            g_ten = vd.evaluate_v5_gates(repo, task_exc, "1A_FULL_PROSE", id_ten_two_files)
+            self.assertFalse(g_ten["gate_d_triggered"])
+
+            # 25 methods across 5 files -> triggers D1_DEPENDENCY_AVALANCHE
+            id_avalanche = id_res.resolve_test_identity_list(repo, avalanche_ids)
+            g_avalanche = vd.evaluate_v5_gates(repo, task_exc, "1A_FULL_PROSE", id_avalanche)
+            self.assertTrue(g_avalanche["gate_d_triggered"])
+            self.assertEqual(g_avalanche["gate_d_reasons"][0]["code"], "D1_DEPENDENCY_AVALANCHE")
 
             # Case D: Empty draft with explicit `test_keyword_flag` in task -> triggers C1 + C2
             id_empty = id_res.resolve_test_identity_list(repo, [])
@@ -379,6 +380,35 @@ class V5VerifyPipelineOfflineTests(unittest.TestCase):
                     "tests/test_suite.py::test_newly_added",
                 ],
             )
+
+            # Arm E single-gate action-space parity with C (gate_c=True, gate_d=False) and D (gate_c=False, gate_d=True)
+            res_e_c_only = vd.validate_and_apply_delta_patch(
+                repo_root=repo,
+                p0=p0,
+                clusters=clusters,
+                patch_obj=patch,
+                arm="E",
+                gate_c_triggered=True,
+                gate_d_triggered=False,
+            )
+            self.assertEqual(res_e_c_only["p1"], res_c["p1"])
+
+            res_e_d_only = vd.validate_and_apply_delta_patch(
+                repo_root=repo,
+                p0=p0,
+                clusters=clusters,
+                patch_obj=patch,
+                arm="E",
+                gate_c_triggered=False,
+                gate_d_triggered=True,
+            )
+            self.assertEqual(res_e_d_only["p1"], res_d["p1"])
+
+            # Cryptographic freeze manifest round-trip check
+            freeze_path = repo / "v5-final-freeze.json"
+            fdoc = v5.write_v5_final_freeze_manifest(freeze_path, note="unit-test freeze")
+            vdoc = v5.verify_v5_final_freeze_manifest(freeze_path)
+            self.assertEqual(fdoc["locked_module_sha256"], vdoc["locked_module_sha256"])
 
     def test_negative_specificity_never_counts_unsealed_failures_and_damage_rate_works(self) -> None:
         tids = ["neg_1", "neg_2", "neg_3_unsealed"]

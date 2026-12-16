@@ -553,28 +553,25 @@ def evaluate_v5_gates(
         if non_std_roots:
             structural_notes["discovered_test_roots"] = non_std_roots
 
-    # -------------------- Gate-D (Scale & Cross-File Dependency-Propagation Triggers) --------------------
-    # Rule: Protect singletons AND small focused multi-method edits (2..9 methods in 1-2 files);
-    # trigger Gate-D only on genuine large-scale selections (>= 10) or multi-file indirect propagation.
-    if len(p0) >= 6:
+    # -------------------- Gate-D (Multi-File Dependency-Propagation Avalanche Fuse) --------------------
+    # Rule: Protect singletons AND focused 2..24 method PR updates; trigger Gate-D ONLY on
+    # large multi-file dependency-propagation avalanches (|P0| >= 25 across >= 4 files).
+    if len(p0) >= 25 and len(p0_files) >= 4:
         indirect_ids = [
             c for c in p0 if not cand_profs[c]["has_direct_in_body_target"]
         ]
-        if len(p0) >= 10:
-            gate_d_reasons.append({
-                "code": "D1_LARGE_SELECTION",
-                "detail": f"P0 selects {len(p0)} test methods across {len(p0_files)} file(s); check clusters for concrete counterevidence.",
-                "count": len(p0),
-                "cluster_count": len(prof_pack["clusters"]),
-            })
-        if len(p0_files) >= 3 and len(indirect_ids) >= 4:
-            gate_d_reasons.append({
-                "code": "D1_SHARED_INDIRECT_DEPENDENCY",
-                "detail": f"{len(indirect_ids)} candidates across {len(p0_files)} files lack direct target call/import/patch and may rely only on shared fixtures or module imports.",
-                "indirect_count": len(indirect_ids),
-                "file_count": len(p0_files),
-                "sample_indirect_ids": indirect_ids[:8],
-            })
+        gate_d_reasons.append({
+            "code": "D1_DEPENDENCY_AVALANCHE",
+            "detail": (
+                f"P0 selects {len(p0)} test methods across {len(p0_files)} files "
+                f"({len(indirect_ids)} without direct in-body target symbol hits); "
+                "inspect AST equivalence clusters for concrete counterevidence."
+            ),
+            "count": len(p0),
+            "file_count": len(p0_files),
+            "indirect_count": len(indirect_ids),
+            "cluster_count": len(prof_pack["clusters"]),
+        })
 
     return {
         "p0_count": len(p0),
@@ -643,6 +640,8 @@ def validate_and_apply_delta_patch(
     patch_obj: dict[str, Any],
     arm: str,
     graph: dict[str, Any] | None = None,
+    gate_c_triggered: bool | None = None,
+    gate_d_triggered: bool | None = None,
 ) -> dict[str, Any]:
     """Validate every add/remove entry against Base source evidence and compute P₁ = (P₀ ∪ Add) \\ Remove."""
     if arm not in {"C", "D", "E"}:
@@ -652,12 +651,15 @@ def validate_and_apply_delta_patch(
     cluster_map = {c["cluster_id"]: c for c in clusters}
     lazy_graph = graph
 
+    eff_allow_add = (arm == "C") or (arm == "E" and (True if gate_c_triggered is None else bool(gate_c_triggered)))
+    eff_allow_rem = (arm == "D") or (arm == "E" and (True if gate_d_triggered is None else bool(gate_d_triggered)))
+
     valid_adds: list[dict[str, Any]] = []
     rejected_adds: list[dict[str, Any]] = []
     valid_removes: list[dict[str, Any]] = []
     rejected_removes: list[dict[str, Any]] = []
 
-    if arm in {"C", "E"}:
+    if eff_allow_add:
         for entry in patch_obj.get("add", []):
             if not isinstance(entry, dict):
                 rejected_adds.append({"entry": entry, "reason": "NOT_DICT"})
@@ -687,7 +689,7 @@ def validate_and_apply_delta_patch(
         for entry in patch_obj.get("add", []):
             rejected_adds.append({"entry": entry, "reason": f"ARM_{arm}_FORBIDS_ADD"})
 
-    if arm in {"D", "E"}:
+    if eff_allow_rem:
         for entry in patch_obj.get("remove", []):
             if not isinstance(entry, dict):
                 rejected_removes.append({"entry": entry, "reason": "NOT_DICT"})
@@ -861,6 +863,8 @@ def _cli_main() -> int:
             clusters=pack.get("clusters", []),
             patch_obj=patch_obj,
             arm=pack.get("arm", "E"),
+            gate_c_triggered=bool(pack.get("gate_c_triggered", True)),
+            gate_d_triggered=bool(pack.get("gate_d_triggered", True)),
         )
         ok = not res["rejected_adds"] and not res["rejected_removes"]
         print(json.dumps({"valid": ok, **res}, ensure_ascii=False, indent=2))

@@ -412,13 +412,9 @@ def render_v5_delta_prompt(
     lines.extend([
         "",
         "Three-State Epistemic Rule (CRITICAL):",
-        "1. CONFIRMED_EDIT:",
-        "   (a) Direct breaking or maintenance impact: existing assertion, exception, signature, mock target, warning under strict filterwarnings, or explicit test-refactoring scope directly affects this method body -> KEEP (or ADD if missing).",
-        "   (b) Established In-Place Host (when modifying/fixing an EXISTING symbol or improving module test coverage): an existing `@pytest.mark.parametrize` table or dedicated contract/validation/precision test method in /workspace already tests that target symbol's exact behavior dimension and only lacks the new boundary case or assertion -> ADD that canonical host method (do NOT dismiss it merely because old inputs still pass!).",
+        "1. CONFIRMED_EDIT: Direct assertion/exception/signature/mock/annotation conflict or explicit task scope -> KEEP (or ADD if missing).",
         "2. CONFIRMED_NO_EDIT: Concrete source counterevidence proves this test method body needs NO edit -> REMOVE.",
-        "3. INSUFFICIENT_EVIDENCE:",
-        "   - For items ALREADY in P0: if neither must-edit nor concrete counterevidence is proven -> KEEP P0 UNCHANGED.",
-        "   - For empty P0 (`P0 = []`): if the task introduces a brand-new standalone function/class/feature/command/module that has NO existing `@parametrize` table or dedicated contract test method for that specific behavior in /workspace (true add-only new test), or is a pure internal fix with only orthogonal callers -> KEEP `\"add\": []` (never pad weak neighbours!).",
+        "3. INSUFFICIENT_EVIDENCE: Cannot prove must-edit AND cannot prove concrete counterevidence -> KEEP P0 UNCHANGED.",
         "Both additions and removals require independent `/workspace` `file:line` evidence.",
         "",
         f"--- Frozen Initial Draft P0 (count = {len(p0)}) ---",
@@ -448,24 +444,22 @@ def render_v5_delta_prompt(
             )
 
     if allow_add:
-        touched_files = list((pack.get("pass1_trace") or {}).get("touched_py_files") or [])
         lines.extend([
             "",
             "--- Active Gate-C Omission Checks (Additions Permitted) ---",
             json.dumps(pack.get("gate_c_reasons", []), ensure_ascii=False, indent=2),
-            f"Files already visited during Pass 1: {touched_files[:15] if touched_files else '(none recorded)'}",
         ])
         if pack.get("structural_notes"):
             lines.extend([
                 "Supplementary structural facts:",
                 json.dumps(pack["structural_notes"], ensure_ascii=False, indent=2),
             ])
-        lines.extend([
-            "Omission Guidance:",
-            "- Re-examine the flagged gap(s) and the test files already visited in Pass 1.",
-            "- Do NOT reflexively conclude 'old inputs still pass, so a brand-new regression test will be written -> add: []': when an existing function/class already has a dedicated `@pytest.mark.parametrize` table or canonical validation/precision/contract test method for that exact aspect (or when the task asks to improve test coverage of existing modules), developers extend that established test method in-place.",
-            "- Conversely, leave `\"add\": []` when the task adds a genuinely new standalone API/feature/module with no existing dedicated contract test or `@parametrize` table for that behavior, or when existing tests only exercise unrelated callers. When adding an in-place host for a single uncovered branch, select only the most specific canonical host method(s) rather than spraying siblings.",
-        ])
+        lines.append(
+            "Omission Guidance: Check each flagged gap against /workspace. Add an existing `def test_*` "
+            "method ONLY if its own method body requires modification (or serves as the established "
+            "parameterized/symmetric host for the requirement). If all existing tests remain valid without "
+            "in-body edits (e.g. brand-new test or production-only fix), leave `\"add\": []`."
+        )
     else:
         lines.extend([
             "",
@@ -744,6 +738,8 @@ def prepare_v5_arm_run(
     output_dir: Path,
     round_tag: str = "",
     reuse_sealed_from_dir: Path | None = None,
+    reuse_single_gate_c_dir: Path | None = None,
+    reuse_single_gate_d_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Prepare a Stage-2 verification directory (`B`, `C`, `D`, or `E`) branched from frozen `stage1_dir`."""
     if arm not in SUPPORTED_V5_ARMS:
@@ -854,19 +850,42 @@ def prepare_v5_arm_run(
                 )
             )
             (t_dir / "prompt.txt").write_text(prompt_txt, encoding="utf-8")
-            if reuse_sealed_from_dir is not None:
-                prev_td = reuse_sealed_from_dir / "tasks" / tid
+            cand_reuse_dir: Path | None = reuse_sealed_from_dir
+            reuse_source_arm: str | None = None
+            if cand_reuse_dir is None and arm == "E":
+                if bool(row.get("gate_c_triggered")) and not bool(row.get("gate_d_triggered")) and reuse_single_gate_c_dir is not None:
+                    cand_reuse_dir = reuse_single_gate_c_dir
+                    reuse_source_arm = "C"
+                elif bool(row.get("gate_d_triggered")) and not bool(row.get("gate_c_triggered")) and reuse_single_gate_d_dir is not None:
+                    cand_reuse_dir = reuse_single_gate_d_dir
+                    reuse_source_arm = "D"
+            if cand_reuse_dir is not None:
+                prev_td = cand_reuse_dir / "tasks" / tid
                 prev_vf = prev_td / "output/v5-final.json"
                 prev_seal = prev_td / "seal.json"
-                if prev_vf.is_file() and prev_seal.is_file() and read_json(prev_seal).get("p2_invoked") is True:
+                prev_prompt = prev_td / "prompt.txt"
+                prompt_matches = (
+                    True
+                    if reuse_source_arm is None
+                    else (prev_prompt.is_file() and prev_prompt.read_text(encoding="utf-8") == prompt_txt)
+                )
+                if prompt_matches and prev_vf.is_file() and prev_seal.is_file() and read_json(prev_seal).get("p2_invoked") is True:
                     shutil.rmtree(out_attempt_dir, ignore_errors=True)
                     shutil.copytree(prev_td / "output", out_attempt_dir)
                     shutil.rmtree(plan_dir, ignore_errors=True)
                     shutil.copytree(prev_td / "planning-artifacts", plan_dir)
-                    shutil.copy2(prev_seal, t_dir / "seal.json")
+                    vf_doc = read_json(out_attempt_dir / "v5-final.json")
+                    seal_doc = read_json(prev_seal)
+                    if reuse_source_arm is not None:
+                        vf_doc["arm"] = arm
+                        vf_doc["reused_identical_single_gate_arm"] = reuse_source_arm
+                        write_json(out_attempt_dir / "v5-final.json", vf_doc)
+                        seal_doc["arm"] = arm
+                        seal_doc["reused_identical_single_gate_arm"] = reuse_source_arm
+                    write_json(t_dir / "seal.json", seal_doc)
                     with sqlite3.connect(output_dir / "ledger.sqlite3") as rdb:
                         rdb.execute("CREATE TABLE IF NOT EXISTS runs (task_id TEXT PRIMARY KEY, state TEXT NOT NULL, detail TEXT NOT NULL)")
-                        rdb.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)", (tid, "DETECT_SEALED", prev_seal.read_text(encoding="utf-8")))
+                        rdb.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, ?)", (tid, "DETECT_SEALED", json.dumps(seal_doc)))
         elif row["p0_sealed"]:
             passthrough_count += 1
             # Pre-seal deterministic passthrough P1 = P0 (zero Stage-2 LLM call)
@@ -1112,6 +1131,8 @@ def run_authorized_v5_arm(
                         clusters=pack.get("clusters", []),
                         patch_obj=patch_obj,
                         arm=arm,
+                        gate_c_triggered=bool(pack.get("gate_c_triggered", True)),
+                        gate_d_triggered=bool(pack.get("gate_d_triggered", True)),
                     )
                     p1 = applied["p1"]
                     delta_detail = applied
@@ -1499,6 +1520,19 @@ def evaluate_v5_suite(
     with_issue_ids = [r["task_id"] for r in triage["tasks"] if r.get("has_inlined_issues")]
     without_issue_ids = [r["task_id"] for r in triage["tasks"] if not r.get("has_inlined_issues")]
 
+    split_by_tid: dict[str, str] = {}
+    repo_by_tid: dict[str, str] = {r["task_id"]: r["repo"] for r in triage["tasks"]}
+    sm_path = data_root / "split-manifest.json"
+    if sm_path.is_file():
+        sm_doc = read_json(sm_path)
+        for rec in sm_doc.get("records", []):
+            split_by_tid[rec["task_id"]] = rec["split"]
+            repo_by_tid.setdefault(rec["task_id"], rec["repo"])
+    id_test_ids = [tid for tid in task_ids if split_by_tid.get(tid) == "id_test"]
+    ood_test_ids = [tid for tid in task_ids if split_by_tid.get(tid) == "ood_test"]
+    has_id_ood = bool(id_test_ids and ood_test_ids)
+    repos_sorted = sorted({repo_by_tid[tid] for tid in task_ids if tid in repo_by_tid})
+
     p0_sealed = {r["task_id"]: bool(r["p0_sealed"]) for r in triage["tasks"]}
     a_raw_preds = {r["task_id"]: set(r.get("a_raw") or []) for r in triage["tasks"]}
     p0_preds = {r["task_id"]: set(r.get("p0") or []) for r in triage["tasks"]}
@@ -1534,7 +1568,7 @@ def evaluate_v5_suite(
         }
 
     if is_negative_set:
-        neg_out = {
+        neg_out: dict[str, Any] = {
             "schema": "v5-negative-aggregate-evaluation-v1",
             "evaluated_at": now_utc(),
             "total_tasks": len(task_ids),
@@ -1555,6 +1589,24 @@ def evaluate_v5_suite(
                 for arm, preds in arm_preds.items()
             },
         }
+        if has_id_ood:
+            neg_out["A_by_split"] = {
+                "id_test": evaluate_negative_specificity(
+                    task_ids=id_test_ids, p0_by_tid=p0_preds, arm_preds_by_tid=p0_preds, p0_sealed_by_tid=p0_sealed
+                ),
+                "ood_test": evaluate_negative_specificity(
+                    task_ids=ood_test_ids, p0_by_tid=p0_preds, arm_preds_by_tid=p0_preds, p0_sealed_by_tid=p0_sealed
+                ),
+            }
+            for arm, preds in arm_preds.items():
+                neg_out["arms"][arm]["by_split"] = {
+                    "id_test": evaluate_negative_specificity(
+                        task_ids=id_test_ids, p0_by_tid=p0_preds, arm_preds_by_tid=preds, p0_sealed_by_tid=p0_sealed
+                    ),
+                    "ood_test": evaluate_negative_specificity(
+                        task_ids=ood_test_ids, p0_by_tid=p0_preds, arm_preds_by_tid=preds, p0_sealed_by_tid=p0_sealed
+                    ),
+                }
         return neg_out
 
     out: dict[str, Any] = {
@@ -1567,16 +1619,31 @@ def evaluate_v5_suite(
             "all": _aggregate_positive_scores(task_ids, p0_preds, golds_by_tid, p0_sealed),
             "with_issue": _aggregate_positive_scores(with_issue_ids, p0_preds, golds_by_tid, p0_sealed),
             "without_issue": _aggregate_positive_scores(without_issue_ids, p0_preds, golds_by_tid, p0_sealed),
+            "by_repo": {
+                rp: _aggregate_positive_scores(
+                    [tid for tid in task_ids if repo_by_tid.get(tid) == rp], p0_preds, golds_by_tid, p0_sealed
+                )
+                for rp in repos_sorted
+            },
         },
         "arms": {},
         "contrasts": {},
     }
+    if has_id_ood:
+        out["A"]["id_test"] = _aggregate_positive_scores(id_test_ids, p0_preds, golds_by_tid, p0_sealed)
+        out["A"]["ood_test"] = _aggregate_positive_scores(ood_test_ids, p0_preds, golds_by_tid, p0_sealed)
 
     for arm, preds in arm_preds.items():
-        out["arms"][arm] = {
+        arm_entry: dict[str, Any] = {
             "all": _aggregate_positive_scores(task_ids, preds, golds_by_tid, p0_sealed),
             "with_issue": _aggregate_positive_scores(with_issue_ids, preds, golds_by_tid, p0_sealed),
             "without_issue": _aggregate_positive_scores(without_issue_ids, preds, golds_by_tid, p0_sealed),
+            "by_repo": {
+                rp: _aggregate_positive_scores(
+                    [tid for tid in task_ids if repo_by_tid.get(tid) == rp], preds, golds_by_tid, p0_sealed
+                )
+                for rp in repos_sorted
+            },
             "vs_A_process": compute_paired_process_metrics(
                 task_ids=task_ids,
                 p0_by_tid=p0_preds,
@@ -1586,6 +1653,16 @@ def evaluate_v5_suite(
             ),
             "telemetry": arm_telemetry[arm],
         }
+        if has_id_ood:
+            arm_entry["id_test"] = _aggregate_positive_scores(id_test_ids, preds, golds_by_tid, p0_sealed)
+            arm_entry["ood_test"] = _aggregate_positive_scores(ood_test_ids, preds, golds_by_tid, p0_sealed)
+            arm_entry["vs_A_id_test"] = compute_paired_process_metrics(
+                task_ids=id_test_ids, p0_by_tid=p0_preds, p1_by_tid=preds, golds_by_tid=golds_by_tid, p0_sealed_by_tid=p0_sealed
+            )
+            arm_entry["vs_A_ood_test"] = compute_paired_process_metrics(
+                task_ids=ood_test_ids, p0_by_tid=p0_preds, p1_by_tid=preds, golds_by_tid=golds_by_tid, p0_sealed_by_tid=p0_sealed
+            )
+        out["arms"][arm] = arm_entry
 
     # Headline mechanistic contrast E - B when both E and B are present
     if "E" in arm_preds and "B" in arm_preds:
@@ -1596,6 +1673,13 @@ def evaluate_v5_suite(
             golds_by_tid=golds_by_tid,
             p0_sealed_by_tid=p0_sealed,
         )
+        if has_id_ood:
+            out["contrasts"]["E_minus_B_id_test"] = compute_paired_process_metrics(
+                task_ids=id_test_ids, p0_by_tid=arm_preds["B"], p1_by_tid=arm_preds["E"], golds_by_tid=golds_by_tid, p0_sealed_by_tid=p0_sealed
+            )
+            out["contrasts"]["E_minus_B_ood_test"] = compute_paired_process_metrics(
+                task_ids=ood_test_ids, p0_by_tid=arm_preds["B"], p1_by_tid=arm_preds["E"], golds_by_tid=golds_by_tid, p0_sealed_by_tid=p0_sealed
+            )
 
     return out
 
@@ -1745,6 +1829,190 @@ def execute_v5_dev_model_suite(
     return combined
 
 
+def write_v5_final_freeze_manifest(out_path: Path, *, note: str = "User approved V5-2 2-round Dev freeze") -> dict[str, Any]:
+    """Write cryptographic freeze manifest locking v5 static verification rules & prompts before V5-3 Test runs."""
+    v5_pub_dir = BENCH / "batch/public_v5"
+    doc = {
+        "schema": "v5-final-freeze-manifest-v1",
+        "frozen_at": now_utc(),
+        "note": note,
+        "frozen_policy": {
+            "stage1": "Isolated Native Codex free exploration (250k tokens, 2700s, 10-package + vendored masking)",
+            "identity_canonicalization": "AST + MRO canonicalization (VALID_DIRECT, VALID_INHERITED_NORMALIZED, INVALID_*)",
+            "gate_c": "Demand-coupled omission checks (C1..C5) with strict direct-impact CONFIRMED_EDIT prompt",
+            "gate_d": "D1_DEPENDENCY_AVALANCHE (len(P0) >= 25 and len(files(P0)) >= 4) with counterevidence removal",
+            "stage2_budget": {"rollout_limit_tokens": ROLLOUT_LIMIT_TOKENS_P2, "timeout_seconds": TIMEOUT_SECONDS_P2},
+        },
+        "locked_module_sha256": {
+            "identity_resolver.py": sha256_file(v5_pub_dir / "identity_resolver.py"),
+            "verify_draft.py": sha256_file(v5_pub_dir / "verify_draft.py"),
+            "v5_verify_pipeline.py": sha256_file(Path(__file__).resolve()),
+        },
+    }
+    write_json(out_path, doc)
+    return doc
+
+
+def verify_v5_final_freeze_manifest(freeze_path: Path) -> dict[str, Any]:
+    """Assert locked SHA-256 digests of frozen v5 modules match `v5-final-freeze.json` prior to Test execution."""
+    if not freeze_path.is_file():
+        raise FileNotFoundError(f"Missing v5 freeze manifest: {freeze_path}")
+    doc = read_json(freeze_path)
+    expected = doc.get("locked_module_sha256") or {}
+    v5_pub_dir = BENCH / "batch/public_v5"
+    actual = {
+        "identity_resolver.py": sha256_file(v5_pub_dir / "identity_resolver.py"),
+        "verify_draft.py": sha256_file(v5_pub_dir / "verify_draft.py"),
+        "v5_verify_pipeline.py": sha256_file(Path(__file__).resolve()),
+    }
+    for k, exp_hash in expected.items():
+        if actual.get(k) != exp_hash:
+            raise RuntimeError(f"Freeze hash mismatch on {k}: expected {exp_hash}, got {actual.get(k)}")
+    return doc
+
+
+def prepare_v5_test_model_stage1(
+    *,
+    suite_root: Path,
+    model_profile: str,
+    pos_data_root: Path,
+    neg_data_root: Path,
+) -> dict[str, Any]:
+    """Idempotently prepare and offline-probe Stage-1 (`A`) directories for `T1 Active Test-93` and `T2 Negative Test-80`."""
+    spec = resolve_model_profile(model_profile)
+    m_root = suite_root / spec.profile_name
+    pos_s1 = m_root / "pos_test93__A_stage1"
+    neg_s1 = m_root / "neg_test80__A_stage1"
+
+    for s1_dir, d_root in ((pos_s1, pos_data_root), (neg_s1, neg_data_root)):
+        if not s1_dir.exists():
+            prepare_baseline_split_run(
+                data_root=d_root,
+                split_name="test_all",
+                baseline_method="native",
+                output_dir=s1_dir,
+                subset_mode="active",
+                model_profile=spec.profile_name,
+            )
+        if not (s1_dir / "offline-acceptance.json").is_file():
+            run_baseline_offline_probes(s1_dir)
+
+    return {
+        "model_profile": spec.profile_name,
+        "pos_stage1_dir": str(pos_s1),
+        "neg_stage1_dir": str(neg_s1),
+    }
+
+
+def execute_v5_test_model_suite(
+    *,
+    suite_root: Path,
+    freeze_manifest: Path,
+    model_profile: str,
+    pos_data_root: Path,
+    neg_data_root: Path,
+    authorize_live: bool = False,
+    max_parallel: int = 5,
+    slot_base: int = 20,
+    note: str = "Explicitly authorized by user for Milestone V5-3 frozen Test-93 + Neg-Test-80 evaluation",
+) -> dict[str, Any]:
+    """Run cryptographically frozen V5-3 Test suite (`T1 Active Test-93` A-E + `T2 Negative Test-80` A/E) for one model."""
+    if not authorize_live:
+        raise RuntimeError("Pass --authorize-live-models explicitly")
+    freeze_doc = verify_v5_final_freeze_manifest(freeze_manifest)
+    spec = resolve_model_profile(model_profile)
+    m_root = suite_root / spec.profile_name
+    pos_s1 = m_root / "pos_test93__A_stage1"
+    neg_s1 = m_root / "neg_test80__A_stage1"
+    assert (pos_s1 / "offline-acceptance.json").is_file(), f"Run prepare-test-stage1 first for {pos_s1}"
+    assert (neg_s1 / "offline-acceptance.json").is_file(), f"Run prepare-test-stage1 first for {neg_s1}"
+
+    # 1. Stage-1 T1 Active Test-93 (A)
+    print(f"[{spec.profile_name}] Authorizing & running Stage-1 T1 Active Test-93 (A)...", flush=True)
+    authorize_baseline_output(pos_s1, note=note)
+    run_authorized_baseline_targets(
+        pos_s1, authorize_live=True, max_parallel=max_parallel, slot_base=slot_base
+    )
+    print(f"[{spec.profile_name}] Triaging T1 Active Test-93 P0...", flush=True)
+    pos_triage = freeze_p0_and_triage(stage1_dir=pos_s1, data_root=pos_data_root)
+
+    # 2. Stage-2 T1 Active Test-93 Arms B, C, D, E (with exact prompt-verified single-gate C/D reuse for E)
+    pos_arm_dirs: dict[str, Path] = {}
+    for idx_a, arm in enumerate(("B", "C", "D", "E"), start=1):
+        adir = m_root / f"pos_test93__arm_{arm}"
+        pos_arm_dirs[arm] = adir
+        if not (adir / "plan.json").is_file():
+            prepare_v5_arm_run(
+                stage1_dir=pos_s1,
+                arm=arm,
+                output_dir=adir,
+                reuse_single_gate_c_dir=(pos_arm_dirs.get("C") if arm == "E" else None),
+                reuse_single_gate_d_dir=(pos_arm_dirs.get("D") if arm == "E" else None),
+            )
+        authorize_v5_arm(adir, note=note)
+        print(f"[{spec.profile_name}] Running Stage-2 T1 Active Test-93 Arm {arm}...", flush=True)
+        run_authorized_v5_arm(
+            adir,
+            authorize_live=True,
+            max_parallel=max_parallel,
+            slot_base=slot_base + idx_a * 10,
+        )
+
+    pos_eval = evaluate_v5_suite(
+        stage1_dir=pos_s1,
+        data_root=pos_data_root,
+        arm_dirs=pos_arm_dirs,
+        is_negative_set=False,
+    )
+    write_json(m_root / "v5-pos-test93-evaluation.json", pos_eval)
+
+    # 3. Stage-1 T2 Negative Test-80 (A) + Stage-2 Arm E
+    print(f"[{spec.profile_name}] Authorizing & running Stage-1 T2 Negative Test-80 (A)...", flush=True)
+    authorize_baseline_output(neg_s1, note=note)
+    run_authorized_baseline_targets(
+        neg_s1, authorize_live=True, max_parallel=max_parallel, slot_base=slot_base + 50
+    )
+    print(f"[{spec.profile_name}] Triaging T2 Negative Test-80 P0...", flush=True)
+    neg_triage = freeze_p0_and_triage(stage1_dir=neg_s1, data_root=neg_data_root)
+
+    neg_e_dir = m_root / "neg_test80__arm_E"
+    if not (neg_e_dir / "plan.json").is_file():
+        prepare_v5_arm_run(stage1_dir=neg_s1, arm="E", output_dir=neg_e_dir)
+    authorize_v5_arm(neg_e_dir, note=note)
+    print(f"[{spec.profile_name}] Running Stage-2 T2 Negative Test-80 Arm E...", flush=True)
+    run_authorized_v5_arm(
+        neg_e_dir,
+        authorize_live=True,
+        max_parallel=max_parallel,
+        slot_base=slot_base + 60,
+    )
+
+    neg_eval = evaluate_v5_suite(
+        stage1_dir=neg_s1,
+        data_root=neg_data_root,
+        arm_dirs={"E": neg_e_dir},
+        is_negative_set=True,
+    )
+    write_json(m_root / "v5-neg-test80-evaluation.json", neg_eval)
+
+    combined = {
+        "schema": "v5-test-model-evaluation-v1",
+        "completed_at": now_utc(),
+        "freeze_manifest_sha256": sha256_file(freeze_manifest),
+        "frozen_at": freeze_doc["frozen_at"],
+        "model_profile": spec.profile_name,
+        "model_slug": spec.model_slug,
+        "positive_test93_triage_summary": {k: v for k, v in pos_triage.items() if k != "tasks"},
+        "negative_test80_triage_summary": {k: v for k, v in neg_triage.items() if k != "tasks"},
+        "positive_test93": pos_eval,
+        "negative_test80": neg_eval,
+    }
+    out_comb = m_root / "v5-test-evaluation.json"
+    write_json(out_comb, combined)
+    print(f"[{spec.profile_name}] TEST COMPLETE -> {out_comb}", flush=True)
+    return combined
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Native+Verify v5 pipeline CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1791,6 +2059,27 @@ def _main() -> int:
     p_rds.add_argument("--slot-base", type=int, default=20)
     p_rds.add_argument("--round-tag", default="", help="Optional Stage-2 calibration round tag, e.g. r2")
     p_rds.add_argument("--note", default="Explicitly authorized by user for Milestone V5-2 Dev suite")
+
+    p_wfz = sub.add_parser("write-freeze", help="Write cryptographic v5-final-freeze.json manifest")
+    p_wfz.add_argument("--out", type=Path, required=True)
+    p_wfz.add_argument("--note", default="User approved V5-2 2-round Dev freeze")
+
+    p_pts = sub.add_parser("prepare-test-stage1", help="Prepare & offline-probe Stage-1 T1 Test-93 + T2 Neg-Test-80")
+    p_pts.add_argument("--suite-root", type=Path, required=True)
+    p_pts.add_argument("--model-profile", required=True)
+    p_pts.add_argument("--pos-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/ten-repo-data-20261204-v1"))
+    p_pts.add_argument("--neg-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/v4-negative-data-20261208-v1"))
+
+    p_rts = sub.add_parser("run-test-model", help="Run frozen V5-3 Test suite (Test-93 A-E + Neg-Test-80 A/E) for one model")
+    p_rts.add_argument("--suite-root", type=Path, required=True)
+    p_rts.add_argument("--freeze-manifest", type=Path, required=True)
+    p_rts.add_argument("--model-profile", required=True)
+    p_rts.add_argument("--pos-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/ten-repo-data-20261204-v1"))
+    p_rts.add_argument("--neg-data-root", type=Path, default=Path("/data2/wangzuohit/NLPU-experiments/v4-negative-data-20261208-v1"))
+    p_rts.add_argument("--authorize-live-models", action="store_true")
+    p_rts.add_argument("--max-parallel", type=int, default=5)
+    p_rts.add_argument("--slot-base", type=int, default=20)
+    p_rts.add_argument("--note", default="Explicitly authorized by user for Milestone V5-3 frozen Test-93 + Neg-Test-80 evaluation")
 
     args = parser.parse_args()
     if args.cmd == "triage-p0":
@@ -1859,6 +2148,43 @@ def _main() -> int:
             "pos_E_macro_f1": res["positive_dev33"]["arms"]["E"]["all"]["macro_f1"],
             "neg_A_specificity": res["negative_dev30"]["A"]["specificity_over_all"],
             "neg_E_specificity": res["negative_dev30"]["arms"]["E"]["specificity"]["specificity_over_all"],
+        }, indent=2))
+        return 0
+    if args.cmd == "write-freeze":
+        res = write_v5_final_freeze_manifest(args.out, note=args.note)
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "prepare-test-stage1":
+        res = prepare_v5_test_model_stage1(
+            suite_root=args.suite_root,
+            model_profile=args.model_profile,
+            pos_data_root=args.pos_data_root,
+            neg_data_root=args.neg_data_root,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "run-test-model":
+        res = execute_v5_test_model_suite(
+            suite_root=args.suite_root,
+            freeze_manifest=args.freeze_manifest,
+            model_profile=args.model_profile,
+            pos_data_root=args.pos_data_root,
+            neg_data_root=args.neg_data_root,
+            authorize_live=args.authorize_live_models,
+            max_parallel=args.max_parallel,
+            slot_base=args.slot_base,
+            note=args.note,
+        )
+        print(json.dumps({
+            "model_profile": res["model_profile"],
+            "completed_at": res["completed_at"],
+            "pos_A_macro_f1": res["positive_test93"]["A"]["all"]["macro_f1"],
+            "pos_B_macro_f1": res["positive_test93"]["arms"]["B"]["all"]["macro_f1"],
+            "pos_C_macro_f1": res["positive_test93"]["arms"]["C"]["all"]["macro_f1"],
+            "pos_D_macro_f1": res["positive_test93"]["arms"]["D"]["all"]["macro_f1"],
+            "pos_E_macro_f1": res["positive_test93"]["arms"]["E"]["all"]["macro_f1"],
+            "neg_A_specificity": res["negative_test80"]["A"]["specificity_over_all"],
+            "neg_E_specificity": res["negative_test80"]["arms"]["E"]["specificity"]["specificity_over_all"],
         }, indent=2))
         return 0
     return 0

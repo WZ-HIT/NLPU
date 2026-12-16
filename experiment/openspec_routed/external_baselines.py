@@ -673,9 +673,10 @@ def prepare_baseline_split_run(
     split_manifest = read_json(data_root / "split-manifest.json")
     issue_cache = load_verified_issue_cache(data_root / "ten-repo-enriched-prs.jsonl")
 
+    allowed_splits = {"id_test", "ood_test"} if split_name == "test_all" else {split_name}
     rows = [
         r for r in split_manifest["records"]
-        if r["split"] == split_name
+        if r["split"] in allowed_splits
         and (
             (subset_mode == "active" and r["active"] is True)
             or (subset_mode == "negative" and r["active"] is False)
@@ -823,6 +824,7 @@ def prepare_baseline_split_run(
             "order": len(targets_to_run) + 1,
             "task_id": tid,
             "repo": repo,
+            "split_origin": row["split"],
             "pr_id": pr_id,
             "base_sha": base_sha,
             "baseline_method": baseline_method,
@@ -1498,7 +1500,7 @@ def main() -> int:
 
     p_prep = sub.add_parser("prepare")
     p_prep.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p_prep.add_argument("--split", required=True, choices=("dev", "id_test", "ood_test"))
+    p_prep.add_argument("--split", required=True, choices=("dev", "id_test", "ood_test", "test_all"))
     p_prep.add_argument("--method", required=True, choices=SUPPORTED_AGENT_BASELINES)
     p_prep.add_argument("--subset-mode", default="active", choices=("active", "negative", "full"))
     p_prep.add_argument("--model-profile", default=DEFAULT_MODEL_PROFILE, choices=CLI_MODEL_PROFILE_CHOICES)
