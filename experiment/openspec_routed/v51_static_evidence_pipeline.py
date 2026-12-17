@@ -1102,6 +1102,91 @@ def prepare_v51_train_stage1(
     return prep_summary
 
 
+def _extract_raw_candidates_from_draft(draft_doc: dict[str, Any]) -> list[str]:
+    """Extract raw `path::symbol` strings from contract `detection-draft.json`."""
+    raw_cands: list[str] = []
+    for item in draft_doc.get("candidates") or []:
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                raw_cands.append(s)
+        elif isinstance(item, dict):
+            if "id" in item and item["id"]:
+                raw_cands.append(str(item["id"]).strip())
+            elif "path" in item:
+                path_s = str(item["path"]).strip().lstrip("./")
+                syms = item.get("symbols") or []
+                for sym in syms:
+                    sym_s = str(sym).strip()
+                    if path_s and sym_s:
+                        raw_cands.append(f"{path_s}::{sym_s}")
+    return raw_cands
+
+
+def seal_v51_train_stage1_outputs(
+    *,
+    suite_root: Path = DEFAULT_STAGE1_SUITE_ROOT,
+    model_profile: str = "deepseek-flash",
+) -> dict[str, Any]:
+    """Offline canonicalization & sealing of Stage-1 Native `Train-157` + `Train-Neg-40` outputs."""
+    spec = resolve_model_profile(model_profile)
+    m_root = suite_root / spec.profile_name
+    pos_s1 = m_root / "train157__A_stage1"
+    neg_s1 = m_root / "train_neg40__A_stage1"
+
+    seals_path = m_root / "native-train-seals.jsonl"
+    sealed_count = 0
+    pos_sealed = 0
+    neg_sealed = 0
+    with seals_path.open("w", encoding="utf-8") as f_seal:
+        for split_kind, s1_dir in (("train_pos157", pos_s1), ("train_neg40", neg_s1)):
+            plan = read_json(s1_dir / "plan.json")
+            for tgt in plan.get("targets") or []:
+                tid = tgt["task_id"]
+                t_dir = Path(tgt["task_dir"])
+                ws = t_dir / "workspace"
+                draft_f = t_dir / "planning-artifacts/detection-draft.json"
+                seal_f = t_dir / "seal.json"
+                seal_doc = read_json(seal_f) if seal_f.is_file() else {}
+                is_sealed = seal_doc.get("state") == "DETECT_SEALED" and draft_f.is_file()
+                raw_cands: list[str] = []
+                if is_sealed:
+                    d_doc = read_json(draft_f)
+                    raw_cands = _extract_raw_candidates_from_draft(d_doc)
+                    sealed_count += 1
+                    if split_kind == "train_pos157":
+                        pos_sealed += 1
+                    else:
+                        neg_sealed += 1
+                id_norm = (
+                    id_res.resolve_test_identity_list(ws, raw_cands)
+                    if (is_sealed and ws.is_dir() and raw_cands)
+                    else {"canonical_p0": [], "counts": {}}
+                )
+                row = {
+                    "task_id": tid,
+                    "dataset": split_kind,
+                    "model_profile": spec.profile_name,
+                    "sealed": is_sealed,
+                    "raw_candidates": raw_cands,
+                    "canonical_p0": id_norm["canonical_p0"],
+                    "identity_counts": dict(id_norm.get("counts") or {}),
+                }
+                f_seal.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    out = {
+        "completed_at": now_utc(),
+        "model_profile": spec.profile_name,
+        "seals_jsonl": str(seals_path),
+        "seals_sha256": sha256_file(seals_path),
+        "sealed_count": sealed_count,
+        "pos_sealed_count": pos_sealed,
+        "neg_sealed_count": neg_sealed,
+    }
+    write_json(m_root / "stage1-completion.json", out)
+    return out
+
+
 def run_v51_train_stage1(
     *,
     suite_root: Path = DEFAULT_STAGE1_SUITE_ROOT,
@@ -1138,48 +1223,7 @@ def run_v51_train_stage1(
             slot_base=slot_base + idx_s * 40,
         )
 
-    # Seal canonical P0 records into native-train-seals.jsonl
-    seals_path = m_root / "native-train-seals.jsonl"
-    sealed_count = 0
-    with seals_path.open("w", encoding="utf-8") as f_seal:
-        for split_kind, s1_dir in (("train_pos157", pos_s1), ("train_neg40", neg_s1)):
-            plan = read_json(s1_dir / "plan.json")
-            for tgt in plan.get("targets") or []:
-                tid = tgt["task_id"]
-                t_dir = Path(tgt["task_dir"])
-                ws = t_dir / "workspace"
-                draft_f = t_dir / "public_detect/detection-draft.json"
-                res_f = t_dir / "logs/baseline-result.json"
-                res_doc = read_json(res_f) if res_f.is_file() else {}
-                is_sealed = res_doc.get("state") == "DETECT_SEALED" and draft_f.is_file()
-                raw_cands: list[str] = []
-                if is_sealed:
-                    d_doc = read_json(draft_f)
-                    raw_cands = [
-                        (c["id"] if isinstance(c, dict) else str(c))
-                        for c in (d_doc.get("candidates") or [])
-                    ]
-                    sealed_count += 1
-                id_norm = id_res.canonicalize_candidates(ws, raw_cands) if ws.is_dir() else {"canonical_p0": []}
-                row = {
-                    "task_id": tid,
-                    "dataset": split_kind,
-                    "model_profile": spec.profile_name,
-                    "sealed": is_sealed,
-                    "raw_candidates": raw_cands,
-                    "canonical_p0": id_norm["canonical_p0"],
-                }
-                f_seal.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    out = {
-        "completed_at": now_utc(),
-        "model_profile": spec.profile_name,
-        "seals_jsonl": str(seals_path),
-        "seals_sha256": sha256_file(seals_path),
-        "sealed_count": sealed_count,
-    }
-    write_json(m_root / "stage1-completion.json", out)
-    return out
+    return seal_v51_train_stage1_outputs(suite_root=suite_root, model_profile=spec.profile_name)
 
 
 def _main() -> int:
@@ -1213,6 +1257,10 @@ def _main() -> int:
     p_rs1.add_argument("--max-parallel", type=int, default=5)
     p_rs1.add_argument("--slot-base", type=int, default=20)
     p_rs1.add_argument("--note", default="Explicitly authorized by user for v5.1 Stage-1 Native baseline")
+
+    p_ss1 = sub.add_parser("seal-train-stage1", help="Offline canonicalize & seal completed Stage-1 outputs into native-train-seals.jsonl")
+    p_ss1.add_argument("--suite-root", type=Path, default=DEFAULT_STAGE1_SUITE_ROOT)
+    p_ss1.add_argument("--model-profile", default="deepseek-flash")
 
     args = parser.parse_args()
     if args.cmd == "run-stage0-offline":
@@ -1252,6 +1300,13 @@ def _main() -> int:
             max_parallel=args.max_parallel,
             slot_base=args.slot_base,
             note=args.note,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "seal-train-stage1":
+        res = seal_v51_train_stage1_outputs(
+            suite_root=args.suite_root,
+            model_profile=args.model_profile,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0

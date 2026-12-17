@@ -298,6 +298,44 @@ class TestV51PipelineOrchestrator(unittest.TestCase):
             ok, code, _ = _audit_single_fact_against_base(fact_dict, repo)
             self.assertTrue(ok, f"Expected audit pass, got {code}")
 
+    def test_seal_v51_train_stage1_outputs_reads_contract_draft_and_resolves_ids(self) -> None:
+        """seal_v51_train_stage1_outputs reads planning-artifacts/detection-draft.json & seal.json via resolve_test_identity_list."""
+        if str(PROJECT_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT))
+        from experiment.openspec_routed.v51_static_evidence_pipeline import seal_v51_train_stage1_outputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            suite_root = Path(tmp) / "suite"
+            for split_dir, tid, cands in (
+                (
+                    "train157__A_stage1",
+                    "synth__pr1",
+                    [{"path": "tests/sub/test_table.py", "symbols": ["test_single_line_dup_cols", "nonexistent_fn"]}],
+                ),
+                ("train_neg40__A_stage1", "synth__neg1", []),
+            ):
+                s1 = suite_root / "deepseek-flash" / split_dir
+                t_dir = s1 / "tasks" / tid
+                _build_synthetic_repo(t_dir / "workspace")
+                (t_dir / "planning-artifacts").mkdir(parents=True, exist_ok=True)
+                (t_dir / "planning-artifacts/detection-draft.json").write_text(
+                    json.dumps({"candidates": cands}), encoding="utf-8"
+                )
+                (t_dir / "seal.json").write_text(
+                    json.dumps({"state": "DETECT_SEALED", "task_id": tid}), encoding="utf-8"
+                )
+                (s1 / "plan.json").write_text(
+                    json.dumps({"targets": [{"task_id": tid, "task_dir": str(t_dir)}]}), encoding="utf-8"
+                )
+
+            out = seal_v51_train_stage1_outputs(suite_root=suite_root, model_profile="deepseek-flash")
+            self.assertEqual(out["sealed_count"], 2)
+            self.assertEqual(out["pos_sealed_count"], 1)
+            self.assertEqual(out["neg_sealed_count"], 1)
+            rows = [json.loads(ln) for ln in Path(out["seals_jsonl"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[0]["canonical_p0"], ["tests/sub/test_table.py::test_single_line_dup_cols"])
+            self.assertEqual(rows[1]["canonical_p0"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
