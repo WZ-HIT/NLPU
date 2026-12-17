@@ -1,19 +1,24 @@
 """Equal-source L/S paired evidence renderer and selective trigger evaluator for v5.1.
 
-Guarantees experimental fairness for `S - L`:
+Guarantees experimental fairness for `S - L` (P1 contract):
 1. Candidate ranking is finalized before rendering and never reordered by format.
 2. `S` reserves relation bytes first; complete candidate groups (`<= max_groups`) are
    selected to fit within `max_bytes` (default 8,192 UTF-8 bytes).
-3. `L` receives the EXACT same candidate IDs, exact same order, and exact same raw
-   source code blocks (including cross-file `conftest.py`, mark aliases, and helpers)
-   used by `S`. Only the explicit structured relations & verification questions differ.
-4. Never emits "recommended hit", numerical scores, or oracle hints.
+3. `L` receives the EXACT same candidate IDs, exact same order, and exact same final
+   post-truncation raw source blocks (fenced with 4 backticks, verified by
+   `rendered_source_blocks_sha256` where `l_rendered_source_sha256 == s_rendered_source_sha256`).
+4. Every fact emitted in `S` is checked against the final actually-rendered line ranges
+   so `S` never cites a line that was clipped out by the byte budget; any clipped facts
+   are omitted symmetrically and logged in `unrendered_fact_refs`.
+5. `trigger_decision` is aligned strictly with `displayed_candidate_ids` (zero hidden triggers
+   between pilot and deployable system), while pre-display trigger diagnostics are retained.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 from pathlib import Path
+import re
 from typing import Any
 
 from .analyzers import CandidateEvidenceGroup, StaticFact, TaskEvidenceBundle
@@ -21,6 +26,9 @@ from .source_index import RepoSourceIndex
 
 DEFAULT_MAX_GROUPS = 4
 DEFAULT_MAX_BYTES = 8_192
+
+_HEADER_RE = re.compile(r"^\[([^:\]]+):(\d+)-(\d+)\]$")
+_LINE_RE = re.compile(r"^\s+(\d+)\s+\|")
 
 
 @dataclass
@@ -31,11 +39,17 @@ class RenderedEvidencePair:
     truncation_reason: str | None
     shared_source_spans: list[dict[str, Any]]
     shared_source_sha256: str
+    rendered_line_ranges: list[dict[str, Any]]
+    rendered_source_blocks_sha256: str
+    l_rendered_source_sha256: str
+    s_rendered_source_sha256: str
+    unrendered_fact_refs: list[dict[str, Any]]
     l_text: str
     s_text: str
     l_bytes: int
     s_bytes: int
     trigger_decision: dict[str, Any]
+    pre_display_trigger: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -124,13 +138,64 @@ def _collect_group_raw_snippets(
     return "\n".join(blocks), span_records
 
 
-def _render_fact_lines(grp: CandidateEvidenceGroup) -> str:
+def _extract_rendered_lines_map(raw_src_txt: str, global_rendered: dict[str, set[int]]) -> list[dict[str, Any]]:
+    """Parse exact rendered (path, line) numbers from post-truncation `raw_src_txt`."""
+    cur_path: str | None = None
+    per_path: dict[str, list[int]] = {}
+    for line in raw_src_txt.splitlines():
+        hm = _HEADER_RE.match(line.strip())
+        if hm:
+            cur_path = hm.group(1)
+            continue
+        if cur_path is not None:
+            lm = _LINE_RE.match(line)
+            if lm:
+                ln = int(lm.group(1))
+                per_path.setdefault(cur_path, []).append(ln)
+                global_rendered.setdefault(cur_path, set()).add(ln)
+    ranges: list[dict[str, Any]] = []
+    for p, lns in per_path.items():
+        if lns:
+            ranges.append({"path": p, "start_line": min(lns), "end_line": max(lns), "line_count": len(lns)})
+    return ranges
+
+
+def _fact_is_visible(f: StaticFact, rendered_lines_by_path: dict[str, set[int]]) -> bool:
+    """Return True if at least the primary referenced line of `f` appears in rendered source blocks."""
+    if not f.source_spans:
+        return False
+    sp0 = f.source_spans[0]
+    visible_set = rendered_lines_by_path.get(sp0["path"])
+    if not visible_set:
+        return False
+    s_ln, e_ln = int(sp0["start_line"]), int(sp0["end_line"])
+    return any(s_ln <= ln <= e_ln for ln in visible_set)
+
+
+def _render_fact_lines(
+    grp: CandidateEvidenceGroup,
+    *,
+    rendered_lines_by_path: dict[str, set[int]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Render concise structured static relations; omit any fact whose primary source span was clipped."""
     lines: list[str] = []
+    unrendered: list[dict[str, Any]] = []
     call_facts_shown = 0
     call_facts_total = sum(1 for f in grp.facts if f.category == "01_CALL_ARGS")
     guard_facts_shown = 0
     boundary_facts_shown = 0
+
     for f in grp.facts:
+        if rendered_lines_by_path is not None and not _fact_is_visible(f, rendered_lines_by_path):
+            sp0 = f.source_spans[0] if f.source_spans else {}
+            unrendered.append({
+                "test_id": grp.test_id,
+                "fact_id": f.fact_id,
+                "category": f.category,
+                "clipped_span": f"{sp0.get('path')}:{sp0.get('start_line')}-{sp0.get('end_line')}",
+            })
+            continue
+
         rel = f.relation
         amb_note = f" [解析状态: {f.resolution}; 备选: {', '.join(f.alternatives[:2])}]" if f.resolution != "resolved" and f.alternatives else (
             f" [解析状态: {f.resolution}]" if f.resolution != "resolved" else ""
@@ -200,17 +265,28 @@ def _render_fact_lines(grp: CandidateEvidenceGroup) -> str:
     if grp.contrastive_sibling:
         cs = grp.contrastive_sibling
         lines.append(f"对比兄弟    `{cs['sibling_test_id']}` (L{cs['lines']}): {cs['difference']}")
+    if not lines:
+        lines.append("静态摘要    该候选在当前 8 KiB 预算窗口内仅保留主定义源码片段，请直接核查源码。")
     lines.append("待核查      该用例的输入、守卫及断言是否因本次需求发生契约变化？修改应落在此方法还是共享定义？")
-    return "\n".join(lines)
+    return "\n".join(lines), unrendered
 
 
 def evaluate_v51_trigger(
     bundle: TaskEvidenceBundle,
     canonical_p0: list[str],
+    *,
+    allowed_candidate_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate selective Stage-2 trigger rules per Plan Section 6.3."""
+    """Evaluate selective Stage-2 trigger rules per Plan Section 6.3.
+
+    When `allowed_candidate_ids` is passed (rendered `displayed_candidate_ids`),
+    only actually visible candidates can trigger Stage 2, eliminating hidden triggers.
+    """
     p0_set = set(canonical_p0)
     reasons: list[dict[str, Any]] = []
+
+    def is_visible_cand(cid: str) -> bool:
+        return allowed_candidate_ids is None or cid in allowed_candidate_ids
 
     def is_coupled_strong_group(g: CandidateEvidenceGroup) -> bool:
         if g.mock_interception_warning:
@@ -225,17 +301,19 @@ def evaluate_v51_trigger(
         return False
 
     if len(p0_set) == 0:
-        strong_empty = [g.test_id for g in bundle.groups[:4] if g.facts and (is_coupled_strong_group(g) or g.score >= 8.0)]
+        strong_empty = [
+            g.test_id for g in bundle.groups[:6]
+            if is_visible_cand(g.test_id) and g.facts and (is_coupled_strong_group(g) or g.score >= 8.0)
+        ]
         if strong_empty:
             reasons.append({
                 "code": "T1_EMPTY_P0_WITH_CONCRETE_EVIDENCE",
                 "candidates": strong_empty[:4],
             })
     else:
-        # Non-empty P0: look for unchosen candidate with >=2 coupled fact categories
         unchosen_coupled = [
             g.test_id for g in bundle.groups[:6]
-            if g.test_id not in p0_set and is_coupled_strong_group(g) and g.score >= 9.5
+            if is_visible_cand(g.test_id) and g.test_id not in p0_set and is_coupled_strong_group(g) and g.score >= 9.5
         ]
         if unchosen_coupled:
             reasons.append({
@@ -243,11 +321,10 @@ def evaluate_v51_trigger(
                 "candidates": unchosen_coupled[:4],
             })
 
-        # Counterevidence on already-selected P0 methods (e.g. target mocked out)
         by_id = {g.test_id: g for g in bundle.groups}
         intercepted_p0 = [
             cid for cid in canonical_p0
-            if cid in by_id and by_id[cid].mock_interception_warning is not None
+            if is_visible_cand(cid) and cid in by_id and by_id[cid].mock_interception_warning is not None
         ]
         if intercepted_p0:
             reasons.append({
@@ -271,7 +348,7 @@ def render_equal_source_ls_pair(
 ) -> RenderedEvidencePair:
     """Render matched `L` (candidates + raw source) and `S` (exact same candidates + raw source + relations)."""
     p0_list = list(canonical_p0 or [])
-    trigger_info = evaluate_v51_trigger(bundle, p0_list)
+    pre_display_trigger = evaluate_v51_trigger(bundle, p0_list, allowed_candidate_ids=None)
 
     clue_summary_parts: list[str] = []
     for s in (bundle.clues.get("explicit_symbols") or [])[:4]:
@@ -288,13 +365,17 @@ def render_equal_source_ls_pair(
     selected_groups: list[CandidateEvidenceGroup] = []
     s_blocks: list[str] = [s_header]
     l_blocks: list[str] = [l_header]
+    l_raw_blocks: list[str] = []
+    s_raw_blocks: list[str] = []
     shared_spans: list[dict[str, Any]] = []
+    rendered_ranges_all: list[dict[str, Any]] = []
+    all_unrendered_refs: list[dict[str, Any]] = []
     s_used = len(s_header.encode("utf-8"))
     trunc_reason: str | None = None
 
-    # Prefer surfacing unchosen candidates first while keeping deterministic score order
     ordered_groups = list(bundle.groups)
     global_seen_aux: list[tuple[str, int, int]] = []
+    global_rendered_lines: dict[str, set[int]] = {}
 
     for grp in ordered_groups:
         if len(selected_groups) >= max_groups:
@@ -309,41 +390,55 @@ def render_equal_source_ls_pair(
         )
         if not raw_src_txt:
             continue
-        rel_txt = _render_fact_lines(grp)
 
+        # Pre-render unfiltered relation text to size per-group budget, then re-verify against final clipped lines!
         cand_header = f"\n## 候选 `{grp.test_id}` (定义行 {grp.decorator_start_line}-{grp.end_lineno})\n"
+        rel_txt_est, _ = _render_fact_lines(grp)
         per_group_cap = max(1600, (max_bytes - len(s_header.encode("utf-8")) - 140) // max(1, max_groups))
-        overhead_bytes = len(cand_header.encode("utf-8")) + len(rel_txt.encode("utf-8")) + 72
+        overhead_bytes = len(cand_header.encode("utf-8")) + len(rel_txt_est.encode("utf-8")) + 80
         max_raw_bytes = max(500, per_group_cap - overhead_bytes)
         if len(raw_src_txt.encode("utf-8")) > max_raw_bytes:
             kept_lines: list[str] = []
             used_b = 0
             for rln in raw_src_txt.splitlines():
                 lb = len((rln + "\n").encode("utf-8"))
-                if used_b + lb > max_raw_bytes - 32:
+                if used_b + lb > max_raw_bytes - 36:
                     kept_lines.append("  ...  | (snippet capped for 4-group 8KiB budget)")
                     break
                 kept_lines.append(rln)
                 used_b += lb
             raw_src_txt = "\n".join(kept_lines)
 
-        l_entry = f"{cand_header}### 关联源码\n```python\n{raw_src_txt}\n```\n"
-        s_entry = f"{cand_header}### 静态提取关系\n```text\n{rel_txt}\n```\n### 关联源码\n```python\n{raw_src_txt}\n```\n"
+        # Compute exact post-truncation rendered line map and re-render relations strictly against visible lines
+        trial_rendered = {k: set(v) for k, v in global_rendered_lines.items()}
+        grp_ranges = _extract_rendered_lines_map(raw_src_txt, trial_rendered)
+        rel_txt, clipped_refs = _render_fact_lines(grp, rendered_lines_by_path=trial_rendered)
+
+        l_entry = f"{cand_header}### 关联源码\n````python\n{raw_src_txt}\n````\n"
+        s_entry = f"{cand_header}### 静态提取关系\n````text\n{rel_txt}\n````\n### 关联源码\n````python\n{raw_src_txt}\n````\n"
 
         s_entry_bytes = len(s_entry.encode("utf-8"))
         if s_used + s_entry_bytes > max_bytes:
             if len(selected_groups) == 0:
-                # Guarantee at least 1 group fits if possible by trimming raw snippet lines symmetrically for L and S
-                budget_for_raw = max(800, max_bytes - s_used - len(cand_header.encode("utf-8")) - len(rel_txt.encode("utf-8")) - 120)
+                budget_for_raw = max(600, max_bytes - s_used - len(cand_header.encode("utf-8")) - len(rel_txt.encode("utf-8")) - 130)
                 trimmed_raw = raw_src_txt.encode("utf-8")[:budget_for_raw].decode("utf-8", errors="ignore")
-                l_entry = f"{cand_header}### 关联源码\n```python\n{trimmed_raw}\n```\n"
-                s_entry = f"{cand_header}### 静态提取关系\n```text\n{rel_txt}\n```\n### 关联源码\n```python\n{trimmed_raw}\n```\n"
+                trial_rendered = {k: set(v) for k, v in global_rendered_lines.items()}
+                grp_ranges = _extract_rendered_lines_map(trimmed_raw, trial_rendered)
+                rel_txt, clipped_refs = _render_fact_lines(grp, rendered_lines_by_path=trial_rendered)
+                l_entry = f"{cand_header}### 关联源码\n````python\n{trimmed_raw}\n````\n"
+                s_entry = f"{cand_header}### 静态提取关系\n````text\n{rel_txt}\n````\n### 关联源码\n````python\n{trimmed_raw}\n````\n"
                 s_entry_bytes = len(s_entry.encode("utf-8"))
                 if s_used + s_entry_bytes <= max_bytes:
                     selected_groups.append(grp)
+                    global_seen_aux = trial_aux
+                    global_rendered_lines = trial_rendered
                     s_blocks.append(s_entry)
                     l_blocks.append(l_entry)
+                    l_raw_blocks.append(trimmed_raw)
+                    s_raw_blocks.append(trimmed_raw)
                     shared_spans.extend(spans)
+                    rendered_ranges_all.extend(grp_ranges)
+                    all_unrendered_refs.extend(clipped_refs)
                     s_used += s_entry_bytes
                 trunc_reason = "single_group_trimmed_to_byte_cap"
             else:
@@ -352,9 +447,14 @@ def render_equal_source_ls_pair(
 
         selected_groups.append(grp)
         global_seen_aux = trial_aux
+        global_rendered_lines = trial_rendered
         s_blocks.append(s_entry)
         l_blocks.append(l_entry)
+        l_raw_blocks.append(raw_src_txt)
+        s_raw_blocks.append(raw_src_txt)
         shared_spans.extend(spans)
+        rendered_ranges_all.extend(grp_ranges)
+        all_unrendered_refs.extend(clipped_refs)
         s_used += s_entry_bytes
 
     omitted = max(0, len(ordered_groups) - len(selected_groups))
@@ -368,17 +468,28 @@ def render_equal_source_ls_pair(
     shared_sha = hashlib.sha256(
         "\n".join(f"{sp['path']}:{sp['start_line']}-{sp['end_line']}:{sp['file_sha256']}" for sp in shared_spans).encode("utf-8")
     ).hexdigest()
+    l_rendered_sha = hashlib.sha256("\n---\n".join(l_raw_blocks).encode("utf-8")).hexdigest()
+    s_rendered_sha = hashlib.sha256("\n---\n".join(s_raw_blocks).encode("utf-8")).hexdigest()
+
+    displayed_ids = [g.test_id for g in selected_groups]
+    aligned_trigger = evaluate_v51_trigger(bundle, p0_list, allowed_candidate_ids=set(displayed_ids))
 
     return RenderedEvidencePair(
         task_id=bundle.task_id,
-        displayed_candidate_ids=[g.test_id for g in selected_groups],
+        displayed_candidate_ids=displayed_ids,
         omitted_candidate_count=omitted,
         truncation_reason=trunc_reason,
         shared_source_spans=shared_spans,
         shared_source_sha256=shared_sha,
+        rendered_line_ranges=rendered_ranges_all,
+        rendered_source_blocks_sha256=s_rendered_sha,
+        l_rendered_source_sha256=l_rendered_sha,
+        s_rendered_source_sha256=s_rendered_sha,
+        unrendered_fact_refs=all_unrendered_refs,
         l_text=l_final,
         s_text=s_final,
         l_bytes=len(l_final.encode("utf-8")),
         s_bytes=len(s_final.encode("utf-8")),
-        trigger_decision=trigger_info,
+        trigger_decision=aligned_trigger,
+        pre_display_trigger=pre_display_trigger,
     )

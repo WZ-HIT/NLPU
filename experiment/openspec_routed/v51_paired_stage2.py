@@ -79,20 +79,21 @@ def render_stage2_rls_prompt(
         raise ValueError(f"Unsupported paired arm: {arm!r}")
     p0_block = "\n".join(f"- `{cid}`" for cid in canonical_p0) if canonical_p0 else "- *(empty list `[]`)*"
 
+    shared_caution = (
+        "Treat all items below as leads extracted purely from the pre-task base repository; "
+        "verify every claim against `/workspace` and do NOT assume any candidate must be edited without direct behavioral evidence."
+    )
     evidence_section = ""
     if arm == "L" and evidence_markdown.strip():
         evidence_section = (
             "\n## Additional Static Candidate Locations & Source Snippets\n\n"
-            "Below are candidate test methods and associated source snippets extracted purely from the pre-task base repository. "
-            "Treat them as leads to verify against `/workspace`, NOT as guaranteed hits.\n\n"
+            f"{shared_caution}\n\n"
             f"{evidence_markdown.strip()}\n"
         )
     elif arm == "S" and evidence_markdown.strip():
         evidence_section = (
             "\n## Additional Static Candidate Relations & Source Snippets\n\n"
-            "Below are the exact same candidate test methods and source snippets accompanied by bounded static program relations "
-            "(argument bindings, assertions, boundary inputs, and environment guards) extracted purely from the pre-task base repository. "
-            "Verify every claim against `/workspace`; do NOT assume any candidate must be edited without direct behavioral evidence.\n\n"
+            f"{shared_caution}\n\n"
             f"{evidence_markdown.strip()}\n"
         )
 
@@ -271,9 +272,16 @@ def prepare_paired_stage2_arms(
             "arm_execution_order": arm_order,
             "displayed_candidate_ids": pair.displayed_candidate_ids,
             "shared_source_sha256": pair.shared_source_sha256,
+            "rendered_source_blocks_sha256": pair.rendered_source_blocks_sha256,
+            "l_rendered_source_sha256": pair.l_rendered_source_sha256,
+            "s_rendered_source_sha256": pair.s_rendered_source_sha256,
+            "rendered_line_ranges": pair.rendered_line_ranges,
+            "unrendered_fact_refs": pair.unrendered_fact_refs,
+            "truncation_reason": pair.truncation_reason,
             "l_bytes": pair.l_bytes,
             "s_bytes": pair.s_bytes,
             "trigger_decision": pair.trigger_decision,
+            "pre_display_trigger": pair.pre_display_trigger,
             "prompt_sha256_by_arm": arm_prompts,
         })
 
@@ -348,10 +356,8 @@ def evaluate_paired_runs(
                     arm_totals[arm]["added_fp"] += len(added - golds)
                     arm_totals[arm]["removed_tp"] += len(removed & golds)
                     arm_totals[arm]["removed_fp"] += len(removed - golds)
-                    if p0_exact and pset != golds:
-                        arm_totals[arm]["exact_match_damaged"] += 1
-                    if r["arms"][arm].get("fallback_to_p0"):
-                        arm_totals[arm]["fallback_count"] += 1
+                    arm_totals[arm]["exact_match_damaged"] += int(p0_exact and pset != golds)
+                    arm_totals[arm]["fallback_count"] += int(bool(r["arms"][arm].get("fallback_to_p0")))
         else:
             for arm, pset in preds_map.items():
                 neg_stats[arm]["total_neg"] += 1
