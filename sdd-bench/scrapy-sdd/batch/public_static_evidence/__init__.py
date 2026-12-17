@@ -12,9 +12,20 @@ from .task_clues import TaskClues, extract_task_clues
 from .source_index import RepoSourceIndex, build_or_load_source_index
 from .analyzers import TaskEvidenceBundle, extract_task_evidence
 from .renderer import RenderedEvidencePair, render_equal_source_ls_pair
+from .location_renderer import (
+    EVIDENCE_MODE_LOCATIONS_RELATIONS,
+    RenderedLocationPair,
+    build_locations,
+    canonical_json_bytes,
+    pack_relations,
+    project_fact,
+    render_location_pair,
+    validate_location_relation_payload,
+)
 
 __all__ = [
     "ANALYZER_VERSION",
+    "EVIDENCE_MODE_LOCATIONS_RELATIONS",
     "TaskClues",
     "extract_task_clues",
     "RepoSourceIndex",
@@ -23,4 +34,11 @@ __all__ = [
     "extract_task_evidence",
     "RenderedEvidencePair",
     "render_equal_source_ls_pair",
+    "RenderedLocationPair",
+    "build_locations",
+    "canonical_json_bytes",
+    "pack_relations",
+    "project_fact",
+    "render_location_pair",
+    "validate_location_relation_payload",
 ]

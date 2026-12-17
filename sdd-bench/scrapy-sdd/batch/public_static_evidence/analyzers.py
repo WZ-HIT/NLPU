@@ -123,6 +123,7 @@ class CandidateEvidenceGroup:
     facts: list[StaticFact] = field(default_factory=list)
     contrastive_sibling: dict[str, Any] | None = None
     mock_interception_warning: str | None = None
+    mock_interception_line: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -587,11 +588,18 @@ def _bind_call_to_signature(
 
     if not prod_defs:
         fallback_bindings = {f"arg{p['index']}": f"{p['expr']} ({p['type']})" for p in explicit_pos}
+        typed_bindings = [
+            {"param": f"arg{p['index']}", "mode": "positional", "value_type": str(p["type"] or "expr")}
+            for p in explicit_pos
+        ]
         for k, v in explicit_kw.items():
             fallback_bindings[k] = f"{v['expr']} ({v['type']})"
+            typed_bindings.append({"param": k, "mode": "keyword", "value_type": str(v["type"] or "expr")})
         return {
             "signature_resolution": "unresolved",
             "param_bindings": fallback_bindings,
+            "typed_bindings": typed_bindings,
+            "omitted_default_names": [],
             "explicit_positional": explicit_pos,
             "explicit_keywords": explicit_kw,
             "star_kwargs": star_kwargs,
@@ -606,18 +614,22 @@ def _bind_call_to_signature(
     pos_params = sig.get("pos_params") or []
     bound_names: set[str] = set()
     param_bindings: dict[str, str] = {}
+    typed_bindings: list[dict[str, Any]] = []
     for idx, pos_item in enumerate(explicit_pos):
         if idx < len(pos_params):
             pname = pos_params[idx]
             bound_names.add(pname)
             param_bindings[pname] = f"{pos_item['expr']} ({pos_item['type']})"
+            typed_bindings.append({"param": pname, "mode": "positional", "value_type": str(pos_item["type"] or "expr")})
     for k, v in explicit_kw.items():
         bound_names.add(k)
         param_bindings[k] = f"{v['expr']} ({v['type']})"
+        typed_bindings.append({"param": k, "mode": "keyword", "value_type": str(v["type"] or "expr")})
     for sk in star_kwargs:
         for uk in sk["unpacked_keys"]:
             bound_names.add(uk)
             param_bindings[uk] = f"via **{sk['expr']}"
+            typed_bindings.append({"param": uk, "mode": "star_kwargs", "value_type": "unpacked"})
 
     omitted_defaults = {
         k: dval for k, dval in (sig.get("defaults") or {}).items() if k not in bound_names
@@ -627,6 +639,8 @@ def _bind_call_to_signature(
         "matched_prod_def": f"{sig['rel_path']}::{sig['qual_name']}:{sig['lineno']}",
         "alternatives": [f"{s['rel_path']}::{s['qual_name']}:{s['lineno']}" for s in prod_defs[1:4]],
         "param_bindings": param_bindings,
+        "typed_bindings": typed_bindings,
+        "omitted_default_names": sorted(omitted_defaults.keys()),
         "explicit_positional": explicit_pos,
         "explicit_keywords": explicit_kw,
         "star_kwargs": star_kwargs,
@@ -762,6 +776,7 @@ def _deep_inspect_test_method(
             for m_tgt, m_ln in mocked_targets:
                 if s_leaf and len(s_leaf) >= 4 and s_leaf in m_tgt:
                     group.mock_interception_warning = f"L{m_ln} 处 `{m_tgt}` 已被 Mock/monkeypatch 替身拦截"
+                    group.mock_interception_line = m_ln
 
     # ---------------- Category 01: Per-callsite argument & container binding ----------------
     target_leaves_low = set(matched_prod_defs.keys()) | {
@@ -831,7 +846,10 @@ def _deep_inspect_test_method(
                         "callee": cd or leaf,
                         "call_line": getattr(c, "lineno", fn_node.lineno),
                         "helper_forwarding": f"{h_rec['qual_name']} (L{h_rec['lineno']}-{h_rec['end_lineno']})",
+                        "helper_qual_name": h_rec["qual_name"],
+                        "helper_param_names": sorted({k for k, _, _ in (h_rec.get("kw_pairs") or [])})[:6],
                         "helper_internal_kwargs": [f"{k}={v}@L{ln}" for k, v, ln in (h_rec.get("kw_pairs") or [])[:6]],
+                        "required_ref_roles": ["callsite", "helper_definition"],
                     },
                     resolution="resolved",
                     limitations=limitations_base,
@@ -866,10 +884,14 @@ def _deep_inspect_test_method(
                 "callee": cd or leaf,
                 "call_line": getattr(c, "lineno", fn_node.lineno),
                 "param_bindings": bind["param_bindings"],
+                "typed_bindings": bind["typed_bindings"][:8],
                 "omitted_defaults": dict(list(bind["omitted_defaults"].items())[:6]),
+                "omitted_default_names": bind["omitted_default_names"][:6],
                 "star_kwargs": bind["star_kwargs"],
+                "has_star_kwargs": bool(bind["star_kwargs"]),
                 "has_float_for_integral_literal": has_float_int_arg,
                 "mock_intercepted": group.mock_interception_warning is not None,
+                "required_ref_roles": ["callsite", "prod_signature"] if pdefs else ["callsite"],
             },
             resolution=bind["signature_resolution"] if pdefs else "resolved",
             alternatives=bind.get("alternatives") or [],
@@ -936,10 +958,12 @@ def _deep_inspect_test_method(
                 relation={
                     "variable": vname,
                     "predicate": triggered_pred["predicate_id"],
+                    "match": True if not non_matched_rows else "unknown",
                     "satisfying_inputs": matched_rows[:6],
                     "non_satisfying_inputs": non_matched_rows[:4],
                     "dataflow_to_calls": flow_desc,
                     "actually_flows_to_call": bool(flows),
+                    "required_ref_roles": ["boundary_input"],
                 },
                 resolution="resolved" if flows else "ambiguous",
                 limitations=limitations_base,
@@ -963,6 +987,22 @@ def _deep_inspect_test_method(
         # Direct skip/xfail/backend/image_comparison decorator
         if dec_name in {"skip", "skipif", "xfail", "skipIf", "skipUnless", "skipUnlessDBFeature", "backend"} or "image_comparison" in dec_name:
             cond_txt = safe_unparse(dec.args[0], 110) if isinstance(dec, ast.Call) and dec.args else safe_unparse(dec, 110)
+            g_kind = (
+                "xfail" if dec_name == "xfail"
+                else ("backend" if dec_name == "backend"
+                      else ("visual_comparison" if "image_comparison" in dec_name else "skip"))
+            )
+            g_dir = (
+                "unconditional_skip" if dec_name == "skip"
+                else ("skip_unless" if dec_name in {"skipUnless", "skipUnlessDBFeature"}
+                      else ("xfail" if dec_name == "xfail"
+                            else ("skip_if" if dec_name in {"skipif", "skipIf"} else "env_constraint")))
+            )
+            g_dim = (
+                "db_feature" if dec_name == "skipUnlessDBFeature"
+                else ("visual_comparison" if "image_comparison" in dec_name
+                      else ("backend" if dec_name == "backend" else "decorator_guard"))
+            )
             fact = _make_fact(
                 category="04_BYPASS_ENV_GUARD",
                 task_span=clues.backends_and_guards[0]["span"] if clues.backends_and_guards else default_task_span,
@@ -971,7 +1011,11 @@ def _deep_inspect_test_method(
                 relation={
                     "guard_source": f"@{dec_name}",
                     "guard_condition": cond_txt,
+                    "guard_kind": g_kind,
+                    "guard_direction": g_dir,
+                    "guard_dimension": g_dim,
                     "associated_fixtures": list(t_meta["arg_names"][:6]),
+                    "required_ref_roles": ["decorator"],
                 },
                 resolution="resolved",
             )
@@ -1000,6 +1044,10 @@ def _deep_inspect_test_method(
                     fx_span = _make_verified_span(index, file_lines_cache, fx0["rel_path"], fx0["lineno"], fx0["end_lineno"], role="fixture_guard")
                     comb_res = "resolved" if (ma_res == "resolved" and fx_res == "resolved") else "ambiguous"
                     alts = [f"{d['rel_path']}:{d['lineno']}" for d in fx_defs[1:4]]
+                    fx_guards = fx0.get("guards") or []
+                    fx_g_kinds = {g.get("guard_kind") for g in fx_guards}
+                    g_kind = "fixture_xfail" if "xfail" in fx_g_kinds else ("fixture_skip" if "skip" in fx_g_kinds else "fixture_guard")
+                    g_dir = "xfail" if g_kind == "fixture_xfail" else ("skip_if" if g_kind == "fixture_skip" else "env_constraint")
                     fact = _make_fact(
                         category="04_BYPASS_ENV_GUARD",
                         task_span=clues.backends_and_guards[0]["span"] if clues.backends_and_guards else default_task_span,
@@ -1010,7 +1058,11 @@ def _deep_inspect_test_method(
                             "mark_alias": f"{ma0['rel_path']}:L{ma0['lineno']} `{ma0['expr']}`",
                             "fixture_definition": f"{fx0['rel_path']}:L{fx0['lineno']}-{fx0['end_lineno']} `{ufx}`",
                             "requested_fixtures": fx0.get("requested_fixtures") or [],
-                            "fixture_guards": fx0.get("guards") or [],
+                            "fixture_guards": fx_guards,
+                            "guard_kind": g_kind,
+                            "guard_direction": g_dir,
+                            "guard_dimension": "fixture_env_guard",
+                            "required_ref_roles": ["decorator", "mark_alias", "fixture_guard"],
                         },
                         resolution=comb_res,
                         alternatives=alts,
@@ -1027,6 +1079,10 @@ def _deep_inspect_test_method(
                         "decorator": f"@{dec_name}",
                         "mark_alias": f"{ma0['rel_path']}:L{ma0['lineno']} `{ma0['expr']}`",
                         "guard_condition": ma0.get("condition") or ma0["expr"],
+                        "guard_kind": "mark_alias_guard",
+                        "guard_direction": "env_constraint",
+                        "guard_dimension": "mark_alias",
+                        "required_ref_roles": ["decorator", "mark_alias"],
                     },
                     resolution=ma_res,
                     alternatives=[f"{m['rel_path']}:{m['lineno']}" for m in ma_list[1:4]],
@@ -1045,6 +1101,10 @@ def _deep_inspect_test_method(
         ):
             fx0 = fx_defs[0]
             fx_span = _make_verified_span(index, file_lines_cache, fx0["rel_path"], fx0["lineno"], fx0["end_lineno"], role="fixture_guard")
+            fx_guards = fx0.get("guards") or []
+            fx_g_kinds = {g.get("guard_kind") for g in fx_guards}
+            g_kind = "fixture_xfail" if "xfail" in fx_g_kinds else ("fixture_skip" if "skip" in fx_g_kinds else "fixture_guard")
+            g_dir = "xfail" if g_kind == "fixture_xfail" else ("skip_if" if g_kind == "fixture_skip" else "env_constraint")
             fact = _make_fact(
                 category="04_BYPASS_ENV_GUARD",
                 task_span=clues.backends_and_guards[0]["span"] if clues.backends_and_guards else default_task_span,
@@ -1053,7 +1113,11 @@ def _deep_inspect_test_method(
                 relation={
                     "fixture_argument": fx_arg,
                     "fixture_definition": f"{fx0['rel_path']}:L{fx0['lineno']}-{fx0['end_lineno']}",
-                    "fixture_guards": fx0.get("guards") or [],
+                    "fixture_guards": fx_guards,
+                    "guard_kind": g_kind,
+                    "guard_direction": g_dir,
+                    "guard_dimension": "fixture_env_guard",
+                    "required_ref_roles": ["test_definition", "fixture_guard"],
                 },
                 resolution=fx_res,
                 alternatives=[f"{d['rel_path']}:{d['lineno']}" for d in fx_defs[1:4]],
@@ -1075,6 +1139,10 @@ def _deep_inspect_test_method(
                     relation={
                         "guard_source": f"inline `{dotted_expr(sub.func)}`",
                         "guard_condition": safe_unparse(sub, 110),
+                        "guard_kind": "importorskip" if leaf == "importorskip" else "inline_skip",
+                        "guard_direction": "skip_if" if leaf == "importorskip" else "unconditional_skip",
+                        "guard_dimension": "optional_dependency" if leaf == "importorskip" else "inline_guard",
+                        "required_ref_roles": ["inline_guard"],
                     },
                     resolution="resolved",
                 )
@@ -1108,6 +1176,9 @@ def _deep_inspect_test_method(
             assertion_records.append({
                 "lineno": st.lineno,
                 "dimension": classify_assertion_expr(etxt),
+                "assert_kind": "assert",
+                "traces_to_call": bool(upstream_calls),
+                "exception_types": [],
                 "expr": etxt,
                 "upstream_calls": upstream_calls[:4],
             })
@@ -1122,9 +1193,20 @@ def _deep_inspect_test_method(
                             for bc in ast.walk(ast.Module(body=st.body, type_ignores=[]))
                             if isinstance(bc, ast.Call) and dotted_expr(bc.func)
                         ]
+                        exc_types: list[str] = []
+                        if item.context_expr.args:
+                            a0 = item.context_expr.args[0]
+                            a0_nodes = list(a0.elts) if isinstance(a0, (ast.Tuple, ast.List)) else [a0]
+                            for en in a0_nodes:
+                                ed = dotted_expr(en)
+                                if ed and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", ed):
+                                    exc_types.append(ed.rsplit(".", 1)[-1])
                         assertion_records.append({
                             "lineno": st.lineno,
                             "dimension": "EXCEPTION_OR_WARNING_SCOPE",
+                            "assert_kind": "raises_or_warns",
+                            "traces_to_call": bool(body_calls),
+                            "exception_types": sorted(set(exc_types))[:4],
                             "expr": safe_unparse(item.context_expr, 100),
                             "covered_calls": body_calls[:5],
                         })
@@ -1140,6 +1222,9 @@ def _deep_inspect_test_method(
                 assertion_records.append({
                     "lineno": st.lineno,
                     "dimension": classify_assertion_expr(safe_unparse(st, 110), extra_Helper_ordered=bool(h_rec.get("ordered_list_assert"))),
+                    "assert_kind": "helper_assert",
+                    "traces_to_call": True,
+                    "exception_types": [],
                     "expr": safe_unparse(st, 110),
                     "expanded_helper": f"{h_rec['qual_name']} (L{h_rec['lineno']}-{h_rec['end_lineno']})",
                 })
@@ -1147,6 +1232,9 @@ def _deep_inspect_test_method(
                 assertion_records.append({
                     "lineno": st.lineno,
                     "dimension": classify_assertion_expr(safe_unparse(st, 110)),
+                    "assert_kind": "assert_call",
+                    "traces_to_call": False,
+                    "exception_types": [],
                     "expr": safe_unparse(st, 110),
                 })
             # Check if a local callback function is passed into this call (e.g. `_openfunc=callback` or `benchmark(run)`)
@@ -1167,6 +1255,9 @@ def _deep_inspect_test_method(
                     assertion_records.append({
                         "lineno": cb.lineno,
                         "dimension": "CALLBACK_OUTPUT_ASSERTION" if cb_asserts else "CALLBACK_NO_ASSERTION_STUB",
+                        "assert_kind": "callback",
+                        "traces_to_call": bool(cb_calls),
+                        "exception_types": [],
                         "callback_passed_to": f"{cd or leaf}@L{st.lineno}",
                         "callback_name": cb.name,
                         "callback_calls": cb_calls[:6],
@@ -1177,6 +1268,7 @@ def _deep_inspect_test_method(
         first_ln = min(r["lineno"] for r in assertion_records)
         last_ln = max(r["lineno"] for r in assertion_records)
         a_span = _make_verified_span(index, file_lines_cache, rel_path, first_ln, max(first_ln, min(last_ln, t_meta["end_lineno"])), role="assertions")
+        has_helper_assert = any(r.get("assert_kind") == "helper_assert" for r in assertion_records)
         fact = _make_fact(
             category="02_RESULT_ASSERTION",
             task_span=clues.result_dimensions[0]["span"] if clues.result_dimensions else default_task_span,
@@ -1184,6 +1276,10 @@ def _deep_inspect_test_method(
             source_spans=[a_span, *extra_spans_02[:2]],
             relation={
                 "observed_dimensions": sorted({r["dimension"] for r in assertion_records}),
+                "assert_kinds": sorted({str(r.get("assert_kind") or "assert") for r in assertion_records}),
+                "exception_types": sorted({et for r in assertion_records for et in (r.get("exception_types") or [])})[:6],
+                "traces_to_call": any(bool(r.get("traces_to_call")) for r in assertion_records),
+                "required_ref_roles": ["assertions", "assertion_helper"] if has_helper_assert else ["assertions"],
                 "assertions": assertion_records[:6],
             },
             resolution="resolved",
@@ -1277,6 +1373,7 @@ def _attach_contrastive_siblings(groups: list[CandidateEvidenceGroup]) -> None:
                     "sibling_test_id": s.test_id,
                     "lines": f"{s.decorator_start_line}-{s.end_lineno}",
                     "difference": s.mock_interception_warning,
+                    "contrast_kind": "mock_vs_unmocked",
                 }
                 break
             s_dims = {
@@ -1289,6 +1386,7 @@ def _attach_contrastive_siblings(groups: list[CandidateEvidenceGroup]) -> None:
                     "sibling_test_id": s.test_id,
                     "lines": f"{s.decorator_start_line}-{s.end_lineno}",
                     "difference": "同文件调用相近入口，但输入字面量不满足该边界条件",
+                    "contrast_kind": "boundary_vs_non_boundary",
                 }
                 break
             if g_dims and s_dims and g_dims != s_dims:
@@ -1296,6 +1394,7 @@ def _attach_contrastive_siblings(groups: list[CandidateEvidenceGroup]) -> None:
                     "sibling_test_id": s.test_id,
                     "lines": f"{s.decorator_start_line}-{s.end_lineno}",
                     "difference": f"观察维度不同：该兄弟方法断言 {sorted(s_dims)}，而当前候选断言 {sorted(g_dims)}",
+                    "contrast_kind": "assertion_dimension_diff",
                 }
                 break
         g.contrastive_sibling = best_contrast
