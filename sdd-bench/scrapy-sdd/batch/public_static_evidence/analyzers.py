@@ -7,9 +7,10 @@ and SHA-256 against the base repository snapshot before emission.
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 import hashlib
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -27,6 +28,68 @@ NON_DATA_SINK_LEAVES = {
     "assertWarnsRegex", "deprecated_call", "skip", "skipif", "xfail",
     "assertEqual", "assertIn", "assertTrue", "assertFalse",
 }
+OUTPUT_EXPECTATION_VAR_PREFIXES = ("expected", "expect_", "want", "exp_", "ref_")
+BM25_TOK_RE = re.compile(r"[A-Za-z0-9_]{3,}")
+
+
+def _bm25_tokens(text: str) -> list[str]:
+    out: list[str] = []
+    for raw in BM25_TOK_RE.findall(text):
+        low = raw.lower()
+        out.append(low)
+        if "_" in raw:
+            out.extend(p.lower() for p in raw.split("_") if len(p) >= 3)
+        else:
+            camel = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)", raw)
+            if len(camel) >= 2:
+                out.extend(p.lower() for p in camel if len(p) >= 3)
+    return out
+
+
+def _bm25_prose_top_k(index: RepoSourceIndex, clues: TaskClues, top_k: int = 30) -> list[tuple[str, float]]:
+    """Zero-oracle lexical BM25 channel to ensure pure-prose tasks without backticked symbols enter candidate pool."""
+    q_terms = _bm25_tokens(
+        " ".join(
+            [x["symbol"] for x in clues.explicit_symbols]
+            + [x["param"] + " " + x["value"] for x in clues.explicit_kwargs]
+            + clues.keywords[:24]
+        )
+    )
+    if not q_terms or not index.all_tests:
+        return []
+    q_counts = Counter(q_terms)
+    q_vocab = set(q_counts)
+    docs_tf: list[Counter[str]] = []
+    doc_lens: list[int] = []
+    df: Counter[str] = Counter()
+
+    for t in index.all_tests:
+        blob = f"{t['rel_path']} {t['qual_name']} {' '.join(t['called_leaves'])} {' '.join(t['kw_names'])} {' '.join(t['str_samples'])}"
+        toks = _bm25_tokens(blob)
+        doc_lens.append(max(1, len(toks)))
+        tf = Counter(tok for tok in toks if tok in q_vocab)
+        docs_tf.append(tf)
+        for tok in tf:
+            df[tok] += 1
+
+    n_docs = len(index.all_tests)
+    avgdl = sum(doc_lens) / max(1, n_docs)
+    k1, b_param = 1.5, 0.75
+    scored: list[tuple[float, str]] = []
+    for t, tf, dl in zip(index.all_tests, docs_tf, doc_lens):
+        if not tf:
+            continue
+        sc = 0.0
+        for tok, qf in q_counts.items():
+            f = tf.get(tok, 0)
+            if f == 0:
+                continue
+            idf = math.log(1.0 + (n_docs - df[tok] + 0.5) / (df[tok] + 0.5))
+            sc += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b_param + b_param * (dl / avgdl)))) * (1.0 + 0.15 * min(4, qf))
+        if sc > 0:
+            scored.append((sc, t["test_id"]))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [(tid, sc) for sc, tid in scored[:top_k]]
 
 
 @dataclass
@@ -156,8 +219,10 @@ def _make_fact(
 def _discover_dual_path_candidates(
     index: RepoSourceIndex,
     clues: TaskClues,
+    *,
+    canonical_p0: list[str] | None = None,
 ) -> tuple[list[tuple[str, float, list[str]]], dict[str, list[dict[str, Any]]]]:
-    """Run Path A (symbol -> prod -> test callsites/helpers) and Path B (condition/guard/literal -> test AST)."""
+    """Run Path A (symbol/P0-anchor -> prod -> test callsites), Path B (condition/guard/literal -> test AST), and Path C (BM25 prose fallback)."""
     scores: dict[str, float] = defaultdict(float)
     paths_by_tid: dict[str, set[str]] = defaultdict(set)
     matched_prod_defs: dict[str, list[dict[str, Any]]] = {}
@@ -179,6 +244,26 @@ def _discover_dual_path_candidates(
             if pleaf.startswith(st) and len(pleaf) <= len(st) + 4:
                 matched_prod_defs.setdefault(pleaf, pdefs[:6])
                 explicit_leaves.setdefault(pleaf, {"symbol": pdefs[0]["leaf"], "source": "inferred_stem", "span": inf["span"]})
+
+    # Optional Stage-2 P0-conditioned reverse anchor expansion (strictly from P0 + base AST, zero oracle)
+    if canonical_p0:
+        default_sp = clues.explicit_symbols[0]["span"] if clues.explicit_symbols else {"line_start": 1, "line_end": 1, "quote": ""}
+        p0_prod_freq: Counter[str] = Counter()
+        for pid in canonical_p0:
+            t_m = index.tests_by_id.get(pid)
+            if not t_m:
+                continue
+            for lf in t_m.get("called_leaves") or []:
+                lf_low = lf.lower()
+                if len(lf_low) >= 4 and lf_low in index.prod_by_leaf_lower:
+                    callers_cnt = len(index.tests_by_called_leaf_lower.get(lf_low) or [])
+                    if 1 <= callers_cnt <= 180:
+                        p0_prod_freq[lf_low] += 1
+        for lf_low, _cnt in p0_prod_freq.most_common(6):
+            pdefs = index.prod_by_leaf_lower.get(lf_low) or []
+            if pdefs:
+                matched_prod_defs.setdefault(lf_low, pdefs[:6])
+                explicit_leaves.setdefault(lf_low, {"symbol": pdefs[0]["leaf"], "source": "p0_inferred_anchor", "span": default_sp})
 
     # Path A: production symbols & explicit file stems -> test callsites (direct + 1-hop helper)
     for leaf_low, clue_meta in explicit_leaves.items():
@@ -326,6 +411,16 @@ def _discover_dual_path_candidates(
                 if len(ov) >= 2:
                     paths_by_tid[tid].add("path_b_lexical")
 
+    # Path C: Hybrid BM25 Top-30 prose lexical channel (ensures pure-prose tasks without backticked symbols enter pool)
+    bm25_top = _bm25_prose_top_k(index, clues, top_k=30)
+    if bm25_top:
+        max_bm25 = max(sc for _, sc in bm25_top) or 1.0
+        for rank_idx, (tid, bsc) in enumerate(bm25_top):
+            # Normalized modest lexical floor (2.4..5.6) so prose tasks enter deep AST without overriding strong 4-category structural coupling
+            norm_boost = 2.4 + 3.2 * (bsc / max_bm25) * (1.0 - rank_idx / 45.0)
+            scores[tid] += norm_boost
+            paths_by_tid[tid].add("path_c_bm25_lexical")
+
     ranked = sorted(
         ((tid, sc, sorted(paths_by_tid[tid])) for tid, sc in scores.items() if sc >= 2.2),
         key=lambda x: (-x[1], x[0]),
@@ -418,6 +513,8 @@ def _extract_parametrize_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef) ->
             for nm, val_node in zip(names, row_vals):
                 param_values[nm].append({
                     "lineno": getattr(val_node, "lineno", dec.lineno),
+                    "dec_lineno": dec.lineno,
+                    "dec_end_lineno": dec.end_lineno or dec.lineno,
                     "props": _analyze_literal_node(val_node),
                     "node": val_node,
                 })
@@ -592,7 +689,8 @@ def _deep_inspect_test_method(
                     if isinstance(sub, ast.Call):
                         nested_in_param.append((sub, getattr(sub, "lineno", fn_node.lineno)))
             var_env[pname] = {
-                "lineno": p_rows[0]["lineno"],
+                "lineno": p_rows[0].get("dec_lineno", p_rows[0]["lineno"]),
+                "end_lineno": p_rows[0].get("dec_end_lineno", p_rows[0]["lineno"]),
                 "props": p_rows[0]["props"],
                 "all_param_rows": p_rows,
                 "nested_call_nodes": nested_in_param,
@@ -806,7 +904,8 @@ def _deep_inspect_test_method(
                 elif pr.get("line_count", 0) >= 2 or pr.get("endswith_newline"):
                     non_matched_rows.append(f"L{ln} ({pr.get('line_count')}行, endswith_nl={pr.get('endswith_newline')})")
             if "DUPLICATE_OR_MANGLED_KEYS" in active_pred_ids or pr.get("has_duplicate_csv_tokens") or pr.get("has_mangled_dup_key"):
-                if pr.get("has_duplicate_csv_tokens") or pr.get("has_mangled_dup_key"):
+                is_output_var = vname.lower().startswith(OUTPUT_EXPECTATION_VAR_PREFIXES) and not flows
+                if (pr.get("has_duplicate_csv_tokens") or pr.get("has_mangled_dup_key")) and not is_output_var:
                     triggered_pred = triggered_pred or active_pred_ids.get("DUPLICATE_OR_MANGLED_KEYS") or {"predicate_id": "DUPLICATE_OR_MANGLED_KEYS", "span": default_task_span}
                     matched_rows.append(f"L{ln} 重复列/键特征 ({pr.get('preview') or pr.get('static_keys')})")
             if "NUMERIC_TYPE_OR_SCALAR_VALIDATION" in active_pred_ids and pr.get("is_float_with_integral_value"):
@@ -825,7 +924,9 @@ def _deep_inspect_test_method(
                 matched_rows.append(f"L{ln} 引号内多行换行输入 {pr.get('preview')}")
 
         if matched_rows and triggered_pred is not None:
-            v_span = _make_verified_span(index, file_lines_cache, rel_path, vinfo["lineno"], vinfo["lineno"], role="boundary_input")
+            v_span = _make_verified_span(
+                index, file_lines_cache, rel_path, vinfo["lineno"], vinfo.get("end_lineno", vinfo["lineno"]), role="boundary_input"
+            )
             flow_desc = [f"L{ln} {callee}" for callee, ln in flows[:4]] if flows else ["未发现流入受测调用（仅局部常量）"]
             fact = _make_fact(
                 category="03_BOUNDARY_INPUT",
@@ -1205,11 +1306,12 @@ def extract_task_evidence(
     task_id: str,
     task_markdown: str,
     index: RepoSourceIndex,
+    canonical_p0: list[str] | None = None,
     max_deep_candidates: int = MAX_DEEP_CANDIDATES,
 ) -> TaskEvidenceBundle:
-    """Zero-oracle forward static evidence extraction from public `task.md` + `RepoSourceIndex`."""
+    """Zero-oracle forward static evidence extraction from public `task.md` + `RepoSourceIndex` (+ optional Stage-2 `P0`)."""
     clues = extract_task_clues(task_markdown)
-    ranked_pool, matched_prod_defs = _discover_dual_path_candidates(index, clues)
+    ranked_pool, matched_prod_defs = _discover_dual_path_candidates(index, clues, canonical_p0=canonical_p0)
 
     # Select top candidates + up to 2 same-file siblings of top-12 candidates for contrastive pairing
     selected_for_deep: dict[str, tuple[float, list[str]]] = {}

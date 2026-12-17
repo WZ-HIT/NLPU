@@ -6,7 +6,7 @@ or consults target diffs / post-hoc changed-file lists / host gold labels.
 """
 from __future__ import annotations
 
-ANALYZER_VERSION = "public-static-evidence-v5.1.2"
+ANALYZER_VERSION = "public-static-evidence-v5.1.3"
 
 from .task_clues import TaskClues, extract_task_clues
 from .source_index import RepoSourceIndex, build_or_load_source_index
