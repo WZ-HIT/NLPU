@@ -576,7 +576,8 @@ def run_oracle_analysis(
                             cat_cov[cat]["neg40_exposed_methods"] += 1
 
             # Build method-level rows (union of G, P, and C)
-            union_mids = sorted(g_set | p_set | set(ordered_by_layer["C"]))
+            layer_sets = {ly: set(ordered_by_layer[ly]) for ly in LAYERS}
+            union_mids = sorted(g_set | p_set | layer_sets["C"])
             for mid in union_mids:
                 if mid in tp_set:
                     role = "TP"
@@ -590,13 +591,13 @@ def run_oracle_analysis(
                 f_list = facts_by_tid_test.get((tid, mid), [])
                 rend_f = [f for f in f_list if f.get("rendered")]
                 first_drop = cr.get("drop_reason")
-                if mid not in set(ordered_by_layer["C"]):
+                if mid not in layer_sets["C"]:
                     first_drop = "not_in_C" if is_sealed else "unsealed_stage1"
-                elif mid not in set(ordered_by_layer["D"]):
+                elif mid not in layer_sets["D"]:
                     first_drop = "dropped_before_D"
-                elif mid not in set(ordered_by_layer["K"]):
+                elif mid not in layer_sets["K"]:
                     first_drop = "ranked_below_K6"
-                elif mid not in set(ordered_by_layer["V"]):
+                elif mid not in layer_sets["V"]:
                     first_drop = cr.get("drop_reason") or "ranked_below_V4"
                 elif not rend_f:
                     first_drop = "no_rendered_relation_in_S"
@@ -617,13 +618,13 @@ def run_oracle_analysis(
                     "pool_rank": cr.get("pool_rank"),
                     "deep_rank": cr.get("deep_rank"),
                     "display_rank": cr.get("display_rank"),
-                    "in_C": mid in set(ordered_by_layer["C"]),
-                    "in_D": mid in set(ordered_by_layer["D"]),
-                    "in_K": mid in set(ordered_by_layer["K"]),
-                    "in_V": mid in set(ordered_by_layer["V"]),
-                    "in_E": mid in set(ordered_by_layer["E"]),
-                    "in_T": mid in set(ordered_by_layer["T"]),
-                    "in_E_and_T": mid in set(ordered_by_layer["E_and_T"]),
+                    "in_C": mid in layer_sets["C"],
+                    "in_D": mid in layer_sets["D"],
+                    "in_K": mid in layer_sets["K"],
+                    "in_V": mid in layer_sets["V"],
+                    "in_E": mid in layer_sets["E"],
+                    "in_T": mid in layer_sets["T"],
+                    "in_E_and_T": mid in layer_sets["E_and_T"],
                     "rendered_categories": ",".join(sorted({f["category"] for f in rend_f})),
                     "has_resolved_relation": any(f.get("resolution") == "resolved" for f in rend_f),
                     "task_triggered": is_triggered,
