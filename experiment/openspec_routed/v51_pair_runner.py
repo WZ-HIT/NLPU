@@ -58,7 +58,10 @@ from .multirepo_runner import (
     sha256_file,
     write_json,
 )
+from .v51_delivery_audit import audit_v2_task_prompts
 from .v51_paired_stage2 import (
+    EVIDENCE_MODE_LEGACY,
+    EVIDENCE_MODE_LOCATIONS_RELATIONS,
     REMINDER_TOKENS_S2,
     ROLLOUT_LIMIT_TOKENS_S2,
     SUPPORTED_PAIRED_ARMS,
@@ -589,6 +592,17 @@ def preflight_paired_run(
             f"Model profile mismatch: plan has {plan.get('model_profile')!r}, requested {spec.profile_name!r}"
         )
 
+    plan_schema = str(plan.get("schema") or "v51-stage2-paired-plan-v1")
+    evidence_mode = str(plan.get("evidence_mode") or (EVIDENCE_MODE_LEGACY if plan_schema == "v51-stage2-paired-plan-v1" else ""))
+    if plan_schema == "v51-stage2-paired-plan-v1":
+        if evidence_mode != EVIDENCE_MODE_LEGACY:
+            raise RuntimeError(f"Schema/mode mismatch: {plan_schema} cannot use evidence_mode={evidence_mode!r}")
+    elif plan_schema == "v51-stage2-paired-plan-v2":
+        if evidence_mode != EVIDENCE_MODE_LOCATIONS_RELATIONS:
+            raise RuntimeError(f"Schema/mode mismatch: {plan_schema} requires {EVIDENCE_MODE_LOCATIONS_RELATIONS!r}, got {evidence_mode!r}")
+    else:
+        raise RuntimeError(f"Unsupported paired-plan schema: {plan_schema!r}")
+
     pilot_ids = read_json(pilot_ids_path)
     if not isinstance(pilot_ids, list) or not pilot_ids or any(not isinstance(x, str) or not x for x in pilot_ids):
         raise ValueError("pilot-ids.json must be a non-empty JSON list of non-empty task ID strings")
@@ -626,12 +640,24 @@ def preflight_paired_run(
         if sorted(it.get("arm_execution_order") or []) != sorted(SUPPORTED_PAIRED_ARMS):
             raise RuntimeError(f"Invalid arm_execution_order for {tid}: {it.get('arm_execution_order')}")
 
-        # Legacy v1 L/S equal rendered source contract (v2 branching added in P4.1b)
-        l_sha = it.get("l_rendered_source_sha256")
-        s_sha = it.get("s_rendered_source_sha256")
-        if l_sha is not None or s_sha is not None:
-            if not l_sha or l_sha != s_sha:
-                raise RuntimeError(f"L/S rendered source SHA-256 mismatch for {tid}: L={l_sha} vs S={s_sha}")
+        if plan_schema == "v51-stage2-paired-plan-v1":
+            # Legacy v1 L/S equal rendered source contract
+            l_sha = it.get("l_rendered_source_sha256")
+            s_sha = it.get("s_rendered_source_sha256")
+            if l_sha is not None or s_sha is not None:
+                if not l_sha or l_sha != s_sha:
+                    raise RuntimeError(f"L/S rendered source SHA-256 mismatch for {tid}: L={l_sha} vs S={s_sha}")
+        else:
+            # v2 locations-relations-v1 strict independent re-read & parity audit
+            audit_res = audit_v2_task_prompts(
+                item=it,
+                materials_dir=materials_dir,
+                model_profile=spec.profile_name,
+            )
+            if not audit_res["ok"]:
+                raise RuntimeError(
+                    f"v2 locations-relations-v1 preflight failed for {tid}: " + "; ".join(audit_res["errors"][:5])
+                )
 
         ws = Path(it["stage1_task_dir"]) / "workspace"
         if not ws.is_dir():

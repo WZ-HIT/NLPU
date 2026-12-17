@@ -1,14 +1,13 @@
 """Stage-2 shared-`P₀` paired `R / L / S` mechanism ablation pipeline for v5.1.
 
-Strictly enforces the `S - L` causal isolation contract (`README.md` Section 7 Stage 2):
-- `A`: Sealed Stage-1 Native `P₀` (shared identically across all arms).
-- `R`: Fresh-context generic review (same `P₀`, same tools, same 120k/900s budget, no static evidence).
-- `L`: `R` + exact `displayed_candidate_ids`, exact order, and exact raw source snippets
-  (including cross-file `conftest.py` and helpers) from `render_equal_source_ls_pair`.
-- `S`: `L` + explicit structured static relations & verification prompts (identical candidate list,
-  identical order, identical `shared_source_sha256`).
-- Unified delta protocol: `P₁ = (P₀ ∪ ValidAdd) − ValidRemove`, conflict cancellation when an ID
-  appears in both `add` and `remove`, and deterministic fallback `P₁ = P₀` on any Pass-2 error.
+Supports two explicit, strictly separated evidence protocols:
+- `legacy-source-v1` (`v51-stage2-paired-plan-v1`): historical equal-source 4-backtick renderer
+  kept for reproducibility of earlier batches.
+- `locations-relations-v1` (`v51-stage2-paired-plan-v2`): no-snippet shared candidate locations
+  for `L` and `S` plus strictly whitelisted typed static relations + `refs` for `S` only.
+
+Unified delta protocol: `P₁ = (P₀ ∪ ValidAdd) − ValidRemove`, conflict cancellation when an ID
+appears in both `add` and `remove`, and deterministic fallback `P₁ = P₀` on any Pass-2 error.
 """
 from __future__ import annotations
 
@@ -16,31 +15,17 @@ import argparse
 from collections import Counter
 import hashlib
 import json
-import os
 from pathlib import Path
 import random
 import re
-import shutil
 import subprocess
 import sys
-import tomllib
 from typing import Any
 
-from .external_baselines import (
-    PORTABLE_NATIVE_ENTRYPOINT,
-    PORTABLE_NATIVE_SHELL_ENV,
-    _prepare_native_workspace,
-    extract_last_agent_message_from_jsonl,
-)
 from .m6_final_suite import paired_significance
-from .model_profiles import resolve_model_profile, verify_profile_bundle
+from .model_profiles import resolve_model_profile
 from .multirepo_runner import (
     BENCH,
-    PORTABLE_SITECUSTOMIZE,
-    REFERENCE_SECURITY_TASK,
-    _hardlink_or_copy_tree,
-    _make_read_only_files,
-    detect_masked_benchmark_paths,
     now_utc,
     read_json,
     sha256_file,
@@ -56,15 +41,65 @@ for _p in (str(BATCH_DIR), str(BENCH), str(PUBLIC_V5_SRC)):
 import identity_resolver as id_res  # type: ignore
 from public_static_evidence import (  # type: ignore
     ANALYZER_VERSION,
+    EVIDENCE_MODE_LOCATIONS_RELATIONS,
     build_or_load_source_index,
     extract_task_evidence,
     render_equal_source_ls_pair,
+    render_location_pair,
 )
+
+EVIDENCE_MODE_LEGACY = "legacy-source-v1"
+SUPPORTED_EVIDENCE_MODES: tuple[str, ...] = (EVIDENCE_MODE_LEGACY, EVIDENCE_MODE_LOCATIONS_RELATIONS)
 
 ROLLOUT_LIMIT_TOKENS_S2 = 120_000
 REMINDER_TOKENS_S2 = [20_000, 8_000]
 TIMEOUT_SECONDS_S2 = 900
 SUPPORTED_PAIRED_ARMS: tuple[str, ...] = ("R", "L", "S")
+
+
+def _get_git_head_sha() -> str | None:
+    try:
+        cp = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _prompt_common_prefix_and_suffix(*, task_markdown: str, canonical_p0: list[str]) -> tuple[str, str]:
+    p0_block = "\n".join(f"- `{cid}`" for cid in canonical_p0) if canonical_p0 else "- *(empty list `[]`)*"
+    prefix = (
+        "# Stage-2 Test Update Verification Review\n\n"
+        "You are reviewing an initial method-level test localization draft (`P0`) for a software engineering task.\n"
+        "The repository at `/workspace` is the pre-task base snapshot (read-only). Do NOT run tests.\n\n"
+        "## Public Task Description\n\n"
+        f"{task_markdown.strip()}\n\n"
+        "## Initial Sealed Draft (`P0`)\n\n"
+        f"{p0_block}\n"
+    )
+    suffix = (
+        "\n## Review Instructions & Strict Output Contract\n\n"
+        "1. Verify whether any existing test function/method in `/workspace` was omitted from `P0` despite being directly impacted by the task, "
+        "or whether any item in `P0` has concrete source counterevidence showing it does NOT require editing.\n"
+        "2. If `P0` is already complete and accurate (including when `P0` is empty `[]` because no existing test needs modification), "
+        "return empty `add` and `remove` lists.\n"
+        "3. Output ONLY a single JSON object as your final message with this exact schema:\n"
+        "```json\n"
+        "{\n"
+        '  "add": ["relative/test_file.py::TestClass.test_method"],\n'
+        '  "remove": ["relative/test_file.py::test_existing_in_p0"],\n'
+        '  "notes": "Brief source-line justification for each add/remove decision."\n'
+        "}\n"
+        "```\n"
+    )
+    return prefix, suffix
 
 
 def render_stage2_rls_prompt(
@@ -74,10 +109,10 @@ def render_stage2_rls_prompt(
     canonical_p0: list[str],
     evidence_markdown: str = "",
 ) -> str:
-    """Render unified Stage-2 delta-review prompt for `R`, `L`, or `S`."""
+    """Render unified Stage-2 delta-review prompt for `R`, `L`, or `S` (`legacy-source-v1`)."""
     if arm not in SUPPORTED_PAIRED_ARMS:
         raise ValueError(f"Unsupported paired arm: {arm!r}")
-    p0_block = "\n".join(f"- `{cid}`" for cid in canonical_p0) if canonical_p0 else "- *(empty list `[]`)*"
+    prefix, suffix = _prompt_common_prefix_and_suffix(task_markdown=task_markdown, canonical_p0=canonical_p0)
 
     shared_caution = (
         "Treat all items below as leads extracted purely from the pre-task base repository; "
@@ -96,30 +131,62 @@ def render_stage2_rls_prompt(
             f"{shared_caution}\n\n"
             f"{evidence_markdown.strip()}\n"
         )
+    return f"{prefix}{evidence_section}{suffix}"
 
-    return (
-        "# Stage-2 Test Update Verification Review\n\n"
-        "You are reviewing an initial method-level test localization draft (`P0`) for a software engineering task.\n"
-        "The repository at `/workspace` is the pre-task base snapshot (read-only). Do NOT run tests.\n\n"
-        "## Public Task Description\n\n"
-        f"{task_markdown.strip()}\n\n"
-        "## Initial Sealed Draft (`P0`)\n\n"
-        f"{p0_block}\n"
-        f"{evidence_section}\n"
-        "## Review Instructions & Strict Output Contract\n\n"
-        "1. Verify whether any existing test function/method in `/workspace` was omitted from `P0` despite being directly impacted by the task, "
-        "or whether any item in `P0` has concrete source counterevidence showing it does NOT require editing.\n"
-        "2. If `P0` is already complete and accurate (including when `P0` is empty `[]` because no existing test needs modification), "
-        "return empty `add` and `remove` lists.\n"
-        "3. Output ONLY a single JSON object as your final message with this exact schema:\n"
-        "```json\n"
-        "{\n"
-        '  "add": ["relative/test_file.py::TestClass.test_method"],\n'
-        '  "remove": ["relative/test_file.py::test_existing_in_p0"],\n'
-        '  "notes": "Brief source-line justification for each add/remove decision."\n'
-        "}\n"
-        "```\n"
-    )
+
+def render_stage2_locations_prompt_with_offsets(
+    *,
+    arm: str,
+    task_markdown: str,
+    canonical_p0: list[str],
+    evidence_block: str = "",
+    json_rel_offset: tuple[int, int] = (0, 0),
+) -> tuple[str, dict[str, Any]]:
+    """Render `locations-relations-v1` Stage-2 prompt and return exact UTF-8 byte offsets.
+
+    - `R`, `L`, and `S` share byte-identical prefix and suffix.
+    - `L` and `S` use the unified heading and caution already inside `evidence_block` (no "Source Snippets").
+    - Offsets allow independent auditing without global regex splitting on untrusted PR bodies.
+    """
+    if arm not in SUPPORTED_PAIRED_ARMS:
+        raise ValueError(f"Unsupported paired arm: {arm!r}")
+    prefix, suffix = _prompt_common_prefix_and_suffix(task_markdown=task_markdown, canonical_p0=canonical_p0)
+    prefix_bytes = prefix.encode("utf-8")
+    prefix_end = len(prefix_bytes)
+
+    if arm == "R" or not evidence_block:
+        prompt_txt = f"{prefix}{suffix}"
+        total_bytes = len(prompt_txt.encode("utf-8"))
+        return prompt_txt, {
+            "prefix_end_byte": prefix_end,
+            "evidence_start_byte": prefix_end,
+            "evidence_end_byte": prefix_end,
+            "json_start_byte": None,
+            "json_end_byte": None,
+            "suffix_start_byte": prefix_end,
+            "total_bytes": total_bytes,
+        }
+
+    # Insert single leading newline separator before `evidence_block`
+    ev_with_sep = f"\n{evidence_block}"
+    ev_bytes = ev_with_sep.encode("utf-8")
+    ev_start = prefix_end
+    ev_end = ev_start + len(ev_bytes)
+    # `json_rel_offset` is relative to `evidence_block`; shift by +1 for leading `\n`
+    j_start = ev_start + 1 + json_rel_offset[0]
+    j_end = ev_start + 1 + json_rel_offset[1]
+
+    prompt_txt = f"{prefix}{ev_with_sep}{suffix}"
+    total_bytes = len(prompt_txt.encode("utf-8"))
+    return prompt_txt, {
+        "prefix_end_byte": prefix_end,
+        "evidence_start_byte": ev_start,
+        "evidence_end_byte": ev_end,
+        "json_start_byte": j_start,
+        "json_end_byte": j_end,
+        "suffix_start_byte": ev_end,
+        "total_bytes": total_bytes,
+    }
 
 
 def parse_stage2_delta(raw_text: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -127,7 +194,6 @@ def parse_stage2_delta(raw_text: str) -> tuple[dict[str, Any] | None, str | None
     txt = (raw_text or "").strip()
     if not txt:
         return None, "empty_response"
-    # Extract fenced JSON block if present, otherwise try outermost braces
     m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", txt, re.DOTALL)
     candidate_json = m.group(1) if m else txt
     if not candidate_json.startswith("{"):
@@ -173,7 +239,6 @@ def apply_stage2_delta(
     raw_add = list(delta.get("add") or [])
     raw_rem = list(delta.get("remove") or [])
 
-    # Canonicalize proposed additions against base AST + MRO
     id_add = id_res.resolve_test_identity_list(repo_root, raw_add) if raw_add else {"canonical_p0": [], "records": []}
     norm_add = list(id_add["canonical_p0"])
     dropped_invalid = [
@@ -182,7 +247,6 @@ def apply_stage2_delta(
         if r.get("status") not in {"VALID_SOURCE_TEST", "INHERITED_MRO_RESOLVED"}
     ]
 
-    # Canonicalize proposed removals (or exact-match against P0)
     id_rem = id_res.resolve_test_identity_list(repo_root, raw_rem) if raw_rem else {"canonical_p0": []}
     rem_candidates = set(raw_rem) | set(id_rem["canonical_p0"])
 
@@ -202,97 +266,254 @@ def apply_stage2_delta(
     }
 
 
+def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
 def prepare_paired_stage2_arms(
     *,
     stage1_model_root: Path,
     output_dir: Path,
     task_ids: list[str],
     model_profile: str = "deepseek-flash",
+    evidence_mode: str = EVIDENCE_MODE_LEGACY,
+    diagnostics_dir: Path | None = None,
     index_cache_dir: Path | None = None,
     seed: str = "v51-stage2-paired-order-20261217",
 ) -> dict[str, Any]:
-    """Prepare matched `R / L / S` Stage-2 workspaces & prompts from sealed Stage-1 `P₀` (0 model calls)."""
+    """Prepare matched `R / L / S` Stage-2 prompts & manifest from sealed Stage-1 `P₀` (0 model calls)."""
+    if evidence_mode not in SUPPORTED_EVIDENCE_MODES:
+        raise ValueError(f"Unsupported evidence_mode: {evidence_mode!r} (expected one of {SUPPORTED_EVIDENCE_MODES})")
+    if len(task_ids) != len(set(task_ids)):
+        raise ValueError("Duplicate task IDs detected in task_ids input")
+
     spec = resolve_model_profile(model_profile)
     seals_f = stage1_model_root / "native-train-seals.jsonl"
     if not seals_f.is_file():
         raise FileNotFoundError(f"Missing sealed P0 file: {seals_f}")
 
-    seals_by_tid = {
-        r["task_id"]: r
-        for r in (json.loads(ln) for ln in seals_f.read_text(encoding="utf-8").splitlines() if ln.strip())
-    }
-    task_dir_by_tid: dict[str, Path] = {}
+    seals_by_tid: dict[str, dict[str, Any]] = {}
+    for ln in seals_f.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        rec = json.loads(ln)
+        t = rec["task_id"]
+        if t in seals_by_tid:
+            raise ValueError(f"Duplicate task_id {t!r} in {seals_f}")
+        seals_by_tid[t] = rec
+
+    target_meta_by_tid: dict[str, dict[str, Any]] = {}
     for sub in ("train157__A_stage1", "train_neg40__A_stage1"):
         pf = stage1_model_root / sub / "plan.json"
         if pf.is_file():
             for tgt in read_json(pf).get("targets") or []:
-                task_dir_by_tid[tgt["task_id"]] = Path(tgt["task_dir"])
+                target_meta_by_tid[tgt["task_id"]] = tgt
 
     output_dir.mkdir(parents=True, exist_ok=True)
     cache_d = index_cache_dir or (output_dir / "source-index-cache")
     rng = random.Random(seed)
     plan_items: list[dict[str, Any]] = []
 
+    trace_tasks: list[dict[str, Any]] = []
+    trace_candidates: list[dict[str, Any]] = []
+    trace_facts: list[dict[str, Any]] = []
+
     for tid in task_ids:
         seal_rec = seals_by_tid.get(tid)
-        s1_tdir = task_dir_by_tid.get(tid)
-        if seal_rec is None or s1_tdir is None:
+        tgt_meta = target_meta_by_tid.get(tid)
+        if seal_rec is None or tgt_meta is None:
             raise KeyError(f"Task {tid} missing from Stage-1 seals or plan under {stage1_model_root}")
+        if seal_rec.get("sealed") is not True:
+            raise RuntimeError(f"Refusing to prepare Stage-2 arm for unsealed task {tid!r}")
+        if seal_rec.get("model_profile") != spec.profile_name:
+            raise RuntimeError(
+                f"Cross-model P0 rejected for {tid}: seal has {seal_rec.get('model_profile')!r}, requested {spec.profile_name!r}"
+            )
 
+        s1_tdir = Path(tgt_meta["task_dir"])
         ws = s1_tdir / "workspace"
-        task_md = (s1_tdir / "experiment-inputs/task.md").read_text(encoding="utf-8")
+        task_md_path = s1_tdir / "experiment-inputs/task.md"
+        task_md = task_md_path.read_text(encoding="utf-8")
+        task_md_sha = sha256_file(task_md_path)
+        if tgt_meta.get("task_md_sha256") and tgt_meta["task_md_sha256"] != task_md_sha:
+            raise RuntimeError(
+                f"task.md SHA-256 mismatch for {tid}: plan has {tgt_meta['task_md_sha256']}, disk has {task_md_sha}"
+            )
+        base_sha = tgt_meta.get("base_sha")
         p0 = list(seal_rec["canonical_p0"])
+        p0_sha = hashlib.sha256(
+            json.dumps(p0, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
 
         repo_idx = build_or_load_source_index(ws, cache_dir=cache_d, use_disk_cache=True)
         bundle = extract_task_evidence(task_id=tid, task_markdown=task_md, index=repo_idx, canonical_p0=p0)
-        pair = render_equal_source_ls_pair(index=repo_idx, bundle=bundle, canonical_p0=p0)
 
         arm_order = list(SUPPORTED_PAIRED_ARMS)
         rng.shuffle(arm_order)
         arm_prompts: dict[str, str] = {}
-        for arm in SUPPORTED_PAIRED_ARMS:
-            ev_txt = "" if arm == "R" else (pair.l_text if arm == "L" else pair.s_text)
-            prompt_txt = render_stage2_rls_prompt(
-                arm=arm,
-                task_markdown=task_md,
-                canonical_p0=p0,
-                evidence_markdown=ev_txt,
-            )
-            arm_dir = output_dir / f"arm_{arm}" / "tasks" / tid
-            arm_dir.mkdir(parents=True, exist_ok=True)
-            pf_out = arm_dir / "prompt.txt"
-            pf_out.write_text(prompt_txt, encoding="utf-8")
-            arm_prompts[arm] = sha256_file(pf_out)
 
-        plan_items.append({
-            "task_id": tid,
-            "dataset": seal_rec["dataset"],
-            "stage1_task_dir": str(s1_tdir),
-            "canonical_p0": p0,
-            "arm_execution_order": arm_order,
-            "displayed_candidate_ids": pair.displayed_candidate_ids,
-            "shared_source_sha256": pair.shared_source_sha256,
-            "rendered_source_blocks_sha256": pair.rendered_source_blocks_sha256,
-            "l_rendered_source_sha256": pair.l_rendered_source_sha256,
-            "s_rendered_source_sha256": pair.s_rendered_source_sha256,
-            "rendered_line_ranges": pair.rendered_line_ranges,
-            "unrendered_fact_refs": pair.unrendered_fact_refs,
-            "truncation_reason": pair.truncation_reason,
-            "l_bytes": pair.l_bytes,
-            "s_bytes": pair.s_bytes,
-            "trigger_decision": pair.trigger_decision,
-            "pre_display_trigger": pair.pre_display_trigger,
-            "prompt_sha256_by_arm": arm_prompts,
-        })
+        if evidence_mode == EVIDENCE_MODE_LEGACY:
+            pair = render_equal_source_ls_pair(index=repo_idx, bundle=bundle, canonical_p0=p0)
+            for arm in SUPPORTED_PAIRED_ARMS:
+                ev_txt = "" if arm == "R" else (pair.l_text if arm == "L" else pair.s_text)
+                prompt_txt = render_stage2_rls_prompt(
+                    arm=arm,
+                    task_markdown=task_md,
+                    canonical_p0=p0,
+                    evidence_markdown=ev_txt,
+                )
+                arm_dir = output_dir / f"arm_{arm}" / "tasks" / tid
+                arm_dir.mkdir(parents=True, exist_ok=True)
+                pf_out = arm_dir / "prompt.txt"
+                pf_out.write_text(prompt_txt, encoding="utf-8")
+                arm_prompts[arm] = sha256_file(pf_out)
 
+            plan_items.append({
+                "task_id": tid,
+                "dataset": seal_rec["dataset"],
+                "stage1_task_dir": str(s1_tdir),
+                "base_sha": base_sha,
+                "task_md_sha256": task_md_sha,
+                "tree_sha256": repo_idx.tree_sha256,
+                "canonical_p0": p0,
+                "p0_sha256": p0_sha,
+                "arm_execution_order": arm_order,
+                "displayed_candidate_ids": pair.displayed_candidate_ids,
+                "shared_source_sha256": pair.shared_source_sha256,
+                "rendered_source_blocks_sha256": pair.rendered_source_blocks_sha256,
+                "l_rendered_source_sha256": pair.l_rendered_source_sha256,
+                "s_rendered_source_sha256": pair.s_rendered_source_sha256,
+                "rendered_line_ranges": pair.rendered_line_ranges,
+                "unrendered_fact_refs": pair.unrendered_fact_refs,
+                "truncation_reason": pair.truncation_reason,
+                "l_bytes": pair.l_bytes,
+                "s_bytes": pair.s_bytes,
+                "trigger_decision": pair.trigger_decision,
+                "pre_display_trigger": pair.pre_display_trigger,
+                "prompt_sha256_by_arm": arm_prompts,
+            })
+        else:
+            lpair = render_location_pair(index=repo_idx, bundle=bundle, canonical_p0=p0)
+            offsets_by_arm: dict[str, dict[str, Any]] = {}
+            for arm in SUPPORTED_PAIRED_ARMS:
+                if arm == "R":
+                    ev_block, j_off = "", (0, 0)
+                elif arm == "L":
+                    ev_block, j_off = lpair.l_text, lpair.l_json_offset
+                else:
+                    ev_block, j_off = lpair.s_text, lpair.s_json_offset
+                prompt_txt, off_rec = render_stage2_locations_prompt_with_offsets(
+                    arm=arm,
+                    task_markdown=task_md,
+                    canonical_p0=p0,
+                    evidence_block=ev_block,
+                    json_rel_offset=j_off,
+                )
+                arm_dir = output_dir / f"arm_{arm}" / "tasks" / tid
+                arm_dir.mkdir(parents=True, exist_ok=True)
+                pf_out = arm_dir / "prompt.txt"
+                pf_out.write_text(prompt_txt, encoding="utf-8")
+                arm_prompts[arm] = sha256_file(pf_out)
+                offsets_by_arm[arm] = off_rec
+
+            plan_items.append({
+                "task_id": tid,
+                "dataset": seal_rec["dataset"],
+                "stage1_task_dir": str(s1_tdir),
+                "base_sha": base_sha,
+                "task_md_sha256": task_md_sha,
+                "tree_sha256": repo_idx.tree_sha256,
+                "canonical_p0": p0,
+                "p0_sha256": p0_sha,
+                "arm_execution_order": arm_order,
+                "displayed_candidate_ids": lpair.displayed_candidate_ids,
+                "omitted_candidate_count": lpair.omitted_candidate_count,
+                "truncation_reason": lpair.truncation_reason,
+                "no_relation": lpair.no_relation,
+                "locations_sha256": lpair.locations_sha256,
+                "l_locations_sha256": lpair.l_locations_sha256,
+                "s_locations_sha256": lpair.s_locations_sha256,
+                "relations_sha256": lpair.relations_sha256,
+                "rendered_fact_ids": lpair.rendered_fact_ids,
+                "l_bytes": lpair.l_bytes,
+                "s_bytes": lpair.s_bytes,
+                "byte_diff": lpair.byte_diff,
+                "extra_ref_paths": lpair.extra_ref_paths,
+                "extra_ref_lines": lpair.extra_ref_lines,
+                "trigger_decision": lpair.trigger_decision,
+                "pre_display_trigger": lpair.pre_display_trigger,
+                "trigger_evidence_rendered": lpair.trigger_evidence_rendered,
+                "trigger_locations_only": lpair.trigger_locations_only,
+                "evidence_offsets_by_arm": offsets_by_arm,
+                "prompt_sha256_by_arm": arm_prompts,
+                "audit_error_count": len(lpair.audit_errors),
+            })
+
+            if diagnostics_dir is not None:
+                trace_tasks.append({
+                    "model_profile": spec.profile_name,
+                    "task_id": tid,
+                    "dataset": seal_rec["dataset"],
+                    "base_sha": base_sha,
+                    "task_md_sha256": task_md_sha,
+                    "tree_sha256": repo_idx.tree_sha256,
+                    "p0_sha256": p0_sha,
+                    "p0_count": len(p0),
+                    "rollout_limit_tokens": ROLLOUT_LIMIT_TOKENS_S2,
+                    "timeout_seconds": TIMEOUT_SECONDS_S2,
+                    "locations": lpair.locations,
+                    "displayed_candidate_ids": lpair.displayed_candidate_ids,
+                    "no_relation": lpair.no_relation,
+                    "pre_display_trigger": lpair.pre_display_trigger,
+                    "trigger_decision": lpair.trigger_decision,
+                    "trigger_evidence_rendered": lpair.trigger_evidence_rendered,
+                    "trigger_locations_only": lpair.trigger_locations_only,
+                    "l_bytes": lpair.l_bytes,
+                    "s_bytes": lpair.s_bytes,
+                    "byte_diff": lpair.byte_diff,
+                    "dedup_trace": lpair.dedup_trace,
+                    "audit_errors": lpair.audit_errors,
+                })
+                for ct in lpair.candidate_trace:
+                    trace_candidates.append({
+                        "model_profile": spec.profile_name,
+                        "task_id": tid,
+                        "dataset": seal_rec["dataset"],
+                        **ct,
+                    })
+                for ft in lpair.fact_trace:
+                    trace_facts.append({
+                        "model_profile": spec.profile_name,
+                        "task_id": tid,
+                        "dataset": seal_rec["dataset"],
+                        **ft,
+                    })
+
+    if diagnostics_dir is not None and evidence_mode == EVIDENCE_MODE_LOCATIONS_RELATIONS:
+        _write_jsonl(diagnostics_dir / "tasks.jsonl", trace_tasks)
+        _write_jsonl(diagnostics_dir / "candidates.jsonl", trace_candidates)
+        _write_jsonl(diagnostics_dir / "facts.jsonl", trace_facts)
+
+    schema_name = (
+        "v51-stage2-paired-plan-v2"
+        if evidence_mode == EVIDENCE_MODE_LOCATIONS_RELATIONS
+        else "v51-stage2-paired-plan-v1"
+    )
     manifest = {
-        "schema": "v51-stage2-paired-plan-v1",
+        "schema": schema_name,
+        "evidence_mode": evidence_mode,
         "created_at": now_utc(),
         "live_model_calls_made": 0,
         "model_profile": spec.profile_name,
         "analyzer_version": ANALYZER_VERSION,
+        "code_commit": _get_git_head_sha(),
+        "seed": seed,
         "stage2_budget": {
             "rollout_limit_tokens": ROLLOUT_LIMIT_TOKENS_S2,
+            "reminder_tokens": list(REMINDER_TOKENS_S2),
             "timeout_seconds": TIMEOUT_SECONDS_S2,
         },
         "task_count": len(plan_items),
@@ -399,11 +620,23 @@ def _main() -> int:
     parser = argparse.ArgumentParser(description="v5.1 Stage-2 paired R/L/S ablation CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_prep = sub.add_parser("prepare-paired-arms", help="Prepare equal-source R/L/S Stage-2 prompts & manifest (0 model calls)")
+    p_prep = sub.add_parser("prepare-paired-arms", help="Prepare matched R/L/S Stage-2 prompts & manifest (0 model calls)")
     p_prep.add_argument("--stage1-model-root", type=Path, required=True)
     p_prep.add_argument("--output-dir", type=Path, required=True)
     p_prep.add_argument("--task-ids", required=True, help="Comma-separated task IDs or path to JSON list")
     p_prep.add_argument("--model-profile", default="deepseek-flash")
+    p_prep.add_argument(
+        "--evidence-mode",
+        choices=list(SUPPORTED_EVIDENCE_MODES),
+        default=EVIDENCE_MODE_LEGACY,
+        help="Evidence rendering protocol (legacy-source-v1 or locations-relations-v1)",
+    )
+    p_prep.add_argument(
+        "--diagnostics-dir",
+        type=Path,
+        default=None,
+        help="Optional host-only trace output directory (tasks.jsonl, candidates.jsonl, facts.jsonl)",
+    )
 
     p_eval = sub.add_parser("evaluate-paired-arms", help="Evaluate sealed Stage-2 paired-runs.jsonl")
     p_eval.add_argument("--paired-runs-jsonl", type=Path, required=True)
@@ -419,6 +652,8 @@ def _main() -> int:
             output_dir=args.output_dir,
             task_ids=tids,
             model_profile=args.model_profile,
+            evidence_mode=args.evidence_mode,
+            diagnostics_dir=args.diagnostics_dir,
         )
         print(json.dumps({k: v for k, v in res.items() if k != "items"}, indent=2, ensure_ascii=False))
         return 0
