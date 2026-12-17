@@ -336,6 +336,103 @@ class TestV51PipelineOrchestrator(unittest.TestCase):
             self.assertEqual(rows[0]["canonical_p0"], ["tests/sub/test_table.py::test_single_line_dup_cols"])
             self.assertEqual(rows[1]["canonical_p0"], [])
 
+    def test_native_visibility_classifier_and_stage2_rls_delta_merge(self) -> None:
+        """Verify true output visibility classification, v5.1.3 P0 anchor expansion, and Stage-2 R/L/S delta/eval."""
+        if str(PROJECT_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT))
+        from experiment.openspec_routed.v51_native_review import evaluate_method_visibility
+        from experiment.openspec_routed.v51_paired_stage2 import (
+            apply_stage2_delta,
+            evaluate_paired_runs,
+            parse_stage2_delta,
+            render_stage2_rls_prompt,
+        )
+
+        # 1. Visibility distinction: command mention only vs returned file vs method def visible
+        events = [
+            {"command": "ls tests/sub/test_table.py", "output": "tests/sub/test_table.py\n", "exit_code": 0},
+            {"command": "sed -n '1,20p' tests/sub/test_table.py", "output": "def test_single_line_dup_cols(all_engines):\n    pass\n", "exit_code": 0},
+        ]
+        self.assertEqual(
+            evaluate_method_visibility(events, "tests/sub/test_table.py::test_single_line_dup_cols")["status"],
+            "METHOD_DEF_VISIBLE",
+        )
+        self.assertEqual(
+            evaluate_method_visibility(events, "tests/sub/test_table.py::test_render_page_timing_only")["status"],
+            "FILE_RETURNED_METHOD_NOT_SHOWN",
+        )
+        self.assertEqual(
+            evaluate_method_visibility(events, "tests/other/test_unseen.py::test_x")["status"],
+            "NOT_SEEN",
+        )
+
+        # 2. v5.1.3 P0-conditioned reverse anchor expansion + Stage-2 delta parsing & conflict cancellation
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _build_synthetic_repo(repo)
+            idx = build_or_load_source_index(repo, use_disk_cache=False)
+
+            # Pure prose task with NO backticks: BM25 hybrid channel + P0 anchor finds related method
+            b_p0 = extract_task_evidence(
+                task_id="prose_p0",
+                task_markdown="## Title\n\nFix table column header bug\n",
+                index=idx,
+                canonical_p0=["tests/sub/test_table.py::test_multiline_with_newline"],
+            )
+            self.assertIn("tests/sub/test_table.py::test_single_line_dup_cols", b_p0.candidate_pool_ids)
+
+            delta, err = parse_stage2_delta(
+                '```json\n{"add": ["tests/sub/test_table.py::test_single_line_dup_cols", "tests/sub/test_table.py::fake_fn", "tests/sub/test_table.py::test_multiline_with_newline"], '
+                '"remove": ["tests/sub/test_table.py::test_multiline_with_newline"], "notes": "ok"}\n```'
+            )
+            self.assertIsNone(err)
+            merged = apply_stage2_delta(
+                repo_root=repo,
+                canonical_p0=["tests/sub/test_table.py::test_multiline_with_newline"],
+                delta=delta,
+            )
+            # test_multiline_with_newline was in both add & remove -> conflict canceled (kept in P0); fake_fn dropped; valid add kept
+            self.assertFalse(merged["fallback_to_p0"])
+            self.assertEqual(merged["conflict_canceled"], ["tests/sub/test_table.py::test_multiline_with_newline"])
+            self.assertEqual(merged["dropped_invalid_add"], ["tests/sub/test_table.py::fake_fn"])
+            self.assertEqual(
+                merged["p1"],
+                [
+                    "tests/sub/test_table.py::test_multiline_with_newline",
+                    "tests/sub/test_table.py::test_single_line_dup_cols",
+                ],
+            )
+            # Safe fallback on None delta
+            fb = apply_stage2_delta(repo_root=repo, canonical_p0=["tests/sub/test_table.py::test_multiline_with_newline"], delta=None)
+            self.assertTrue(fb["fallback_to_p0"])
+            self.assertEqual(fb["p1"], ["tests/sub/test_table.py::test_multiline_with_newline"])
+
+            # Verify R/L/S prompt rendering & paired evaluation
+            p_s = render_stage2_rls_prompt(arm="S", task_markdown="Fix bug", canonical_p0=[], evidence_markdown="REL")
+            self.assertIn("Additional Static Candidate Relations", p_s)
+
+            runs_f = Path(tmp) / "paired-runs.jsonl"
+            lbl_f = Path(tmp) / "labels.json"
+            lbl_f.write_text(json.dumps({"labels": {"t1": {"gold_testcases": ["a.py::test_1", "a.py::test_2"]}}}), encoding="utf-8")
+            runs_f.write_text(
+                json.dumps({
+                    "task_id": "t1", "dataset": "train_pos157", "canonical_p0": ["a.py::test_1"],
+                    "arms": {
+                        "R": {"p1": ["a.py::test_1"]},
+                        "L": {"p1": ["a.py::test_1"]},
+                        "S": {"p1": ["a.py::test_1", "a.py::test_2"]},
+                    },
+                }) + "\n" + json.dumps({
+                    "task_id": "n1", "dataset": "train_neg40", "canonical_p0": [],
+                    "arms": {"R": {"p1": []}, "L": {"p1": []}, "S": {"p1": []}},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            ev = evaluate_paired_runs(paired_runs_jsonl=runs_f, pos_labels_json=lbl_f)
+            self.assertEqual(ev["macro_f1_by_arm"]["S"], 1.0)
+            self.assertGreater(ev["macro_f1_by_arm"]["S"], ev["macro_f1_by_arm"]["L"])
+            self.assertEqual(ev["negative_specificity"]["S"]["specificity"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
