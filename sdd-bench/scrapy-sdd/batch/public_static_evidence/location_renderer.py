@@ -110,9 +110,19 @@ ALLOWED_RELATION_KEYS_BY_CATEGORY: dict[str, frozenset[str]] = {
     }),
 }
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,7}$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}(\.[A-Za-z_][A-Za-z0-9_]{0,127}){0,7}$")
 _PARAM_SUFFIX_RE = re.compile(r"\[.*\]$")
+
+
+def is_valid_qualified_name(qual: Any) -> bool:
+    """Validate a Python dotted qualified name (segment-by-segment `isidentifier()`, no 64-char cap)."""
+    if not isinstance(qual, str) or not qual or len(qual) > 512:
+        return False
+    parts = qual.split(".")
+    if not (1 <= len(parts) <= 8):
+        return False
+    return all(bool(p) and p.isidentifier() and p.isascii() for p in parts)
 
 
 def _is_strict_int(v: Any) -> bool:
@@ -294,7 +304,7 @@ def build_locations(
             })
             continue
 
-        if not _DOTTED_IDENT_RE.fullmatch(qual):
+        if not is_valid_qualified_name(qual):
             audit_errors.append({
                 "test_id": grp.test_id,
                 "path": rel,
@@ -690,7 +700,7 @@ def validate_location_relation_payload(
         q = loc["qualified_name"]
         s_ln = loc["start_line"]
         e_ln = loc["end_line"]
-        if not isinstance(q, str) or not _DOTTED_IDENT_RE.fullmatch(q):
+        if not is_valid_qualified_name(q):
             errors.append(f"location[{i}] invalid qualified_name: {q!r}")
         key = (str(p), str(q))
         if key in seen_locs:

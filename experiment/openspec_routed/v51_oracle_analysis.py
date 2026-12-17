@@ -567,6 +567,8 @@ def run_oracle_analysis(
                     layer_cov_neg[ly]["fp_methods"] += len(fp_set & b_set)
                     layer_cov_neg[ly]["distractor_methods"] += len(b_set - p_set)
                     layer_cov_neg[ly]["exposed_prs"] += int(len(b_set) > 0)
+                    if len(p_set) == 0:
+                        layer_cov_neg[ly]["empty_correct_distractor_methods"] += len(b_set)
                 for cid in ordered_by_layer["V"]:
                     rendered_cats = {
                         f["category"] for f in facts_by_tid_test.get((tid, cid), []) if f.get("rendered")
@@ -792,6 +794,8 @@ def run_oracle_analysis(
                 "negative_40_fp_methods": neg_fp_methods,
                 "negative_40_V_distractor_methods": layer_cov_neg["V"]["distractor_methods"],
                 "negative_40_T_distractor_methods": layer_cov_neg["T"]["distractor_methods"],
+                "negative_40_empty_correct_V_distractor_methods": layer_cov_neg["V"]["empty_correct_distractor_methods"],
+                "negative_40_empty_correct_T_distractor_methods": layer_cov_neg["T"]["empty_correct_distractor_methods"],
                 "no_relation_sealed_pos_tasks": sum(1 for r in sealed_pos if r["no_relation"]),
                 "v_swap_eligible_prs": sum(1 for r in pos_records if r["v_swap_eligible"]),
                 "v_swap_same_file_prs": sum(1 for r in pos_records if r["v_swap_same_file"]),

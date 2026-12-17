@@ -369,6 +369,44 @@ class TestV51LocationRenderer(unittest.TestCase):
             errs = validate_location_relation_payload(bad_loc, bad_loc, root)
             self.assertTrue(any("symlink_escape" in e for e in errs), msg=errs)
 
+    def test_p61_long_python_qualified_name_accepted_and_invalid_rejected(self) -> None:
+        """P6.1: legitimate >64-char Python test method names must not be silently dropped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "tests").mkdir(parents=True, exist_ok=True)
+            long_name = "test_with_very_long_descriptive_python_identifier_name_exceeding_sixty_four_characters_for_p61"
+            self.assertGreater(len(long_name), 64)
+            (root / "tests/test_long.py").write_text(
+                f"class TestLongSuite:\n    def {long_name}(self):\n        assert True\n",
+                encoding="utf-8",
+            )
+            idx = build_or_load_source_index(root)
+            tid = f"tests/test_long.py::TestLongSuite.{long_name}"
+            tm = idx.tests_by_id[tid]
+            grp = CandidateEvidenceGroup(
+                test_id=tid,
+                rel_path=tm["rel_path"],
+                qual_name=tm["qual_name"],
+                lineno=tm["lineno"],
+                end_lineno=tm["end_lineno"],
+                decorator_start_line=tm["decorator_start_line"],
+                entry_paths=["path_a_symbol_call"],
+                score=5.0,
+                matched_categories=[],
+                matched_sub_requirements=[],
+                facts=[],
+            )
+            res = build_locations([grp], idx, max_groups=4)
+            self.assertEqual(res["audit_errors"], [])
+            self.assertEqual(len(res["locations"]), 1)
+            self.assertEqual(res["locations"][0]["qualified_name"], f"TestLongSuite.{long_name}")
+            l_ok = {"locations": res["locations"]}
+            self.assertEqual(validate_location_relation_payload(l_ok, l_ok, root), [])
+
+            # Non-identifier expression must still be rejected
+            l_bad = {"locations": [{**res["locations"][0], "qualified_name": "TestLongSuite.bad(expr)"}]}
+            self.assertTrue(validate_location_relation_payload(l_bad, l_bad, root))
+
 
 if __name__ == "__main__":
     unittest.main()
