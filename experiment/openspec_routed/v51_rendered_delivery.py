@@ -36,12 +36,12 @@ from public_static_evidence import (  # type: ignore
     render_location_pair,
 )
 
-DELIVERY_CONFIG_VERSION = "v515-t6-rendered-delivery-v1"
+DELIVERY_CONFIG_VERSION = "v515-t6-rendered-delivery-v2"
 MAIN_WIDTHS_K: tuple[int, ...] = (4, 6, 8, 12)
-MAIN_RANKERS: tuple[str, ...] = ("R0", "B0", "B3")
+MAIN_RANKERS: tuple[str, ...] = ("R0", "R1", "B0", "B3")
 MAIN_BUDGET_BYTES = 8_192
 EXPANDED_BUDGETS_BYTES: tuple[int, ...] = (12_288, 16_384)
-EXPANDED_RANKERS: tuple[str, ...] = ("R0", "B0")
+EXPANDED_RANKERS: tuple[str, ...] = ("R0", "R1", "B0", "B3")
 EXPANDED_WIDTHS_K: tuple[int, ...] = (8, 12)
 
 FORBIDDEN_PUBLIC_KEYS: frozenset[str] = frozenset({
@@ -420,14 +420,125 @@ def run_rendered_delivery_audit(
                 w.writeheader()
                 w.writerows(rw_rows)
 
+        # Host-only k=8 vs k=12 FN/FP/distractor transition report
+        k812_host_rows: list[dict[str, Any]] = []
+        for m in models:
+            for rk in rankers:
+                m8 = by_cfg_task.get((m, rk, 8, MAIN_BUDGET_BYTES)) or {}
+                m12 = by_cfg_task.get((m, rk, 12, MAIN_BUDGET_BYTES)) or {}
+                if not m8 or not m12:
+                    continue
+                add_fn = evict_fn = ret_fn = 0
+                add_fp = evict_fp = ret_fp = 0
+                add_distr = evict_distr = ret_distr = 0
+                for tid, sname in sorted(splits_by_m[m].items()):
+                    if sname != "train_pos157" or tid not in m8 or tid not in m12:
+                        continue
+                    lv = all_labels.get(tid)
+                    g_set = set(lv["gold_testcases"] if isinstance(lv, dict) else (lv or []))
+                    if not g_set:
+                        continue
+                    seal = seals_by_m[m].get(tid) or {}
+                    p0_set = set(seal.get("canonical_p0") or [])
+                    fn_s = g_set - p0_set
+                    fp_s = p0_set - g_set
+                    s8 = set(m8[tid]["displayed_candidate_ids"])
+                    s12 = set(m12[tid]["displayed_candidate_ids"])
+                    added, evicted, retained = s12 - s8, s8 - s12, s8 & s12
+                    add_fn += len(added & fn_s)
+                    evict_fn += len(evicted & fn_s)
+                    ret_fn += len(retained & fn_s)
+                    add_fp += len(added & fp_s)
+                    evict_fp += len(evicted & fp_s)
+                    ret_fp += len(retained & fp_s)
+                    add_distr += len(added - (p0_set | g_set))
+                    evict_distr += len(evicted - (p0_set | g_set))
+                    ret_distr += len(retained - (p0_set | g_set))
+                k812_host_rows.append({
+                    "model": m,
+                    "ranker": rk,
+                    "max_bytes": MAIN_BUDGET_BYTES,
+                    "added_fn": add_fn,
+                    "evicted_fn": evict_fn,
+                    "retained_fn": ret_fn,
+                    "added_fp": add_fp,
+                    "evicted_fp": evict_fp,
+                    "retained_fp": ret_fp,
+                    "added_distractors": add_distr,
+                    "evicted_distractors": evict_distr,
+                    "retained_distractors": ret_distr,
+                })
+        if k812_host_rows:
+            with (host_output_dir / "k8-vs-k12-report.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(k812_host_rows[0].keys()))
+                w.writeheader()
+                w.writerows(k812_host_rows)
+
         write_json(host_output_dir / "delivery-audit.json", audit_doc)
 
     return {
-        "schema": "v515-t6-rendered-delivery-summary-v1",
+        "schema": "v515-t6-rendered-delivery-summary-v2",
         "live_model_calls_made": 0,
         "delivery_audit": audit_doc,
         "rank_width_rendered_rows": len(rw_rows),
         "passed": audit_doc["passed"],
+    }
+
+
+def export_gate_decisions_joined(
+    *,
+    selected_candidates_jsonl: Path,
+    gate_decisions_records: list[dict[str, Any]],
+    output_path: Path,
+) -> dict[str, Any]:
+    """T6b: Write public `gate-decisions.jsonl` joined 1-to-1 with `selected-candidates.jsonl` by `locations_sha256`.
+
+    Verifies zero forbidden host keys and exact `(model, task_id, ranker, k, max_bytes, locations_sha256)` join.
+    """
+    loc_sha_by_key: dict[tuple[str, str, str, int, int], str] = {}
+    for ln in selected_candidates_jsonl.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        r = json.loads(ln)
+        key = (str(r["model"]), str(r["task_id"]), str(r["ranker"]), int(r["k"]), int(r["max_bytes"]))
+        loc_sha_by_key[key] = str(r["locations_sha256"])
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    join_errors: list[str] = []
+    written = 0
+    with output_path.open("w", encoding="utf-8") as fh:
+        for rec in gate_decisions_records:
+            if FORBIDDEN_PUBLIC_KEYS & set(rec.keys()):
+                join_errors.append(f"forbidden_key_in_gate_decision:{rec.get('model')}/{rec.get('task_id')}")
+                continue
+            key = (str(rec["model"]), str(rec["task_id"]), str(rec["ranker"]), int(rec["k"]), int(rec["max_bytes"]))
+            exp_sha = loc_sha_by_key.get(key)
+            if exp_sha is None:
+                join_errors.append(f"missing_selected_candidate_key:{key}")
+                continue
+            out_rec = {
+                "config_version": DELIVERY_CONFIG_VERSION,
+                "model": key[0],
+                "task_id": key[1],
+                "ranker": key[2],
+                "k": key[3],
+                "max_bytes": key[4],
+                "locations_sha256": exp_sha,
+                "policy": str(rec["policy"]),
+                "triggered": bool(rec["triggered"]),
+                "winning_entry": str(rec.get("winning_entry") or "none"),
+                "block_reason": str(rec.get("block_reason") or "none"),
+            }
+            fh.write(json.dumps(out_rec, ensure_ascii=False) + "\n")
+            written += 1
+
+    return {
+        "schema": "v515-t6b-gate-decisions-audit-v1",
+        "written_rows": written,
+        "join_error_count": len(join_errors),
+        "join_errors_sample": join_errors[:10],
+        "gate_decisions_sha256": sha256_file(output_path),
+        "passed": len(join_errors) == 0 and written > 0,
     }
 
 

@@ -98,6 +98,61 @@ class TestV51RenderedDelivery(unittest.TestCase):
             self.assertTrue(any(e["error"] == "ordered_candidate_not_in_frozen_D" for e in lp.audit_errors))
             self.assertEqual(lp.displayed_candidate_ids, [])
 
+    def test_t6b_export_gate_decisions_joined_by_locations_sha256(self) -> None:
+        from experiment.openspec_routed.v51_rendered_delivery import export_gate_decisions_joined
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            sel_f = p / "selected-candidates.jsonl"
+            sel_f.write_text(
+                json.dumps({
+                    "model": "deepseek-flash",
+                    "task_id": "a__b__pr1",
+                    "ranker": "B0",
+                    "k": 8,
+                    "max_bytes": 8192,
+                    "locations_sha256": "deadbeef1234",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            out_f = p / "gate-decisions.jsonl"
+            res = export_gate_decisions_joined(
+                selected_candidates_jsonl=sel_f,
+                gate_decisions_records=[{
+                    "model": "deepseek-flash",
+                    "task_id": "a__b__pr1",
+                    "ranker": "B0",
+                    "k": 8,
+                    "max_bytes": 8192,
+                    "policy": "new_gate_b40",
+                    "triggered": True,
+                    "winning_entry": "G-add",
+                    "block_reason": "triggered",
+                }],
+                output_path=out_f,
+            )
+            self.assertTrue(res["passed"])
+            self.assertEqual(res["written_rows"], 1)
+            rec = json.loads(out_f.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(rec["locations_sha256"], "deadbeef1234")
+
+            # Missing key must fail join audit
+            res_bad = export_gate_decisions_joined(
+                selected_candidates_jsonl=sel_f,
+                gate_decisions_records=[{
+                    "model": "deepseek-flash",
+                    "task_id": "a__b__pr999",
+                    "ranker": "B0",
+                    "k": 8,
+                    "max_bytes": 8192,
+                    "policy": "new_gate_b40",
+                    "triggered": False,
+                }],
+                output_path=p / "bad.jsonl",
+            )
+            self.assertFalse(res_bad["passed"])
+            self.assertEqual(res_bad["join_error_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
