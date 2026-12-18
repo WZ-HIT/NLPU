@@ -30,12 +30,26 @@ from .structural_facts import (
     FACT_RULE_VERSION,
     extract_task_structural_facts,
 )
+from .candidate_comparison import (
+    COMPARISON_RULE_VERSION,
+    ALLOWED_COMPARISON_KINDS,
+    build_task_candidate_comparisons,
+)
+from .testing_heuristics import (
+    HEURISTICS_RULE_VERSION,
+    FROZEN_HEURISTIC_TEMPLATES,
+    build_testing_heuristics,
+)
 
 __all__ = [
     "ANALYZER_VERSION",
     "EVIDENCE_MODE_LOCATIONS_RELATIONS",
     "FACT_RULE_VERSION",
     "FEATURE_RULE_VERSION",
+    "COMPARISON_RULE_VERSION",
+    "ALLOWED_COMPARISON_KINDS",
+    "HEURISTICS_RULE_VERSION",
+    "FROZEN_HEURISTIC_TEMPLATES",
     "TaskClues",
     "extract_task_clues",
     "RepoSourceIndex",
@@ -53,4 +67,6 @@ __all__ = [
     "validate_location_relation_payload",
     "extract_d_layer_structural_features",
     "extract_task_structural_facts",
+    "build_task_candidate_comparisons",
+    "build_testing_heuristics",
 ]
