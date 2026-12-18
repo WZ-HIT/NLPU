@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import csv
 import json
 from pathlib import Path
@@ -152,6 +153,24 @@ def _select_inner_l2(
     return best_l2
 
 
+def _fit_and_score_outer_fold(args_tuple: tuple[Any, ...]) -> tuple[str, str, float, dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]], dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] | None]:
+    pack, held_out_repo, outer_repos, tr_bundles, held_out_tasks = args_tuple
+    inner_repos = [r for r in outer_repos if r != held_out_repo]
+    best_l2 = _select_inner_l2(train_bundles=tr_bundles, pack=pack, inner_repos=inner_repos, k_eval=8)
+    rk = DualPoolRanker(pack=pack, l2=best_l2).fit(task_bundles=tr_bundles)
+
+    oof_part: dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] = {}
+    for m, tid, rows in held_out_tasks:
+        oof_part[(m, tid)] = rk.score_task_rows(rows)
+
+    tr_part: dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] | None = None
+    if pack in ("B0", "B1", "B2", "B3"):
+        tr_part = {}
+        for b in tr_bundles:
+            tr_part[(b["model"], b["task_id"])] = rk.score_task_rows(b["rows"])
+    return pack, held_out_repo, best_l2, oof_part, tr_part
+
+
 def run_gate2_rank_gate_eval(
     *,
     public_features_jsonl: Path,
@@ -253,27 +272,29 @@ def run_gate2_rank_gate_eval(
     # Also store per-fold training scores so Gate calibration uses ONLY training-fold scores (zero leakage!)
     fold_train_scores: dict[tuple[str, str], dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]]] = {}
 
+    jobs: list[tuple[Any, ...]] = []
     for pack in ("R1", "B0", "B1", "B2", "B3"):
         for held_out_repo in outer_repos:
             tr_bundles = [b for b in train_bundles_all if b["repo"] != held_out_repo]
-            inner_repos = [r for r in outer_repos if r != held_out_repo]
-            best_l2 = _select_inner_l2(train_bundles=tr_bundles, pack=pack, inner_repos=inner_repos, k_eval=8)
-            folds_info["selected_l2_by_pack_and_fold"][pack][held_out_repo] = best_l2
+            held_out_tasks = [
+                (m, t["task_id"], t["rows"])
+                for m in models
+                for t in all_tasks_by_model[m]
+                if t["repo"] == held_out_repo and t["sealed"]
+            ]
+            jobs.append((pack, held_out_repo, outer_repos, tr_bundles, held_out_tasks))
 
-            rk = DualPoolRanker(pack=pack, l2=best_l2).fit(task_bundles=tr_bundles)
+    if len(jobs) <= 6:
+        results = [_fit_and_score_outer_fold(j) for j in jobs]
+    else:
+        with ProcessPoolExecutor(max_workers=min(16, len(jobs))) as pool:
+            results = list(pool.map(_fit_and_score_outer_fold, jobs))
 
-            # Score held-out repo tasks (both positive & negative-40 & zero-target)
-            for m in models:
-                for t in all_tasks_by_model[m]:
-                    if t["repo"] == held_out_repo and t["sealed"]:
-                        oof_scores[pack][(m, t["task_id"])] = rk.score_task_rows(t["rows"])
-
-            # Score training-fold tasks for gate calibration (only for B0 and B3 to keep runtime fast)
-            if pack in ("B0", "B1", "B2", "B3"):
-                tr_sc: dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] = {}
-                for b in tr_bundles:
-                    tr_sc[(b["model"], b["task_id"])] = rk.score_task_rows(b["rows"])
-                fold_train_scores[(pack, held_out_repo)] = tr_sc
+    for pack, held_out_repo, best_l2, oof_part, tr_part in results:
+        folds_info["selected_l2_by_pack_and_fold"][pack][held_out_repo] = best_l2
+        oof_scores[pack].update(oof_part)
+        if tr_part is not None:
+            fold_train_scores[(pack, held_out_repo)] = tr_part
 
     # --- W1 & W2: Evaluate Width × Ranking × Feature Pack ---
     rank_width_rows: list[dict[str, Any]] = []

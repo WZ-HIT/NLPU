@@ -269,63 +269,101 @@ class L2LogisticModel:
         theta = [0.0] * p
         theta[d] = math.log(pos_w / (1.0 - pos_w))
 
-        # Effective L2 scaled by 1/n-equivalent? We use normalized sample weights summing to 1,
-        # so scale `lam = l2 / max(1.0, float(n))` to match standard `sum_loss + 0.5 * l2 * ||w||^2`!
         lam = self.l2 / max(1.0, float(n))
 
-        def _loss(th: list[float]) -> float:
+        def _loss_and_grad(th: list[float]) -> tuple[float, list[float]]:
             val = 0.0
-            for zi, yi, wi in zip(Z, y, sw):
-                s = sum(th[j] * zi[j] for j in range(p))
-                # log(1 + exp(s)) - y * s (numerically stable)
-                if s > 0.0:
-                    val += wi * (s + math.log1p(math.exp(-min(s, 60.0))) - yi * s)
-                else:
-                    val += wi * (math.log1p(math.exp(max(s, -60.0))) - yi * s)
-            reg = 0.5 * lam * sum(th[j] * th[j] for j in range(d))
-            return val + reg
-
-        cur_loss = _loss(theta)
-        for _ in range(self.max_iter):
             grad = [0.0] * p
-            H = [[0.0] * p for _ in range(p)]
             for zi, yi, wi in zip(Z, y, sw):
-                s = sum(theta[j] * zi[j] for j in range(p))
-                pr = _sigmoid(s)
-                diff = wi * (pr - yi)
-                wt = wi * max(pr * (1.0 - pr), 1e-9)
+                s = 0.0
                 for j in range(p):
-                    zj = zi[j]
-                    grad[j] += diff * zj
-                    if zj == 0.0:
-                        continue
-                    wt_zj = wt * zj
-                    Hj = H[j]
-                    for k in range(j, p):
-                        Hj[k] += wt_zj * zi[k]
-            for j in range(p):
-                for k in range(j):
-                    H[j][k] = H[k][j]
+                    s += th[j] * zi[j]
+                if s > 0.0:
+                    ez = math.exp(-min(s, 60.0))
+                    val += wi * (s + math.log1p(ez) - yi * s)
+                    pr = 1.0 / (1.0 + ez)
+                else:
+                    ez = math.exp(max(s, -60.0))
+                    val += wi * (math.log1p(ez) - yi * s)
+                    pr = ez / (1.0 + ez)
+                diff = wi * (pr - yi)
+                for j in range(p):
+                    grad[j] += diff * zi[j]
+            reg = 0.0
             for j in range(d):
-                grad[j] += lam * theta[j]
-                H[j][j] += lam + 1e-8
-            H[d][d] += 1e-8
+                tj = th[j]
+                reg += tj * tj
+                grad[j] += lam * tj
+            return val + 0.5 * lam * reg, grad
 
-            step = _solve_linear_system(H, [-g for g in grad])
-            max_step = max(abs(v) for v in step)
-            # Backtracking line search
-            alpha = 1.0
+        # Deterministic two-loop L-BFGS (m=7) with Armijo backtracking line search
+        m_hist = 7
+        s_list: list[list[float]] = []
+        y_list: list[list[float]] = []
+        rho_list: list[float] = []
+
+        cur_loss, grad = _loss_and_grad(theta)
+        for _ in range(max(self.max_iter, 40)):
+            gnorm = math.sqrt(sum(g * g for g in grad))
+            if gnorm < self.tol:
+                break
+
+            q = grad[:]
+            alphas: list[float] = []
+            for s_k, y_k, rho_k in zip(reversed(s_list), reversed(y_list), reversed(rho_list)):
+                a = rho_k * sum(s_k[j] * q[j] for j in range(p))
+                alphas.append(a)
+                for j in range(p):
+                    q[j] -= a * y_k[j]
+            if y_list:
+                s_last, y_last = s_list[-1], y_list[-1]
+                yy = sum(y_last[j] * y_last[j] for j in range(p))
+                gamma = (sum(s_last[j] * y_last[j] for j in range(p)) / yy) if yy > 1e-18 else 1.0
+                r_vec = [gamma * q[j] for j in range(p)]
+            else:
+                r_vec = q[:]
+            for (s_k, y_k, rho_k), a in zip(zip(s_list, y_list, rho_list), reversed(alphas)):
+                b = rho_k * sum(y_k[j] * r_vec[j] for j in range(p))
+                diff_ab = a - b
+                for j in range(p):
+                    r_vec[j] += s_k[j] * diff_ab
+
+            direction = [-v for v in r_vec]
+            dg = sum(direction[j] * grad[j] for j in range(p))
+            if dg >= 0.0:
+                direction = [-g for g in grad]
+                dg = -gnorm * gnorm
+
+            step_len = 1.0
             accepted = False
-            for _ls in range(12):
-                cand = [theta[j] + alpha * step[j] for j in range(p)]
-                cand_loss = _loss(cand)
-                if cand_loss <= cur_loss + 1e-12:
-                    theta = cand
-                    cur_loss = cand_loss
+            new_theta = theta
+            new_loss = cur_loss
+            new_grad = grad
+            for _ls in range(15):
+                cand = [theta[j] + step_len * direction[j] for j in range(p)]
+                c_loss, c_grad = _loss_and_grad(cand)
+                if c_loss <= cur_loss + 1e-4 * step_len * dg:
+                    new_theta, new_loss, new_grad = cand, c_loss, c_grad
                     accepted = True
                     break
-                alpha *= 0.5
-            if not accepted or max_step * alpha < self.tol:
+                step_len *= 0.5
+            if not accepted:
+                break
+
+            s_k = [new_theta[j] - theta[j] for j in range(p)]
+            y_k = [new_grad[j] - grad[j] for j in range(p)]
+            sy = sum(s_k[j] * y_k[j] for j in range(p))
+            if sy > 1e-14:
+                if len(s_list) >= m_hist:
+                    s_list.pop(0)
+                    y_list.pop(0)
+                    rho_list.pop(0)
+                s_list.append(s_k)
+                y_list.append(y_k)
+                rho_list.append(1.0 / sy)
+
+            theta, cur_loss, grad = new_theta, new_loss, new_grad
+            if max(abs(v) for v in s_k) < self.tol:
                 break
 
         self.weights = theta
