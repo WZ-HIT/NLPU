@@ -70,6 +70,7 @@ def build_testing_heuristics(
     *,
     comparison_bundle: dict[str, Any],
     fact_refs_by_id: dict[str, dict[str, Any]],
+    max_directives: int | None = _MAX_DIRECTIVES_PER_TASK,
 ) -> dict[str, Any]:
     """Generate frozen-template conditional check directives strictly from verified v2 `comparison_bundle`."""
     model = str(comparison_bundle.get("model") or "")
@@ -130,7 +131,7 @@ def build_testing_heuristics(
         ref_ids: list[str],
         context_ref_ids: list[str] | None = None,
     ) -> None:
-        if len(directives) >= _MAX_DIRECTIVES_PER_TASK:
+        if max_directives is not None and len(directives) >= max_directives:
             return
         if template_id not in FROZEN_HEURISTIC_TEMPLATES or clause_id not in FROZEN_HEURISTIC_TEMPLATES[template_id]:
             return

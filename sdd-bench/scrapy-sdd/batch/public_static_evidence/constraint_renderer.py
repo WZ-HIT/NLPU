@@ -42,6 +42,12 @@ FIVE_ARMS: tuple[str, ...] = ("R", "L", "S", "S+Repo", "S+Repo+CS")
 DEFAULT_TOTAL_MAX_BYTES = 8_192
 DEFAULT_BASE_S_MAX_BYTES = 5_120
 DEFAULT_MAX_QUESTIONS = 2
+ALLOWED_QUESTION_POLICIES: frozenset[str] = frozenset({
+    "q0_rotate_2",
+    "q1_rotate_4",
+    "q2_public_balanced_2",
+    "q3_public_balanced_2_uncapped",
+})
 
 REPO_FACTS_SUBHEADING = "### Repository Structural Facts"
 CS_QUESTIONS_SUBHEADING = "### Conditional Verification Questions"
@@ -1021,6 +1027,9 @@ class FiveArmRenderResult:
     omitted_cs_questions_count: int
     repo_fallback_reason: str | None
     cs_fallback_reason: str | None
+    omitted_cs_by_count_cap: int = 0
+    omitted_cs_by_budget: int = 0
+    question_policy: str = "q0_rotate_2"
     omitted_question_reasons: list[dict[str, Any]] = field(default_factory=list)
     visible_span_audit: dict[str, Any] = field(default_factory=dict)
     audit_errors: list[str] = field(default_factory=list)
@@ -1043,6 +1052,9 @@ def render_five_arm_evidence_blocks(
     total_max_bytes: int = DEFAULT_TOTAL_MAX_BYTES,
     base_s_max_bytes: int = DEFAULT_BASE_S_MAX_BYTES,
     max_questions: int = DEFAULT_MAX_QUESTIONS,
+    question_policy: str = "q0_rotate_2",
+    public_cand_scores: dict[int, float] | None = None,
+    p0_candidate_indices: set[int] | None = None,
 ) -> FiveArmRenderResult:
     """Render deterministic `R / L / S / S+Repo / S+Repo+CS` evidence blocks with exact byte-prefix sharing."""
     audit_errors: list[str] = []
@@ -1076,6 +1088,9 @@ def render_five_arm_evidence_blocks(
             omitted_cs_questions_count=0,
             repo_fallback_reason="empty_locations",
             cs_fallback_reason="empty_locations",
+            omitted_cs_by_count_cap=0,
+            omitted_cs_by_budget=0,
+            question_policy=question_policy,
             omitted_question_reasons=[],
             visible_span_audit={"passed": True, "missing_necessary_span_errors": 0, "wrong_side_pairing_errors": 0, "oob_candidate_errors": 0, "cross_file_path_missing_errors": 0, "per_question_audit": []},
             audit_errors=audit_errors,
@@ -1215,34 +1230,82 @@ def render_five_arm_evidence_blocks(
                 "body": f"[{f_refs_str}]. {q_text}",
             })
 
-    # Select up to `max_questions` distinct questions with candidate rotation & clause diversity
+    # Select up to `max_questions` distinct questions according to `question_policy` (strictly public signals!)
     rendered_cs: list[dict[str, Any]] = []
     omitted_cs = 0
+    omitted_cs_by_count_cap = 0
+    omitted_cs_by_budget = 0
     cs_header = f"\n\n{CS_QUESTIONS_SUBHEADING}\n"
     cur_cs_block = ""
     used_clauses: set[str] = set()
     used_cands: set[int] = set()
+    p0_set_idx = set(p0_candidate_indices or ())
+    cand_scores = dict(public_cand_scores or {})
 
     remaining = list(available_questions)
     ordered_q: list[dict[str, Any]] = []
-    while remaining:
-        best_i = 0
-        best_key = (1, 1, 0)
-        for i, q in enumerate(remaining):
-            c_seen = 1 if q["clause_id"] in used_clauses else 0
-            cand_seen = 1 if all(c in used_cands for c in q["candidate_indices"]) else 0
-            key = (c_seen, cand_seen, i)
-            if key < best_key:
-                best_key = key
-                best_i = i
-        pick = remaining.pop(best_i)
-        ordered_q.append(pick)
-        used_clauses.add(pick["clause_id"])
-        used_cands.update(pick["candidate_indices"])
+
+    if question_policy in ("q2_public_balanced_2", "q3_public_balanced_2_uncapped"):
+        covered_in_p0 = False
+        covered_out_p0 = False
+        while remaining:
+            best_i = 0
+            best_key: tuple[Any, ...] | None = None
+            for i, q in enumerate(remaining):
+                qc = list(q["candidate_indices"])
+                has_new_cand = 1 if any(c not in used_cands for c in qc) else 0
+                has_in_p0 = any(c in p0_set_idx for c in qc)
+                has_out_p0 = any(c not in p0_set_idx for c in qc)
+                # Balance P0-inside (FP check) and P0-outside (FN check) when both exist!
+                if p0_set_idx:
+                    if not ordered_q:
+                        p0_balance = 1 if (has_in_p0 and has_out_p0) else 0
+                    elif covered_in_p0 and not covered_out_p0:
+                        p0_balance = 1 if has_out_p0 else 0
+                    elif covered_out_p0 and not covered_in_p0:
+                        p0_balance = 1 if has_in_p0 else 0
+                    else:
+                        p0_balance = 0
+                else:
+                    p0_balance = 0
+                new_clause = 1 if q["clause_id"] not in used_clauses else 0
+                pub_rel = max((float(cand_scores.get(c, 1.0 / max(1, c))) for c in qc), default=0.0)
+                evid_rich = len(qc) * 10 + len(q.get("necessary_ref_ids") or [])
+                min_c = min(qc) if qc else 999
+                # Higher is better -> negate for min-comparison or use max-comparison
+                key = (has_new_cand, p0_balance, new_clause, round(pub_rel, 6), evid_rich, -min_c, -i)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_i = i
+            pick = remaining.pop(best_i)
+            ordered_q.append(pick)
+            used_clauses.add(pick["clause_id"])
+            used_cands.update(pick["candidate_indices"])
+            if any(c in p0_set_idx for c in pick["candidate_indices"]):
+                covered_in_p0 = True
+            if any(c not in p0_set_idx for c in pick["candidate_indices"]):
+                covered_out_p0 = True
+    else:
+        # Frozen Q0 / Q1 rotation: distinct clause_id, then uncovered candidate, then original order
+        while remaining:
+            best_i = 0
+            best_key_r = (1, 1, 0)
+            for i, q in enumerate(remaining):
+                c_seen = 1 if q["clause_id"] in used_clauses else 0
+                cand_seen = 1 if all(c in used_cands for c in q["candidate_indices"]) else 0
+                key_r = (c_seen, cand_seen, i)
+                if key_r < best_key_r:
+                    best_key_r = key_r
+                    best_i = i
+            pick = remaining.pop(best_i)
+            ordered_q.append(pick)
+            used_clauses.add(pick["clause_id"])
+            used_cands.update(pick["candidate_indices"])
 
     for q in ordered_q:
         if len(rendered_cs) >= max_questions:
             omitted_cs += 1
+            omitted_cs_by_count_cap += 1
             omitted_question_reasons.append({"directive_id": q["directive_id"], "clause_id": q["clause_id"], "candidate_indices": q["candidate_indices"], "reason": "max_questions_cap"})
             continue
         q_num = len(rendered_cs) + 1
@@ -1253,6 +1316,7 @@ def render_five_arm_evidence_blocks(
             cur_cs_block = cand_block
         else:
             omitted_cs += 1
+            omitted_cs_by_budget += 1
             omitted_question_reasons.append({"directive_id": q["directive_id"], "clause_id": q["clause_id"], "candidate_indices": q["candidate_indices"], "reason": "budget_exceeded"})
 
     if rendered_cs:
@@ -1335,6 +1399,9 @@ def render_five_arm_evidence_blocks(
         omitted_cs_questions_count=omitted_cs,
         repo_fallback_reason=repo_fb,
         cs_fallback_reason=cs_fb,
+        omitted_cs_by_count_cap=omitted_cs_by_count_cap,
+        omitted_cs_by_budget=omitted_cs_by_budget,
+        question_policy=question_policy,
         omitted_question_reasons=omitted_question_reasons,
         visible_span_audit=vis_audit,
         audit_errors=audit_errors,
