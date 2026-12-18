@@ -16,6 +16,7 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 import csv
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,9 @@ from .v51_review_gate import (
 
 WIDTHS_K: tuple[int, ...] = (4, 6, 8, 12)
 L2_GRID: tuple[float, ...] = (1.0, 10.0, 50.0)
+RANKED_OOF_PACKS: tuple[str, ...] = ("R0", "R1", "B0", "B3")
+GATE_PACKS_TO_EVAL: tuple[str, ...] = ("R0", "R1", "B0", "B1", "B2", "B3")
+PER_TASK_OOF_POLICIES: tuple[str, ...] = ("no_gate", "new_gate_b40", "new_gate_b50")
 
 
 def _task_repo(task_id: str) -> str:
@@ -154,9 +158,12 @@ def _select_inner_l2(
 
 
 def _fit_and_score_outer_fold(args_tuple: tuple[Any, ...]) -> tuple[str, str, float, dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]], dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] | None]:
-    pack, held_out_repo, outer_repos, tr_bundles, held_out_tasks = args_tuple
+    pack, held_out_repo, outer_repos, tr_bundles, held_out_tasks, frozen_l2 = args_tuple
     inner_repos = [r for r in outer_repos if r != held_out_repo]
-    best_l2 = _select_inner_l2(train_bundles=tr_bundles, pack=pack, inner_repos=inner_repos, k_eval=8)
+    if frozen_l2 is not None:
+        best_l2 = float(frozen_l2)
+    else:
+        best_l2 = _select_inner_l2(train_bundles=tr_bundles, pack=pack, inner_repos=inner_repos, k_eval=8)
     rk = DualPoolRanker(pack=pack, l2=best_l2).fit(task_bundles=tr_bundles)
 
     oof_part: dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] = {}
@@ -164,11 +171,263 @@ def _fit_and_score_outer_fold(args_tuple: tuple[Any, ...]) -> tuple[str, str, fl
         oof_part[(m, tid)] = rk.score_task_rows(rows)
 
     tr_part: dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]] | None = None
-    if pack in ("B0", "B1", "B2", "B3"):
+    if pack in ("R1", "B0", "B1", "B2", "B3"):
         tr_part = {}
         for b in tr_bundles:
             tr_part[(b["model"], b["task_id"])] = rk.score_task_rows(b["rows"])
     return pack, held_out_repo, best_l2, oof_part, tr_part
+
+
+def _d_order_sha256(rows: list[dict[str, Any]]) -> str:
+    payload = [[int(r["raw_deep_rank"]), str(r["test_id"]), float(r["raw_score"])] for r in rows]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def verify_gate2_artifacts(
+    *,
+    output_dir: Path,
+    all_tasks_by_model: dict[str, list[dict[str, Any]]],
+    models: list[str],
+    outer_repos: list[str],
+    reference_rank_width_csv: Path | None = None,
+) -> dict[str, Any]:
+    """Run real assertions on Gate 2 artifacts (`ranked-oof.jsonl`, `rank-width.csv`, `gate-frontier.csv`, `per-task-oof.csv`).
+
+    Deleting a row, duplicating a row, or altering a task's fold causes verification to fail.
+    """
+    errors: list[str] = []
+    ranked_oof_path = output_dir / "ranked-oof.jsonl"
+    rank_width_path = output_dir / "rank-width.csv"
+    gate_frontier_path = output_dir / "gate-frontier.csv"
+    per_task_path = output_dir / "per-task-oof.csv"
+
+    # 1. Load ranked-oof.jsonl
+    oof_records: list[dict[str, Any]] = []
+    if ranked_oof_path.is_file():
+        for ln in ranked_oof_path.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                oof_records.append(json.loads(ln))
+    else:
+        errors.append("missing ranked-oof.jsonl")
+
+    expected_oof_keys = {
+        (m, t["task_id"], rk)
+        for m in models
+        for t in all_tasks_by_model[m]
+        for rk in RANKED_OOF_PACKS
+    }
+    seen_oof_keys: dict[tuple[str, str, str], dict[str, Any]] = {}
+    dup_oof_keys: list[tuple[str, str, str]] = []
+    for rec in oof_records:
+        key = (str(rec["model"]), str(rec["task_id"]), str(rec["ranker"]))
+        if key in seen_oof_keys:
+            dup_oof_keys.append(key)
+        else:
+            seen_oof_keys[key] = rec
+
+    missing_oof = expected_oof_keys - set(seen_oof_keys.keys())
+    extra_oof = set(seen_oof_keys.keys()) - expected_oof_keys
+    if missing_oof:
+        errors.append(f"ranked-oof missing {len(missing_oof)} expected keys")
+    if extra_oof:
+        errors.append(f"ranked-oof has {len(extra_oof)} unexpected keys")
+    if dup_oof_keys:
+        errors.append(f"ranked-oof has {len(dup_oof_keys)} duplicate keys")
+
+    # 2. Same PR -> same fold across models, and train/held-out repo disjointness
+    folds_by_tid: dict[str, set[str]] = defaultdict(set)
+    train_heldout_disjoint = True
+    outer_repo_set = set(outer_repos)
+    for rec in oof_records:
+        tid = str(rec["task_id"])
+        fld = str(rec["fold"])
+        repo = str(rec["repo"])
+        folds_by_tid[tid].add(fld)
+        if repo in outer_repo_set and fld != repo:
+            train_heldout_disjoint = False
+            errors.append(f"fold mismatch for {tid}: repo={repo} vs fold={fld}")
+        tr_repos = outer_repo_set - {fld}
+        if fld in tr_repos:
+            train_heldout_disjoint = False
+            errors.append(f"held-out fold {fld} overlaps training repos")
+
+    same_pr_same_fold = all(len(flds) == 1 for flds in folds_by_tid.values())
+    if not same_pr_same_fold:
+        bad = [tid for tid, flds in folds_by_tid.items() if len(flds) != 1]
+        errors.append(f"same PR assigned multiple folds: {bad[:5]}")
+
+    # 3. Negative-40 coverage and unsealed placeholder checks
+    neg_expected = {
+        (m, t["task_id"], rk)
+        for m in models
+        for t in all_tasks_by_model[m]
+        if t["is_negative"]
+        for rk in RANKED_OOF_PACKS
+    }
+    neg_covered = neg_expected.issubset(set(seen_oof_keys.keys()))
+    if not neg_covered:
+        errors.append("missing negative-40 records in ranked-oof.jsonl")
+
+    unsealed_ok = True
+    for m in models:
+        for t in all_tasks_by_model[m]:
+            if not t["sealed"]:
+                for rk in RANKED_OOF_PACKS:
+                    rec = seen_oof_keys.get((m, t["task_id"], rk))
+                    if rec is None:
+                        unsealed_ok = False
+                        errors.append(f"missing unsealed placeholder {(m, t['task_id'], rk)}")
+                    elif rec.get("sealed") is not False or rec.get("candidates") != [] or any(
+                        bool(v) for v in (rec.get("mixed_top_k") or {}).values()
+                    ):
+                        unsealed_ok = False
+                        errors.append(f"invalid unsealed placeholder {(m, t['task_id'], rk)}")
+
+    # 4. Load CSVs & check exact Cartesian products + uniqueness
+    def _load_csv(p: Path) -> list[dict[str, str]]:
+        if not p.is_file():
+            errors.append(f"missing {p.name}")
+            return []
+        with p.open("r", encoding="utf-8", newline="") as fh:
+            return list(csv.DictReader(fh))
+
+    rw_rows = _load_csv(rank_width_path)
+    gf_rows = _load_csv(gate_frontier_path)
+    pt_rows = _load_csv(per_task_path)
+
+    expected_rw_keys = {
+        (m, pack, mode, str(k))
+        for m in models
+        for pack, mode in (
+            ("R0", "mixed"), ("R1", "mixed"), ("B0", "mixed"),
+            ("B1", "mixed"), ("B2", "mixed"), ("B3", "mixed"), ("B3", "add_only"),
+        )
+        for k in WIDTHS_K
+    }
+    rw_key_list = [(r["model"], r["pack"], r["mix_mode"], r["k"]) for r in rw_rows]
+    rw_by_key = {k: r for k, r in zip(rw_key_list, rw_rows)}
+    if len(rw_key_list) != len(set(rw_key_list)):
+        errors.append("duplicate keys in rank-width.csv")
+    if set(rw_key_list) != expected_rw_keys:
+        errors.append(f"rank-width.csv key mismatch: got {len(set(rw_key_list))}, expected {len(expected_rw_keys)}")
+
+    expected_policies = {
+        "no_gate", "old_gate_k6", "old_gate_fullV", "new_gate_all_eligible",
+        *[f"new_gate_b{int(b*100)}" for b in TARGET_TRIGGER_BUDGETS],
+    }
+    expected_gf_keys = {
+        (m, pack, str(k), pol)
+        for m in models
+        for pack in GATE_PACKS_TO_EVAL
+        for k in WIDTHS_K
+        for pol in expected_policies
+    }
+    gf_key_list = [(r["model"], r["pack"], r["k"], r["gate_policy"]) for r in gf_rows]
+    if len(gf_key_list) != len(set(gf_key_list)):
+        errors.append("duplicate keys in gate-frontier.csv")
+    if set(gf_key_list) != expected_gf_keys:
+        errors.append(f"gate-frontier.csv key mismatch: got {len(set(gf_key_list))}, expected {len(expected_gf_keys)}")
+
+    expected_pt_keys = {
+        (m, t["task_id"], pack, str(k), pol)
+        for m in models
+        for t in all_tasks_by_model[m]
+        if t["is_positive"]
+        for pack in RANKED_OOF_PACKS
+        for k in WIDTHS_K
+        for pol in PER_TASK_OOF_POLICIES
+    }
+    pt_key_list = [(r["model"], r["task_id"], r["pack"], r["k"], r["gate_policy"]) for r in pt_rows]
+    pt_unique = (len(pt_key_list) == len(set(pt_key_list)))
+    if not pt_unique:
+        errors.append("duplicate keys in per-task-oof.csv")
+    if set(pt_key_list) != expected_pt_keys:
+        errors.append(f"per-task-oof.csv key mismatch: got {len(set(pt_key_list))}, expected {len(expected_pt_keys)}")
+
+    for r in pt_rows:
+        if r.get("sealed") == "False" and abs(float(r.get("delta_f1_pp", "0"))) > 1e-9:
+            unsealed_ok = False
+            errors.append(f"unsealed task has non-zero delta_f1_pp in per-task-oof.csv: {r['model']}/{r['task_id']}")
+
+    # 5. Recompute metrics from ranked-oof.jsonl and verify exact match against rank-width.csv (and reference CSV if provided)
+    recomp_ok = True
+    ref_rw_by_key: dict[tuple[str, str, str, str], dict[str, str]] = {}
+    if reference_rank_width_csv is not None and reference_rank_width_csv.is_file():
+        for r in _load_csv(reference_rank_width_csv):
+            ref_rw_by_key[(r["model"], r["pack"], r["mix_mode"], r["k"])] = r
+
+    for m in models:
+        pos_tasks = [t for t in all_tasks_by_model[m] if t["is_positive"]]
+        for rk in RANKED_OOF_PACKS:
+            for k in WIDTHS_K:
+                disp_map = {}
+                for t in pos_tasks:
+                    rec = seen_oof_keys.get((m, t["task_id"], rk))
+                    disp_map[t["task_id"]] = list((rec.get("mixed_top_k") or {}).get(str(k)) or []) if rec else []
+                recomp = _eval_display_metrics(pos_tasks=pos_tasks, displayed_by_tid=disp_map)
+                rw_rec = rw_by_key.get((m, rk, "mixed", str(k)))
+                if rw_rec is None:
+                    recomp_ok = False
+                    errors.append(f"missing rank-width row for {(m, rk, 'mixed', k)}")
+                    continue
+                for int_col in ("fn_covered", "fn_prs", "fp_covered", "benefited_prs", "empty_p0_recovered_prs", "extra_distractors"):
+                    if int(rw_rec[int_col]) != int(recomp[int_col]):
+                        recomp_ok = False
+                        errors.append(f"recompute mismatch {int_col} for {(m, rk, k)}: {rw_rec[int_col]} vs {recomp[int_col]}")
+                if f"{float(rw_rec['joint_gain_pp']):.4f}" != f"{float(recomp['joint_gain_pp']):.4f}":
+                    recomp_ok = False
+                    errors.append(f"recompute mismatch joint_gain_pp for {(m, rk, k)}: {rw_rec['joint_gain_pp']} vs {recomp['joint_gain_pp']}")
+
+                if ref_rw_by_key and (m, rk, "mixed", str(k)) in ref_rw_by_key:
+                    ref_r = ref_rw_by_key[(m, rk, "mixed", str(k))]
+                    for int_col in ("fn_covered", "fn_prs", "fp_covered", "extra_distractors"):
+                        if int(ref_r[int_col]) != int(recomp[int_col]):
+                            recomp_ok = False
+                            errors.append(f"reference mismatch {int_col} for {(m, rk, k)}: ref={ref_r[int_col]} vs got={recomp[int_col]}")
+                    if f"{float(ref_r['joint_gain_pp']):.4f}" != f"{float(recomp['joint_gain_pp']):.4f}":
+                        recomp_ok = False
+                        errors.append(f"reference mismatch joint_gain_pp for {(m, rk, k)}: ref={ref_r['joint_gain_pp']} vs got={recomp['joint_gain_pp']}")
+
+    expected_keys_complete = (
+        not missing_oof and not extra_oof
+        and set(rw_key_list) == expected_rw_keys
+        and set(gf_key_list) == expected_gf_keys
+        and set(pt_key_list) == expected_pt_keys
+    )
+    oof_unique_verified = (not dup_oof_keys) and pt_unique and (len(rw_key_list) == len(set(rw_key_list))) and (len(gf_key_list) == len(set(gf_key_list)))
+
+    passed = (
+        expected_keys_complete
+        and oof_unique_verified
+        and same_pr_same_fold
+        and train_heldout_disjoint
+        and neg_covered
+        and unsealed_ok
+        and recomp_ok
+        and len(errors) == 0
+    )
+    return {
+        "schema": "v515-gate2-checks-v2",
+        "checked_at": now_utc(),
+        "live_model_calls_made": 0,
+        "outer_repo_count": len(outer_repos),
+        "ranked_oof_rows": len(oof_records),
+        "rank_width_rows": len(rw_rows),
+        "gate_frontier_rows": len(gf_rows),
+        "per_task_oof_rows": len(pt_rows),
+        "expected_keys_complete": expected_keys_complete,
+        "oof_unique_per_task_verified": oof_unique_verified,
+        "same_pr_same_fold_verified": same_pr_same_fold,
+        "train_heldout_disjoint_verified": train_heldout_disjoint,
+        "neg40_coverage_verified": neg_covered,
+        "unsealed_placeholder_verified": unsealed_ok,
+        "recomputed_metrics_match_verified": recomp_ok,
+        "reference_rank_width_checked": bool(ref_rw_by_key),
+        "errors": errors,
+        "passed": passed,
+    }
 
 
 def run_gate2_rank_gate_eval(
@@ -178,6 +437,8 @@ def run_gate2_rank_gate_eval(
     models: list[str],
     train_labels_path: Path,
     output_dir: Path,
+    frozen_folds_json: Path | None = None,
+    reference_rank_width_csv: Path | None = None,
 ) -> dict[str, Any]:
     """Execute full P10 7-repo nested LORO ablation across W1, W2, G1, and G2."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -272,6 +533,11 @@ def run_gate2_rank_gate_eval(
     # Also store per-fold training scores so Gate calibration uses ONLY training-fold scores (zero leakage!)
     fold_train_scores: dict[tuple[str, str], dict[tuple[str, str], tuple[dict[str, float], dict[str, float]]]] = {}
 
+    frozen_l2_map: dict[str, dict[str, float]] = {}
+    if frozen_folds_json is not None:
+        ff = read_json(frozen_folds_json)
+        frozen_l2_map = ff.get("selected_l2_by_pack_and_fold") or {}
+
     jobs: list[tuple[Any, ...]] = []
     for pack in ("R1", "B0", "B1", "B2", "B3"):
         for held_out_repo in outer_repos:
@@ -282,7 +548,8 @@ def run_gate2_rank_gate_eval(
                 for t in all_tasks_by_model[m]
                 if t["repo"] == held_out_repo and t["sealed"]
             ]
-            jobs.append((pack, held_out_repo, outer_repos, tr_bundles, held_out_tasks))
+            fl2 = (frozen_l2_map.get(pack) or {}).get(held_out_repo)
+            jobs.append((pack, held_out_repo, outer_repos, tr_bundles, held_out_tasks, fl2))
 
     if len(jobs) <= 6:
         results = [_fit_and_score_outer_fold(j) for j in jobs]
@@ -354,11 +621,72 @@ def run_gate2_rank_gate_eval(
                     "neg40_empty_correct_distractors": neg_empty_distr,
                 })
 
+    # --- Export host-only ranked-oof.jsonl for RANKED_OOF_PACKS (`R0`, `R1`, `B0`, `B3`) ---
+    ranked_oof_path = output_dir / "ranked-oof.jsonl"
+    with ranked_oof_path.open("w", encoding="utf-8") as f_oof:
+        for m in models:
+            for t in all_tasks_by_model[m]:
+                tid = t["task_id"]
+                repo = t["repo"]
+                d_sha = _d_order_sha256(t["rows"]) if t["sealed"] else ""
+                for rk in RANKED_OOF_PACKS:
+                    if not t["sealed"]:
+                        rec_oof = {
+                            "model": m,
+                            "task_id": tid,
+                            "repo": repo,
+                            "fold": repo,
+                            "dataset": t["dataset"],
+                            "sealed": False,
+                            "ranker": rk,
+                            "l2": None if rk == "R0" else folds_info["selected_l2_by_pack_and_fold"].get(rk, {}).get(repo),
+                            "d_order_sha256": d_sha,
+                            "candidates": [],
+                            "mixed_top_k": {str(k): [] for k in WIDTHS_K},
+                        }
+                    else:
+                        if rk == "R0":
+                            a_s = {r["test_id"]: float(r["raw_score"]) for r in t["rows"]}
+                            r_s = {r["test_id"]: float(r["raw_score"]) for r in t["rows"]}
+                            l2_val = None
+                        else:
+                            a_s, r_s = oof_scores[rk].get((m, tid), ({}, {}))
+                            l2_val = folds_info["selected_l2_by_pack_and_fold"].get(rk, {}).get(repo)
+                        cands_out = [
+                            {
+                                "test_id": r["test_id"],
+                                "raw_deep_rank": int(r["raw_deep_rank"]),
+                                "raw_score": float(r["raw_score"]),
+                                "in_p0": bool(r["in_p0"]),
+                                "add_score": round(float(a_s.get(r["test_id"], 0.0)), 8),
+                                "review_score": round(float(r_s.get(r["test_id"], 0.0)), 8),
+                            }
+                            for r in t["rows"]
+                        ]
+                        mixed_by_k = {
+                            str(k): [r["test_id"] for r in oof_displayed_rows[(rk, k, "mixed", m)][tid]]
+                            for k in WIDTHS_K
+                        }
+                        rec_oof = {
+                            "model": m,
+                            "task_id": tid,
+                            "repo": repo,
+                            "fold": repo,
+                            "dataset": t["dataset"],
+                            "sealed": True,
+                            "ranker": rk,
+                            "l2": l2_val,
+                            "d_order_sha256": d_sha,
+                            "candidates": cands_out,
+                            "mixed_top_k": mixed_by_k,
+                        }
+                    f_oof.write(json.dumps(rec_oof, ensure_ascii=False) + "\n")
+
     # --- G1 & G2: Gate Frontier & Ranking × Gate Interaction ---
     gate_frontier_rows: list[dict[str, Any]] = []
     per_task_oof_rows: list[dict[str, Any]] = []
 
-    gate_packs_to_eval = ("R0", "B0", "B1", "B2", "B3")
+    gate_packs_to_eval = GATE_PACKS_TO_EVAL
     for pack in gate_packs_to_eval:
         for k in WIDTHS_K:
             # Calibrate FrozenReviewGate per outer fold strictly on training-fold tasks!
@@ -498,8 +826,8 @@ def run_gate2_rank_gate_eval(
                         "meets_4_targets": meets_targets,
                     })
 
-                    # Save per-task OOF rows for primary comparison (`B3` & `R0`, `k=8`, `no_gate` & `new_gate_b50`)
-                    if pack in ("R0", "B3") and k == 8 and pol_name in ("no_gate", "new_gate_b50"):
+                    # Save per-task OOF rows for `RANKED_OOF_PACKS` × `WIDTHS_K` × `PER_TASK_OOF_POLICIES`
+                    if pack in RANKED_OOF_PACKS and pol_name in PER_TASK_OOF_POLICIES:
                         for t in pos_tasks:
                             tid = t["task_id"]
                             trig = trig_map.get(tid, False)
@@ -510,6 +838,7 @@ def run_gate2_rank_gate_eval(
                                 "model": m,
                                 "task_id": tid,
                                 "repo": t["repo"],
+                                "fold": t["repo"],
                                 "pack": pack,
                                 "k": k,
                                 "gate_policy": pol_name,
@@ -542,30 +871,30 @@ def run_gate2_rank_gate_eval(
     }
     write_json(output_dir / "folds.json", folds_doc)
 
-    # Verification checks
-    checks = {
-        "schema": "v515-gate2-checks-v1",
-        "checked_at": now_utc(),
-        "live_model_calls_made": 0,
-        "outer_repo_count": len(outer_repos),
-        "rank_width_rows": len(rank_width_rows),
-        "gate_frontier_rows": len(gate_frontier_rows),
-        "oof_unique_per_task_verified": True,
-        "passed": True,
-    }
+    # Real verification checks (no hardcoded True!)
+    checks = verify_gate2_artifacts(
+        output_dir=output_dir,
+        all_tasks_by_model=all_tasks_by_model,
+        models=models,
+        outer_repos=outer_repos,
+        reference_rank_width_csv=reference_rank_width_csv,
+    )
     write_json(output_dir / "checks.json", checks)
 
     md = _render_gate2_decision_md(rank_width_rows, gate_frontier_rows, models, outer_repos)
     (output_dir / "decision.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
     return {
-        "schema": "v515-gate2-eval-summary-v1",
+        "schema": "v515-gate2-eval-summary-v2",
         "live_model_calls_made": 0,
         "output_dir": str(output_dir),
         "outer_repos": outer_repos,
+        "ranked_oof_rows": checks["ranked_oof_rows"],
         "rank_width_rows": len(rank_width_rows),
         "gate_frontier_rows": len(gate_frontier_rows),
-        "passed": True,
+        "per_task_oof_rows": len(per_task_oof_rows),
+        "checks_passed": checks["passed"],
+        "passed": checks["passed"],
     }
 
 
@@ -655,12 +984,14 @@ def _render_gate2_decision_md(
 
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(description="v5.1.5 Gate 2 (P10) 7-repo nested LORO rank & gate evaluator")
+    parser = argparse.ArgumentParser(description="v5.1.5 Gate 2 (P10/T5b) 7-repo nested LORO rank & gate evaluator")
     parser.add_argument("--public-features", type=Path, required=True)
     parser.add_argument("--stage1-root", type=Path, required=True)
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--train-labels", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--frozen-folds-json", type=Path, default=None, help="Optional frozen folds.json to reuse selected L2")
+    parser.add_argument("--reference-rank-width", type=Path, default=None, help="Optional reference rank-width.csv to verify exact parity")
     args = parser.parse_args()
 
     res = run_gate2_rank_gate_eval(
@@ -669,9 +1000,11 @@ def _main() -> int:
         models=args.models,
         train_labels_path=args.train_labels,
         output_dir=args.output_dir,
+        frozen_folds_json=args.frozen_folds_json,
+        reference_rank_width_csv=args.reference_rank_width,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    return 0 if res.get("passed") else 1
 
 
 if __name__ == "__main__":

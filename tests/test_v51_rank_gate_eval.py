@@ -11,7 +11,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiment.openspec_routed.v51_rank_gate_eval import run_gate2_rank_gate_eval
+from experiment.openspec_routed.v51_rank_gate_eval import (
+    run_gate2_rank_gate_eval,
+    verify_gate2_artifacts,
+)
 from tests.test_v51_ranker import _dummy_row
 
 
@@ -92,8 +95,79 @@ class TestV51RankGateEval(unittest.TestCase):
             )
             self.assertTrue(res["passed"])
             self.assertEqual(res["live_model_calls_made"], 0)
-            for fn in ("folds.json", "rank-width.csv", "gate-frontier.csv", "per-task-oof.csv", "checks.json", "decision.md"):
+            for fn in ("folds.json", "ranked-oof.jsonl", "rank-width.csv", "gate-frontier.csv", "per-task-oof.csv", "checks.json", "decision.md"):
                 self.assertTrue((out_dir / fn).is_file(), msg=f"Missing {fn}")
+
+            checks = json.loads((out_dir / "checks.json").read_text(encoding="utf-8"))
+            self.assertTrue(checks["passed"])
+            self.assertTrue(checks["expected_keys_complete"])
+            self.assertTrue(checks["oof_unique_per_task_verified"])
+            self.assertTrue(checks["same_pr_same_fold_verified"])
+            self.assertTrue(checks["train_heldout_disjoint_verified"])
+            self.assertTrue(checks["neg40_coverage_verified"])
+            self.assertTrue(checks["unsealed_placeholder_verified"])
+            self.assertTrue(checks["recomputed_metrics_match_verified"])
+
+            # Verify R1 is included in gate-frontier.csv
+            gf_text = (out_dir / "gate-frontier.csv").read_text(encoding="utf-8")
+            self.assertIn(",R1,", gf_text)
+
+            # Tamper tests: delete 1 row, duplicate 1 row, swap fold -> verify_gate2_artifacts MUST fail!
+            all_tasks_by_model = {
+                "deepseek-flash": [
+                    {
+                        "task_id": f"{rp}__pr{r_idx + 1}",
+                        "repo": rp.replace("__", "/"),
+                        "is_positive": True,
+                        "is_negative": False,
+                        "sealed": True,
+                        "p0_set": {"t.py::tp_item"},
+                        "gold_set": {"t.py::tp_item", "t.py::fn_param"},
+                    }
+                    for r_idx, rp in enumerate(repos)
+                ] + [
+                    {
+                        "task_id": f"{rp}__pr{r_idx + 100}",
+                        "repo": rp.replace("__", "/"),
+                        "is_positive": False,
+                        "is_negative": True,
+                        "sealed": True,
+                        "p0_set": set(),
+                        "gold_set": set(),
+                    }
+                    for r_idx, rp in enumerate(repos)
+                ]
+            }
+            outer_repos = sorted(rp.replace("__", "/") for rp in repos)
+            orig_oof_lines = (out_dir / "ranked-oof.jsonl").read_text(encoding="utf-8").splitlines()
+
+            # 1) Delete one row
+            (out_dir / "ranked-oof.jsonl").write_text("\n".join(orig_oof_lines[:-1]) + "\n", encoding="utf-8")
+            c_del = verify_gate2_artifacts(
+                output_dir=out_dir, all_tasks_by_model=all_tasks_by_model, models=["deepseek-flash"], outer_repos=outer_repos
+            )
+            self.assertFalse(c_del["passed"])
+            self.assertFalse(c_del["expected_keys_complete"])
+
+            # 2) Duplicate one row
+            (out_dir / "ranked-oof.jsonl").write_text("\n".join(orig_oof_lines + [orig_oof_lines[0]]) + "\n", encoding="utf-8")
+            c_dup = verify_gate2_artifacts(
+                output_dir=out_dir, all_tasks_by_model=all_tasks_by_model, models=["deepseek-flash"], outer_repos=outer_repos
+            )
+            self.assertFalse(c_dup["passed"])
+            self.assertFalse(c_dup["oof_unique_per_task_verified"])
+
+            # 3) Swap fold on one row
+            tampered = list(orig_oof_lines)
+            rec0 = json.loads(tampered[0])
+            rec0["fold"] = "orgC/r3" if rec0["fold"] != "orgC/r3" else "orgA/r1"
+            tampered[0] = json.dumps(rec0)
+            (out_dir / "ranked-oof.jsonl").write_text("\n".join(tampered) + "\n", encoding="utf-8")
+            c_fold = verify_gate2_artifacts(
+                output_dir=out_dir, all_tasks_by_model=all_tasks_by_model, models=["deepseek-flash"], outer_repos=outer_repos
+            )
+            self.assertFalse(c_fold["passed"])
+            self.assertFalse(c_fold["train_heldout_disjoint_verified"])
 
 
 if __name__ == "__main__":
