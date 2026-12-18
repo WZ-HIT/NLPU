@@ -13,6 +13,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -36,12 +37,70 @@ from public_static_evidence import (  # type: ignore
 )
 
 
+def _export_single_task_worker(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
+    """Worker processing one sealed task deterministically for parallel export."""
+    model, tid, tgt_meta, p0, cache_dir = args_tuple
+    s1_tdir = Path(tgt_meta["task_dir"])
+    ws = s1_tdir / "workspace"
+    task_md_path = s1_tdir / "experiment-inputs/task.md"
+    task_md = task_md_path.read_text(encoding="utf-8")
+
+    idx = build_or_load_source_index(ws, cache_dir=cache_dir, use_disk_cache=True)
+    cache_hit = bool(getattr(idx, "cache_hit", False))
+    bundle = extract_task_evidence(task_id=tid, task_markdown=task_md, index=idx, canonical_p0=p0)
+
+    lpair = render_location_pair(index=idx, bundle=bundle, canonical_p0=p0)
+    k6_ids = {g.test_id for g in bundle.groups[:6]}
+    v_not_sub_k6 = bool(set(lpair.displayed_candidate_ids) - k6_ids)
+    long_ident_disp = sum(
+        1
+        for loc in lpair.locations
+        if any(len(seg) > 64 for seg in loc["qualified_name"].split("."))
+    )
+
+    f_rows, r_rows = extract_d_layer_structural_features(
+        index=idx,
+        bundle=bundle,
+        task_markdown=task_md,
+        canonical_p0=p0,
+        model_profile=model,
+    )
+    d_order_payload = [
+        [int(r["raw_deep_rank"]), r["test_id"], float(r["raw_score"])]
+        for r in f_rows
+    ]
+    d_order_sha = hashlib.sha256(
+        json.dumps(d_order_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "tid": tid,
+        "cache_hit": cache_hit,
+        "a1_audit_errors": len(lpair.audit_errors),
+        "a1_v_not_sub_k6": v_not_sub_k6,
+        "long_ident_disp": long_ident_disp,
+        "f_rows": f_rows,
+        "r_rows": r_rows,
+        "d_manifest_entry": {
+            "base_sha": tgt_meta.get("base_sha"),
+            "task_md_sha256": sha256_file(task_md_path),
+            "tree_sha256": idx.tree_sha256,
+            "p0_sha256": hashlib.sha256(
+                json.dumps(p0, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest(),
+            "cache_hit": cache_hit,
+            "d_count": len(f_rows),
+            "d_order_sha256": d_order_sha,
+        },
+    }
+
+
 def export_public_d_features(
     *,
     stage1_root: Path,
     models: list[str],
     output_dir: Path,
     cache_batch_root: Path | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Export public `D`-layer features (B0 + Pack A + Pack B) and evidence refs across models."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -89,6 +148,7 @@ def export_public_d_features(
             cache_miss_tasks = 0
             d_manifest_tasks: dict[str, Any] = {}
 
+            task_jobs: list[tuple[Any, ...]] = []
             for tid in sorted(seals_by_tid.keys()):
                 seal = seals_by_tid[tid]
                 if seal.get("sealed") is not True:
@@ -96,39 +156,27 @@ def export_public_d_features(
                     continue
                 if seal.get("model_profile") != model:
                     raise RuntimeError(f"Cross-model seal mismatch for {tid}: {seal.get('model_profile')} != {model}")
+                task_jobs.append((model, tid, target_meta_by_tid[tid], list(seal.get("canonical_p0") or []), cache_dir))
 
-                tgt_meta = target_meta_by_tid[tid]
-                s1_tdir = Path(tgt_meta["task_dir"])
-                ws = s1_tdir / "workspace"
-                task_md = (s1_tdir / "experiment-inputs/task.md").read_text(encoding="utf-8")
-                p0 = list(seal.get("canonical_p0") or [])
+            if workers <= 1 or len(task_jobs) <= 1:
+                task_results = [_export_single_task_worker(j) for j in task_jobs]
+            else:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    task_results = list(pool.map(_export_single_task_worker, task_jobs))
 
-                idx = build_or_load_source_index(ws, cache_dir=cache_dir, use_disk_cache=True)
-                if getattr(idx, "cache_hit", False):
+            for res_t in task_results:
+                tid = res_t["tid"]
+                if res_t["cache_hit"]:
                     cache_hit_tasks += 1
                 else:
                     cache_miss_tasks += 1
-                bundle = extract_task_evidence(task_id=tid, task_markdown=task_md, index=idx, canonical_p0=p0)
-
-                # Verify A1 P6.1 long-identifier fix on `render_location_pair`
-                lpair = render_location_pair(index=idx, bundle=bundle, canonical_p0=p0)
-                a1_audit_errors += len(lpair.audit_errors)
-                k6_ids = {g.test_id for g in bundle.groups[:6]}
-                if set(lpair.displayed_candidate_ids) - k6_ids:
+                a1_audit_errors += res_t["a1_audit_errors"]
+                if res_t["a1_v_not_sub_k6"]:
                     a1_v_not_subset_k6 += 1
-                long_ident_displayed += sum(
-                    1
-                    for loc in lpair.locations
-                    if any(len(seg) > 64 for seg in loc["qualified_name"].split("."))
-                )
+                long_ident_displayed += res_t["long_ident_disp"]
 
-                f_rows, r_rows = extract_d_layer_structural_features(
-                    index=idx,
-                    bundle=bundle,
-                    task_markdown=task_md,
-                    canonical_p0=p0,
-                    model_profile=model,
-                )
+                f_rows = res_t["f_rows"]
+                r_rows = res_t["r_rows"]
                 for row in f_rows:
                     f_feat.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
                 for ref in r_rows:
@@ -138,25 +186,7 @@ def export_public_d_features(
                 d_cand_total += len(f_rows)
                 total_feature_rows += len(f_rows)
                 total_ref_rows += len(r_rows)
-
-                d_order_payload = [
-                    [int(r["raw_deep_rank"]), r["test_id"], float(r["raw_score"])]
-                    for r in f_rows
-                ]
-                d_order_sha = hashlib.sha256(
-                    json.dumps(d_order_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                ).hexdigest()
-                d_manifest_tasks[tid] = {
-                    "base_sha": tgt_meta.get("base_sha"),
-                    "task_md_sha256": sha256_file(s1_tdir / "experiment-inputs/task.md"),
-                    "tree_sha256": idx.tree_sha256,
-                    "p0_sha256": hashlib.sha256(
-                        json.dumps(p0, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    ).hexdigest(),
-                    "cache_hit": bool(getattr(idx, "cache_hit", False)),
-                    "d_count": len(f_rows),
-                    "d_order_sha256": d_order_sha,
-                }
+                d_manifest_tasks[tid] = res_t["d_manifest_entry"]
 
             per_model_stats[model] = {
                 "sealed_tasks": sealed_count,
@@ -204,6 +234,7 @@ def _main() -> int:
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--cache-batch-root", type=Path, default=None, help="Optional P5c batch root to reuse source-index-cache")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes (preserves deterministic sorted task order)")
     args = parser.parse_args()
 
     res = export_public_d_features(
@@ -211,6 +242,7 @@ def _main() -> int:
         models=args.models,
         output_dir=args.output_dir,
         cache_batch_root=args.cache_batch_root,
+        workers=args.workers,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

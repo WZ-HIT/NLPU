@@ -737,7 +737,7 @@ def build_or_load_source_index(
             "conftest_files": idx.conftest_files,
             "all_tests": idx.all_tests,
         }
-        tmp_f = disk_file.with_suffix(".tmp")
+        tmp_f = disk_file.with_suffix(f".{os.getpid()}.tmp")
         tmp_f.write_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="replace"))
         tmp_f.replace(disk_file)
 
