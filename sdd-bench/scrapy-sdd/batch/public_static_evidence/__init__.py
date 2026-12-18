@@ -41,6 +41,21 @@ from .testing_heuristics import (
     build_testing_heuristics,
     validate_comparison_and_heuristics,
 )
+from .eligibility_evidence import (
+    ELIGIBILITY_EVIDENCE_VERSION,
+    extract_task_eligibility_evidence,
+)
+from .constraint_renderer import (
+    CONSTRAINT_RENDERER_VERSION,
+    DEFAULT_BASE_S_MAX_BYTES,
+    DEFAULT_MAX_QUESTIONS,
+    DEFAULT_TOTAL_MAX_BYTES,
+    DISABLED_ROUND1_TEMPLATES,
+    FIVE_ARMS,
+    FROZEN_QUESTION_TEXT_BY_CLAUSE,
+    FiveArmRenderResult,
+    render_five_arm_evidence_blocks,
+)
 
 __all__ = [
     "ANALYZER_VERSION",
@@ -51,6 +66,15 @@ __all__ = [
     "ALLOWED_COMPARISON_KINDS",
     "HEURISTICS_RULE_VERSION",
     "FROZEN_HEURISTIC_TEMPLATES",
+    "ELIGIBILITY_EVIDENCE_VERSION",
+    "CONSTRAINT_RENDERER_VERSION",
+    "DEFAULT_BASE_S_MAX_BYTES",
+    "DEFAULT_MAX_QUESTIONS",
+    "DEFAULT_TOTAL_MAX_BYTES",
+    "DISABLED_ROUND1_TEMPLATES",
+    "FIVE_ARMS",
+    "FROZEN_QUESTION_TEXT_BY_CLAUSE",
+    "FiveArmRenderResult",
     "TaskClues",
     "extract_task_clues",
     "RepoSourceIndex",
@@ -71,4 +95,6 @@ __all__ = [
     "build_task_candidate_comparisons",
     "build_testing_heuristics",
     "validate_comparison_and_heuristics",
+    "extract_task_eligibility_evidence",
+    "render_five_arm_evidence_blocks",
 ]
