@@ -164,6 +164,63 @@ class FrozenReviewGate:
             return False, "none", 0.0
         return (sc >= threshold), entry, sc
 
+    def diagnose_task(self, gate_rec: dict[str, Any], *, threshold: float) -> dict[str, Any]:
+        """T7a: Detailed per-entry eligibility, raw score, ref size, percentile, threshold, and block reason.
+
+        Returns exact mutually-exclusive `block_reason` in:
+        - `"triggered"`
+        - `"no_eligible_candidate"`
+        - `"empty_reference_dist"`
+        - `"zero_percentile_score"`
+        - `"below_budget_threshold"`
+        """
+        entries: dict[str, dict[str, Any]] = {}
+        entry_specs = (
+            ("G-empty", "g_empty_score", "g_empty_cands", self.ref_empty),
+            ("G-add", "g_add_score", "g_add_cands", self.ref_add),
+            ("G-review", "g_review_score", "g_review_cands", self.ref_review),
+        )
+        for ename, skey, ckey, ref_dist in entry_specs:
+            raw_s = gate_rec.get(skey)
+            cands = list(gate_rec.get(ckey) or [])
+            elig = (raw_s is not None) and (len(cands) > 0)
+            pct = _empirical_percentile(ref_dist, raw_s) if elig else 0.0
+            passed = bool(elig and pct > 0.0 and pct >= threshold)
+            entries[ename] = {
+                "eligible": elig,
+                "evidence_ids": cands,
+                "raw_score": None if raw_s is None else float(raw_s),
+                "ref_size": len(ref_dist),
+                "percentile": float(pct),
+                "threshold": float(threshold),
+                "passed": passed,
+            }
+
+        eligible_entries = [ename for ename, info in entries.items() if info["eligible"]]
+        eligible_only_trigger = len(eligible_entries) > 0
+        triggered, win_entry, task_pct = self.should_trigger(gate_rec, threshold=threshold)
+
+        if triggered:
+            block_reason = "triggered"
+        elif not eligible_entries:
+            block_reason = "no_eligible_candidate"
+        elif all(entries[e]["ref_size"] == 0 for e in eligible_entries):
+            block_reason = "empty_reference_dist"
+        elif all(entries[e]["percentile"] <= 0.0 for e in eligible_entries):
+            block_reason = "zero_percentile_score"
+        else:
+            block_reason = "below_budget_threshold"
+
+        return {
+            "eligible_only_trigger": eligible_only_trigger,
+            "triggered": triggered,
+            "winning_entry": win_entry,
+            "task_percentile": float(task_pct),
+            "threshold": float(threshold),
+            "block_reason": block_reason,
+            "entries": entries,
+        }
+
 
 def evaluate_legacy_gate_on_rows(
     *,
