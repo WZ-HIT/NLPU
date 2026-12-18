@@ -1003,7 +1003,7 @@ def execute_paired_stage2(
                 fp = _build_arm_fingerprint(pre=pre, item=item, arm=arm)
                 phys_key, phys_fp = _build_physical_exec_key(pre=pre, item=item, arm=arm)
                 phys_f = ledger_dir / f"phys_{phys_key}.json"
-                log_f = ledger_dir / f"{tid}__{arm_fs_name(arm)}.json"
+                log_f = ledger_dir / f"{pre['model_profile']}__{tid}__{arm_fs_name(arm)}.json"
 
                 # Check existing logical ledger fingerprint if present
                 if log_f.is_file():
