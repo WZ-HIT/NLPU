@@ -55,6 +55,7 @@ ROLLOUT_LIMIT_TOKENS_S2 = 120_000
 REMINDER_TOKENS_S2 = [20_000, 8_000]
 TIMEOUT_SECONDS_S2 = 900
 SUPPORTED_PAIRED_ARMS: tuple[str, ...] = ("R", "L", "S")
+FIVE_PAIRED_ARMS: tuple[str, ...] = ("R", "L", "S", "S+Repo", "S+Repo+CS")
 
 
 def _get_git_head_sha() -> str | None:
@@ -186,6 +187,65 @@ def render_stage2_locations_prompt_with_offsets(
         "json_end_byte": j_end,
         "suffix_start_byte": ev_end,
         "total_bytes": total_bytes,
+    }
+
+
+def render_stage2_five_arm_prompt_with_offsets(
+    *,
+    arm: str,
+    task_markdown: str,
+    canonical_p0: list[str],
+    evidence_block: str = "",
+    section_offsets: dict[str, tuple[int, int]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Render versioned 5-arm (`R / L / S / S+Repo / S+Repo+CS`) Stage-2 prompt with exact UTF-8 byte offsets.
+
+    Preserves 100% byte-for-byte compatibility with `render_stage2_locations_prompt_with_offsets` for `R / L / S`.
+    """
+    if arm not in FIVE_PAIRED_ARMS:
+        raise ValueError(f"Unsupported five-arm name: {arm!r}")
+    prefix, suffix = _prompt_common_prefix_and_suffix(task_markdown=task_markdown, canonical_p0=canonical_p0)
+    prefix_end = len(prefix.encode("utf-8"))
+    sec = section_offsets or {}
+
+    if arm == "R" or not evidence_block:
+        prompt_txt = f"{prefix}{suffix}"
+        total_bytes = len(prompt_txt.encode("utf-8"))
+        return prompt_txt, {
+            "prefix_end_byte": prefix_end,
+            "evidence_start_byte": prefix_end,
+            "evidence_end_byte": prefix_end,
+            "base_json_span": None,
+            "repo_facts_span": None,
+            "cs_questions_span": None,
+            "suffix_start_byte": prefix_end,
+            "total_bytes": total_bytes,
+            "full_prompt_sha256": hashlib.sha256(prompt_txt.encode("utf-8")).hexdigest(),
+        }
+
+    ev_with_sep = f"\n{evidence_block}"
+    ev_bytes = ev_with_sep.encode("utf-8")
+    ev_start = prefix_end
+    ev_end = ev_start + len(ev_bytes)
+
+    def _shift(key: str) -> tuple[int, int] | None:
+        sp = sec.get(key)
+        if not sp or sp == (0, 0) or sp == [0, 0] or sp[0] < 0:
+            return None
+        return (ev_start + 1 + int(sp[0]), ev_start + 1 + int(sp[1]))
+
+    prompt_txt = f"{prefix}{ev_with_sep}{suffix}"
+    total_bytes = len(prompt_txt.encode("utf-8"))
+    return prompt_txt, {
+        "prefix_end_byte": prefix_end,
+        "evidence_start_byte": ev_start,
+        "evidence_end_byte": ev_end,
+        "base_json_span": _shift("base_json"),
+        "repo_facts_span": _shift("repo_facts"),
+        "cs_questions_span": _shift("cs_questions"),
+        "suffix_start_byte": ev_end,
+        "total_bytes": total_bytes,
+        "full_prompt_sha256": hashlib.sha256(prompt_txt.encode("utf-8")).hexdigest(),
     }
 
 
