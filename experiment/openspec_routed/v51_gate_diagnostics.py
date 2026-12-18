@@ -22,6 +22,7 @@ from typing import Any
 from .multirepo_runner import now_utc, read_json, write_json
 from .v51_oracle_analysis import _set_metrics, compute_five_oracles
 from .v51_ranker import DualPoolRanker, mix_ranked_candidates
+from .v51_rendered_delivery import export_gate_decisions_joined
 from .v51_review_gate import (
     FrozenReviewGate,
     TARGET_TRIGGER_BUDGETS,
@@ -61,6 +62,8 @@ def run_t7a_gate_loss_diagnostics(
     packs: tuple[str, ...] = ("R0", "B0", "B3"),
     widths_k: tuple[int, ...] = (6, 8, 12),
     selected_candidates_jsonl: Path | None = None,
+    compute_ceiling: bool = False,
+    export_gate_decisions_jsonl: Path | None = None,
 ) -> dict[str, Any]:
     """Run T7a gate loss decomposition and write `gate-loss.csv`, `gate-loss-per-task.csv`, and `gate-loss-summary.md`."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +177,9 @@ def run_t7a_gate_loss_diagnostics(
 
     gate_loss_rows: list[dict[str, Any]] = []
     per_task_rows: list[dict[str, Any]] = []
+    ceiling_rows: list[dict[str, Any]] = []
+    gate_decisions_records: list[dict[str, Any]] = []
+    b0_k8_b40_by_model_tid: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
 
     for pack in packs:
         for k in widths_k:
@@ -263,6 +269,18 @@ def run_t7a_gate_loss_diagnostics(
                             trig = diag["triggered"]
                             reason = diag["block_reason"]
                         diag_by_tid[tid] = {**diag, "final_triggered": trig, "final_reason": reason}
+                        if export_gate_decisions_jsonl is not None:
+                            gate_decisions_records.append({
+                                "model": m,
+                                "task_id": tid,
+                                "ranker": pack,
+                                "k": k,
+                                "max_bytes": 8192,
+                                "policy": pol_name,
+                                "triggered": trig,
+                                "winning_entry": diag["winning_entry"],
+                                "block_reason": reason,
+                            })
                         reason_all_tasks[reason] += 1
                         if trig:
                             total_trig += 1
@@ -305,6 +323,18 @@ def run_t7a_gate_loss_diagnostics(
                         reason_remove_pp[reason] += r_pp
                         reason_fn_opp[reason] += fn_vis
                         reason_fp_opp[reason] += fp_vis
+
+                        if pack == "B0" and k == 8 and pol_name == "new_gate_b40":
+                            b0_k8_b40_by_model_tid[m][tid] = {
+                                "repo": t["repo"],
+                                "triggered": trig,
+                                "block_reason": reason,
+                                "winning_entry": d_info["winning_entry"],
+                                "task_percentile": round(d_info["task_percentile"], 6),
+                                "visible_fn": fn_vis,
+                                "visible_fp": fp_vis,
+                                "v_joint_contrib_pp": round(j_pp, 6),
+                            }
 
                         if pack == "B0" and k == 8 and pol_name in ("new_gate_eligible_only", "new_gate_all_eligible", "new_gate_b40"):
                             e_map = d_info["entries"]
@@ -358,6 +388,57 @@ def run_t7a_gate_loss_diagnostics(
                             "neg_empty_trig_rate": round(neg_empty_trig / max(1, neg_empty_total), 4),
                         })
 
+                # T7b: Equal-cost ideal ceiling curves (HOST-ONLY, never feeds back to dispatch!)
+                if compute_ceiling:
+                    all_task_gains: list[float] = []
+                    elig_task_gains: list[float] = []
+                    v_total_pp = 0.0
+                    for t in sealed_all:
+                        tid = t["task_id"]
+                        g_obj = gate_by_fold[t["repo"]]
+                        is_elig = g_obj.diagnose_task(raw_gate_by_tid[tid], threshold=0.0)["eligible_only_trigger"]
+                        if t["is_positive"]:
+                            p0_s, g_s = t["p0_set"], t["gold_set"]
+                            _, _, _, bf1 = _set_metrics(p0_s, g_s)
+                            ord_b = disp_ids_by_tid.get(tid) or []
+                            jf1 = _set_metrics(compute_five_oracles(p0_s, g_s, ord_b)["Joint"], g_s)[3]
+                            gain_pp = (jf1 - bf1) * 100.0 / max(1, n_pos)
+                        else:
+                            gain_pp = 0.0
+                        v_total_pp += gain_pp
+                        all_task_gains.append(gain_pp)
+                        if is_elig:
+                            elig_task_gains.append(gain_pp)
+                    all_task_gains.sort(reverse=True)
+                    elig_task_gains.sort(reverse=True)
+
+                    # Match exact review counts of each evaluated policy
+                    pol_actual = {
+                        r["policy"]: (r["total_triggered"], r["joint_pp_in_bucket"])
+                        for r in gate_loss_rows
+                        if r["model"] == m and r["pack"] == pack and r["k"] == k and r["block_reason"] == "triggered"
+                    }
+                    for pol_name, _ in DIAG_POLICIES:
+                        m_rev, cur_pp = pol_actual[pol_name]
+                        ceil_all = sum(all_task_gains[:m_rev])
+                        ceil_elig = sum(elig_task_gains[: min(m_rev, len(elig_task_gains))])
+                        ceiling_rows.append({
+                            "model": m,
+                            "pack": pack,
+                            "k": k,
+                            "policy_ref": pol_name,
+                            "review_count": m_rev,
+                            "review_rate": round(m_rev / max(1, len(sealed_all)), 4),
+                            "v_total_pp": round(v_total_pp, 4),
+                            "oracle_all_tasks_pp": round(ceil_all, 4),
+                            "oracle_eligible_only_pp": round(ceil_elig, 4),
+                            "current_gate_pp": round(cur_pp, 4),
+                            "gap_eligibility_pp": round(ceil_all - ceil_elig, 4),
+                            "gap_scoring_pp": round(ceil_elig - cur_pp, 4),
+                            "current_vs_oracle_all_ratio": round(cur_pp / ceil_all, 4) if ceil_all > 1e-12 else 0.0,
+                            "current_vs_oracle_elig_ratio": round(cur_pp / ceil_elig, 4) if ceil_elig > 1e-12 else 0.0,
+                        })
+
     def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         if not rows:
             path.write_text("", encoding="utf-8")
@@ -393,13 +474,73 @@ def run_t7a_gate_loss_diagnostics(
             )
     (output_dir / "gate-loss-summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
+    # T7b outputs: gate-ceiling.csv, model-divergence-b0-k8.csv, gate-ceiling-summary.md
+    divergence_rows: list[dict[str, Any]] = []
+    if compute_ceiling:
+        _write_csv(output_dir / "gate-ceiling.csv", ceiling_rows)
+        if len(models) >= 2:
+            m0, m1 = models[0], models[1]
+            d0, d1 = b0_k8_b40_by_model_tid.get(m0) or {}, b0_k8_b40_by_model_tid.get(m1) or {}
+            for tid in sorted(set(d0) & set(d1)):
+                r0, r1 = d0[tid], d1[tid]
+                if r0["triggered"] != r1["triggered"] or r0["block_reason"] != r1["block_reason"]:
+                    divergence_rows.append({
+                        "task_id": tid,
+                        "repo": r0["repo"],
+                        f"{m0}_triggered": r0["triggered"],
+                        f"{m0}_reason": r0["block_reason"],
+                        f"{m0}_pct": r0["task_percentile"],
+                        f"{m0}_joint_pp": r0["v_joint_contrib_pp"],
+                        f"{m1}_triggered": r1["triggered"],
+                        f"{m1}_reason": r1["block_reason"],
+                        f"{m1}_pct": r1["task_percentile"],
+                        f"{m1}_joint_pp": r1["v_joint_contrib_pp"],
+                    })
+            divergence_rows.sort(
+                key=lambda x: -max(float(x[f"{m0}_joint_pp"]), float(x[f"{m1}_joint_pp"]))
+            )
+            _write_csv(output_dir / "model-divergence-b0-k8.csv", divergence_rows)
+
+        cmd = [
+            "# T7b 同等成本理想上限曲线与双模型分歧报告（仅宿主诊断，严禁回流派题）",
+            "",
+            f"- 审计时间：`{now_utc()}`",
+            "",
+            "## B0 (k=6 / 8 / 12) 同复查题数三条曲线对比",
+            "",
+            "| 模型 | k | 参照策略 | 复查题数 (率) | V 总上限 | 理想上限(全部任务) | 理想上限(仅合格) | 现有门控 | 资格差距 | 打分差距 | 现有/合格上限 |",
+            "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for r in ceiling_rows:
+            if r["pack"] == "B0" and r["policy_ref"] in ("new_gate_b30", "new_gate_b40", "new_gate_b50", "new_gate_eligible_only"):
+                cmd.append(
+                    f"| `{r['model']}` | {r['k']} | `{r['policy_ref']}` | {r['review_count']} ({r['review_rate']:.1%}) | "
+                    f"{r['v_total_pp']:.4f} | {r['oracle_all_tasks_pp']:.4f} | {r['oracle_eligible_only_pp']:.4f} | "
+                    f"{r['current_gate_pp']:.4f} | {r['gap_eligibility_pp']:.4f} | {r['gap_scoring_pp']:.4f} | "
+                    f"{r['current_vs_oracle_elig_ratio']:.1%} |"
+                )
+        cmd.extend(["", f"## 双模型 B0 Top-8 (`b40`) 分歧正例题数：`{len(divergence_rows)}`（详见 `model-divergence-b0-k8.csv`）", ""])
+        (output_dir / "gate-ceiling-summary.md").write_text("\n".join(cmd) + "\n", encoding="utf-8")
+
+    # T6b: Optional joined public `gate-decisions.jsonl` export
+    gate_decisions_audit: dict[str, Any] | None = None
+    if export_gate_decisions_jsonl is not None and selected_candidates_jsonl is not None:
+        gate_decisions_audit = export_gate_decisions_joined(
+            selected_candidates_jsonl=selected_candidates_jsonl,
+            gate_decisions_records=gate_decisions_records,
+            output_path=export_gate_decisions_jsonl,
+        )
+
     summary = {
-        "schema": "v515-t7a-gate-loss-v1",
+        "schema": "v515-t7ab-gate-diagnostics-v1",
         "audited_at": now_utc(),
         "live_model_calls_made": 0,
         "used_rendered_8kib_ids": bool(rendered_disp_by_mtrk),
         "gate_loss_rows": len(gate_loss_rows),
         "per_task_rows": len(per_task_rows),
+        "ceiling_rows": len(ceiling_rows),
+        "model_divergence_b0_k8_count": len(divergence_rows),
+        "gate_decisions_audit": gate_decisions_audit,
         "gate_loss_csv": str(loss_csv),
     }
     write_json(output_dir / "gate-loss-summary.json", summary)
@@ -407,7 +548,7 @@ def run_t7a_gate_loss_diagnostics(
 
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(description="v5.1.5 T7a gate loss diagnostics")
+    parser = argparse.ArgumentParser(description="v5.1.5 T7a/T7b gate loss diagnostics & ideal ceiling")
     parser.add_argument("--public-features", type=Path, required=True)
     parser.add_argument("--ranked-oof", type=Path, required=True)
     parser.add_argument("--frozen-folds-json", type=Path, required=True)
@@ -416,6 +557,10 @@ def _main() -> int:
     parser.add_argument("--train-labels", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--selected-candidates", type=Path, default=None)
+    parser.add_argument("--packs", nargs="+", default=["R0", "R1", "B0", "B3"])
+    parser.add_argument("--widths-k", nargs="+", type=int, default=[6, 8, 12])
+    parser.add_argument("--compute-ceiling", action="store_true")
+    parser.add_argument("--export-gate-decisions", type=Path, default=None)
     args = parser.parse_args()
 
     res = run_t7a_gate_loss_diagnostics(
@@ -426,7 +571,11 @@ def _main() -> int:
         models=args.models,
         train_labels_path=args.train_labels,
         output_dir=args.output_dir,
+        packs=tuple(args.packs),
+        widths_k=tuple(args.widths_k),
         selected_candidates_jsonl=args.selected_candidates,
+        compute_ceiling=bool(args.compute_ceiling),
+        export_gate_decisions_jsonl=args.export_gate_decisions,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
