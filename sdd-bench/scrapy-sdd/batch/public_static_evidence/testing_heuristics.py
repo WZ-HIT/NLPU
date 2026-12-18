@@ -127,3 +127,75 @@ def build_testing_heuristics(
         "fallback_to_previous_layer": fallback,
         "directives": directives,
     }
+
+
+def validate_comparison_and_heuristics(
+    *,
+    comparison_bundle: dict[str, Any],
+    heuristics_bundle: dict[str, Any],
+    displayed_count: int,
+    expected_base_sha: str,
+    fact_refs_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Fail-closed verifier for T9a.1: catches dangling fact_ids, dangling ref_ids, OOB candidates, and invalid templates."""
+    errors: list[str] = []
+    if expected_base_sha and str(comparison_bundle.get("base_sha") or "") != expected_base_sha:
+        errors.append("comparison_base_sha_mismatch")
+    if expected_base_sha and str(heuristics_bundle.get("base_sha") or "") != expected_base_sha:
+        errors.append("heuristics_base_sha_mismatch")
+    if comparison_bundle.get("audit_errors"):
+        errors.append(f"comparison_has_{len(comparison_bundle['audit_errors'])}_audit_errors")
+
+    known_fact_ids: set[str] = set()
+    for sf in comparison_bundle.get("single_candidate_facts") or []:
+        c = int(sf.get("candidate", 0))
+        if not (1 <= c <= displayed_count):
+            errors.append(f"single_fact_oob_candidate:{c}")
+        fid = str(sf.get("fact_id") or "")
+        if not fid:
+            errors.append("single_fact_missing_fact_id")
+        else:
+            known_fact_ids.add(fid)
+        for rid in sf.get("ref_ids") or []:
+            ref = fact_refs_by_id.get(rid)
+            if ref is None or (expected_base_sha and str(ref.get("base_sha") or "") != expected_base_sha):
+                errors.append(f"single_fact_dangling_ref:{rid}")
+
+    for cmp_obj in comparison_bundle.get("pairwise_comparisons") or []:
+        ca, cb = int(cmp_obj.get("cand_a", 0)), int(cmp_obj.get("cand_b", 0))
+        if not (1 <= ca <= displayed_count and 1 <= cb <= displayed_count and ca != cb):
+            errors.append(f"pairwise_oob_candidates:{ca},{cb}")
+        fid = str(cmp_obj.get("fact_id") or "")
+        if not fid:
+            errors.append("pairwise_missing_fact_id")
+        else:
+            known_fact_ids.add(fid)
+        for rid in cmp_obj.get("ref_ids") or []:
+            ref = fact_refs_by_id.get(rid)
+            if ref is None or (expected_base_sha and str(ref.get("base_sha") or "") != expected_base_sha):
+                errors.append(f"pairwise_dangling_ref:{rid}")
+
+    directives = list(heuristics_bundle.get("directives") or [])
+    if bool(heuristics_bundle.get("fallback_to_previous_layer")) != (len(directives) == 0):
+        errors.append("fallback_flag_inconsistent_with_directives")
+
+    for d in directives:
+        tid = str(d.get("template_id") or "")
+        cid = str(d.get("clause_id") or "")
+        if tid not in FROZEN_HEURISTIC_TEMPLATES or cid not in FROZEN_HEURISTIC_TEMPLATES[tid]:
+            errors.append(f"invalid_template_or_clause:{tid}/{cid}")
+        for idx in d.get("candidate_indices") or []:
+            if not (1 <= int(idx) <= displayed_count):
+                errors.append(f"directive_oob_candidate:{idx}")
+        fids = list(d.get("fact_ids") or [])
+        if not fids or any(f not in known_fact_ids for f in fids):
+            errors.append(f"directive_dangling_fact_id:{fids}")
+        rids = list(d.get("ref_ids") or [])
+        if not rids or any(
+            (rid not in fact_refs_by_id)
+            or (expected_base_sha and str(fact_refs_by_id[rid].get("base_sha") or "") != expected_base_sha)
+            for rid in rids
+        ):
+            errors.append(f"directive_dangling_ref_id:{rids[:2]}")
+
+    return errors

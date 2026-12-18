@@ -19,6 +19,7 @@ from batch.public_static_evidence import (
     build_task_candidate_comparisons,
     build_testing_heuristics,
     extract_task_structural_facts,
+    validate_comparison_and_heuristics,
 )
 
 
@@ -138,6 +139,53 @@ class TestV51CandidateComparisonAndHeuristics(unittest.TestCase):
             self.assertEqual(cmp_no_refs["single_candidate_facts"], [])
             h_no_refs = build_testing_heuristics(comparison_bundle=cmp_no_refs, fact_refs_by_id={})
             self.assertTrue(h_no_refs["fallback_to_previous_layer"])
+
+    def test_t9a1_verifier_rejects_dangling_fact_ref_oob_and_bad_template(self) -> None:
+        refs = {"fr_1": {"ref_id": "fr_1", "base_sha": "sha1"}}
+        cmp_b = {
+            "base_sha": "sha1",
+            "audit_errors": [],
+            "single_candidate_facts": [{"fact_id": "sf_1", "candidate": 1, "ref_ids": ["fr_1"]}],
+            "pairwise_comparisons": [],
+        }
+        heur_ok = {
+            "base_sha": "sha1",
+            "fallback_to_previous_layer": False,
+            "directives": [{
+                "directive_id": "hd_1",
+                "template_id": "H_CASE_ORG_COMPARE",
+                "clause_id": "CLAUSE_CHECK_MULTI_CASE_COVERAGE",
+                "candidate_indices": [1],
+                "fact_ids": ["sf_1"],
+                "ref_ids": ["fr_1"],
+            }],
+        }
+        self.assertEqual(
+            validate_comparison_and_heuristics(
+                comparison_bundle=cmp_b, heuristics_bundle=heur_ok, displayed_count=1, expected_base_sha="sha1", fact_refs_by_id=refs
+            ),
+            [],
+        )
+        # Tamper: dangling fact_id
+        heur_bad = {**heur_ok, "directives": [{**heur_ok["directives"][0], "fact_ids": ["sf_MISSING"]}]}
+        errs = validate_comparison_and_heuristics(
+            comparison_bundle=cmp_b, heuristics_bundle=heur_bad, displayed_count=1, expected_base_sha="sha1", fact_refs_by_id=refs
+        )
+        self.assertTrue(any("directive_dangling_fact_id" in e for e in errs))
+
+        # Tamper: OOB candidate index
+        heur_oob = {**heur_ok, "directives": [{**heur_ok["directives"][0], "candidate_indices": [9]}]}
+        errs_oob = validate_comparison_and_heuristics(
+            comparison_bundle=cmp_b, heuristics_bundle=heur_oob, displayed_count=1, expected_base_sha="sha1", fact_refs_by_id=refs
+        )
+        self.assertTrue(any("directive_oob_candidate" in e for e in errs_oob))
+
+        # Tamper: invalid template_id
+        heur_tpl = {**heur_ok, "directives": [{**heur_ok["directives"][0], "template_id": "H_FREE_TEXT"}]}
+        errs_tpl = validate_comparison_and_heuristics(
+            comparison_bundle=cmp_b, heuristics_bundle=heur_tpl, displayed_count=1, expected_base_sha="sha1", fact_refs_by_id=refs
+        )
+        self.assertTrue(any("invalid_template_or_clause" in e for e in errs_tpl))
 
     def test_no_hardcoded_benchmark_repos_in_t9a_modules(self) -> None:
         for rel in ("batch/public_static_evidence/candidate_comparison.py", "batch/public_static_evidence/testing_heuristics.py"):

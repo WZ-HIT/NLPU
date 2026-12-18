@@ -39,6 +39,7 @@ from .testing_heuristics import (
     HEURISTICS_RULE_VERSION,
     FROZEN_HEURISTIC_TEMPLATES,
     build_testing_heuristics,
+    validate_comparison_and_heuristics,
 )
 
 __all__ = [
@@ -69,4 +70,5 @@ __all__ = [
     "extract_task_structural_facts",
     "build_task_candidate_comparisons",
     "build_testing_heuristics",
+    "validate_comparison_and_heuristics",
 ]
