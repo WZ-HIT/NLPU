@@ -822,7 +822,7 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
         cp = subprocess.run(
             [
                 "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
-                "run", "--rm", "-T", "baseline-detect-agent", "/bin/sh", "-lc", cmd_str,
+                "run", "--rm", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
             ],
             input=prompt_bytes,
             capture_output=True,
