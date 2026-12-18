@@ -26,10 +26,15 @@ from .structural_features import (
     FEATURE_RULE_VERSION,
     extract_d_layer_structural_features,
 )
+from .structural_facts import (
+    FACT_RULE_VERSION,
+    extract_task_structural_facts,
+)
 
 __all__ = [
     "ANALYZER_VERSION",
     "EVIDENCE_MODE_LOCATIONS_RELATIONS",
+    "FACT_RULE_VERSION",
     "FEATURE_RULE_VERSION",
     "TaskClues",
     "extract_task_clues",
@@ -47,4 +52,5 @@ __all__ = [
     "render_location_pair",
     "validate_location_relation_payload",
     "extract_d_layer_structural_features",
+    "extract_task_structural_facts",
 ]
