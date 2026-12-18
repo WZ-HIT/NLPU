@@ -30,6 +30,7 @@ import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from typing import Any, Callable, Iterator
@@ -60,14 +61,20 @@ from .multirepo_runner import (
 )
 from .v51_delivery_audit import audit_v2_task_prompts
 from .v51_paired_stage2 import (
+    ALLOWED_TRAIN_DATASETS,
+    EVIDENCE_MODE_FIVE_ARM_Q0,
     EVIDENCE_MODE_LEGACY,
     EVIDENCE_MODE_LOCATIONS_RELATIONS,
+    FIVE_ARM_PLAN_SCHEMA,
+    FIVE_PAIRED_ARMS,
     REMINDER_TOKENS_S2,
     ROLLOUT_LIMIT_TOKENS_S2,
     SUPPORTED_PAIRED_ARMS,
     TIMEOUT_SECONDS_S2,
     apply_stage2_delta,
+    arm_fs_name,
     parse_stage2_delta,
+    verify_assembled_five_arm_prompts,
 )
 
 # Signature for pluggable arm executor (mocked in offline tests; Docker container in live runs)
@@ -562,8 +569,9 @@ def preflight_paired_run(
     expected_plan_sha256: str | None = None,
     expected_pilot_ids_sha256: str | None = None,
     require_credentials: bool = False,
+    allow_partial_budget: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed preflight validating plan, pilot IDs, prompts, L/S parity, budget, slots, and credentials."""
+    """Fail-closed preflight validating plan, pilot IDs, prompts, parity, T9d binding, budget, slots, and credentials."""
     if not _is_strict_int(max_runs) or max_runs <= 0:
         raise ValueError(f"max_runs must be a positive integer, got {max_runs!r}")
     _validate_slot_range(slot_base, max_parallel)
@@ -597,9 +605,29 @@ def preflight_paired_run(
     if plan_schema == "v51-stage2-paired-plan-v1":
         if evidence_mode != EVIDENCE_MODE_LEGACY:
             raise RuntimeError(f"Schema/mode mismatch: {plan_schema} cannot use evidence_mode={evidence_mode!r}")
+        active_arms = SUPPORTED_PAIRED_ARMS
     elif plan_schema == "v51-stage2-paired-plan-v2":
         if evidence_mode != EVIDENCE_MODE_LOCATIONS_RELATIONS:
             raise RuntimeError(f"Schema/mode mismatch: {plan_schema} requires {EVIDENCE_MODE_LOCATIONS_RELATIONS!r}, got {evidence_mode!r}")
+        active_arms = SUPPORTED_PAIRED_ARMS
+    elif plan_schema == FIVE_ARM_PLAN_SCHEMA:
+        if evidence_mode != EVIDENCE_MODE_FIVE_ARM_Q0:
+            raise RuntimeError(f"Schema/mode mismatch: {plan_schema} requires {EVIDENCE_MODE_FIVE_ARM_Q0!r}, got {evidence_mode!r}")
+        if tuple(plan.get("arms") or ()) != FIVE_PAIRED_ARMS:
+            raise RuntimeError(f"Five-arm plan arms mismatch: expected {list(FIVE_PAIRED_ARMS)}, got {plan.get('arms')}")
+        if plan.get("selection_mode") not in ("fixed_common", "c2_policy"):
+            raise RuntimeError(f"Invalid selection_mode in five-arm plan: {plan.get('selection_mode')!r}")
+        t9d_p = Path(str(plan.get("t9d_audit_path") or ""))
+        if not t9d_p.is_file():
+            raise FileNotFoundError(f"Missing bound T9d delivery audit report: {t9d_p}")
+        if sha256_file(t9d_p) != plan.get("t9d_audit_sha256"):
+            raise RuntimeError("T9d delivery audit report SHA-256 mismatch")
+        t9d_doc = read_json(t9d_p)
+        if t9d_doc.get("passed") is not True or int(t9d_doc.get("failed_configs") or 0) != 0:
+            raise RuntimeError("Bound T9d delivery audit report did not pass")
+        if str(t9d_doc.get("arms_text_sha256") or "") != str(plan.get("arms_text_sha256") or ""):
+            raise RuntimeError("Bound arms_text_sha256 mismatch with T9d delivery audit report")
+        active_arms = FIVE_PAIRED_ARMS
     else:
         raise RuntimeError(f"Unsupported paired-plan schema: {plan_schema!r}")
 
@@ -609,10 +637,10 @@ def preflight_paired_run(
     if len(pilot_ids) != len(set(pilot_ids)):
         raise ValueError("Duplicate task IDs detected in pilot-ids.json")
 
-    planned_arm_runs = len(pilot_ids) * len(SUPPORTED_PAIRED_ARMS)
-    if planned_arm_runs > max_runs:
+    planned_arm_runs = len(pilot_ids) * len(active_arms)
+    if plan_schema != FIVE_ARM_PLAN_SCHEMA and planned_arm_runs > max_runs:
         raise RuntimeError(
-            f"Budget cap exceeded: {len(pilot_ids)} tasks x 3 arms = {planned_arm_runs} runs > max_runs={max_runs}"
+            f"Budget cap exceeded: {len(pilot_ids)} tasks x {len(active_arms)} arms = {planned_arm_runs} runs > max_runs={max_runs}"
         )
 
     if require_credentials:
@@ -632,23 +660,22 @@ def preflight_paired_run(
 
     materials_dir = plan_path.parent
     validated_items: list[dict[str, Any]] = []
+    planned_unique_physical_runs = 0
 
     for tid in pilot_ids:
         if tid not in items_by_tid:
             raise KeyError(f"Pilot task_id {tid!r} not found in {plan_path}")
         it = items_by_tid[tid]
-        if sorted(it.get("arm_execution_order") or []) != sorted(SUPPORTED_PAIRED_ARMS):
+        if sorted(it.get("arm_execution_order") or []) != sorted(active_arms):
             raise RuntimeError(f"Invalid arm_execution_order for {tid}: {it.get('arm_execution_order')}")
 
         if plan_schema == "v51-stage2-paired-plan-v1":
-            # Legacy v1 L/S equal rendered source contract
             l_sha = it.get("l_rendered_source_sha256")
             s_sha = it.get("s_rendered_source_sha256")
             if l_sha is not None or s_sha is not None:
                 if not l_sha or l_sha != s_sha:
                     raise RuntimeError(f"L/S rendered source SHA-256 mismatch for {tid}: L={l_sha} vs S={s_sha}")
-        else:
-            # v2 locations-relations-v1 strict independent re-read & parity audit
+        elif plan_schema == "v51-stage2-paired-plan-v2":
             audit_res = audit_v2_task_prompts(
                 item=it,
                 materials_dir=materials_dir,
@@ -657,6 +684,18 @@ def preflight_paired_run(
             if not audit_res["ok"]:
                 raise RuntimeError(
                     f"v2 locations-relations-v1 preflight failed for {tid}: " + "; ".join(audit_res["errors"][:5])
+                )
+        else:
+            dset = str(it.get("dataset") or "")
+            if dset not in ALLOWED_TRAIN_DATASETS:
+                raise RuntimeError(f"Illegal dataset partition {dset!r} for {tid}; training partitions only")
+            p0_bytes = json.dumps(list(it.get("canonical_p0") or []), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if it.get("p0_sha256") and hashlib.sha256(p0_bytes).hexdigest() != it["p0_sha256"]:
+                raise RuntimeError(f"p0_sha256 mismatch for {tid}")
+            vres = verify_assembled_five_arm_prompts(item=it, materials_dir=materials_dir)
+            if not vres["ok"]:
+                raise RuntimeError(
+                    f"v5.1.5 five-arm preflight failed for {tid}: " + "; ".join(vres["errors"][:5])
                 )
 
         ws = Path(it["stage1_task_dir"]) / "workspace"
@@ -672,8 +711,9 @@ def preflight_paired_run(
                 )
 
         prompt_paths: dict[str, Path] = {}
-        for arm in SUPPORTED_PAIRED_ARMS:
-            pf = materials_dir / f"arm_{arm}" / "tasks" / tid / "prompt.txt"
+        uniq_shas: set[str] = set()
+        for arm in active_arms:
+            pf = materials_dir / f"arm_{arm_fs_name(arm)}" / "tasks" / tid / "prompt.txt"
             if not pf.is_file():
                 raise FileNotFoundError(f"Missing prompt file for ({tid}, {arm}): {pf}")
             actual_p_sha = sha256_file(pf)
@@ -683,18 +723,28 @@ def preflight_paired_run(
                     f"Prompt SHA-256 tamper detected for ({tid}, {arm}): expected {expected_p_sha}, got {actual_p_sha}"
                 )
             prompt_paths[arm] = pf
+            uniq_shas.add(actual_p_sha)
 
+        planned_unique_physical_runs += len(uniq_shas)
         validated_items.append({**it, "_prompt_paths": prompt_paths, "_workspace": ws})
+
+    if plan_schema == FIVE_ARM_PLAN_SCHEMA and (not allow_partial_budget) and planned_unique_physical_runs > max_runs:
+        raise RuntimeError(
+            f"Budget cap exceeded: {len(pilot_ids)} tasks have {planned_unique_physical_runs} unique physical runs "
+            f"({planned_arm_runs} logical arm runs) > max_runs={max_runs}"
+        )
 
     return {
         "status": "PREFLIGHT_PASS",
-        "plan_schema": plan.get("schema") or "v51-stage2-paired-plan-v1",
-        "evidence_mode": plan.get("evidence_mode") or "legacy-source-v1",
+        "plan_schema": plan_schema,
+        "evidence_mode": evidence_mode,
+        "arms": list(active_arms),
         "plan_sha256": actual_plan_sha,
         "pilot_ids_sha256": actual_pilot_sha,
         "model_profile": spec.profile_name,
         "pilot_task_count": len(validated_items),
         "planned_arm_runs": planned_arm_runs,
+        "planned_unique_physical_runs": planned_unique_physical_runs,
         "max_runs": max_runs,
         "items": validated_items,
     }
@@ -723,7 +773,7 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
 
     rt = job["runtime_bundle"]
     slot = int(job["slot"])
-    proj = f"v51-s2-{arm.lower()}-{tid.replace('_', '-').lower()[:36]}-s{slot}"
+    proj = f"v51-s2-{arm_fs_name(arm).lower()}-{tid.replace('_', '-').lower()[:36]}-s{slot}"
     compose_doc = build_stage2_compose_doc(
         project_name=proj,
         task_id=tid,
@@ -847,6 +897,29 @@ def _build_arm_fingerprint(
     }
 
 
+def _build_physical_exec_key(
+    *,
+    pre: dict[str, Any],
+    item: dict[str, Any],
+    arm: str,
+) -> tuple[str, dict[str, Any]]:
+    """Deterministic physical execution key shared ONLY by identical `(model, task, config, full_prompt_sha256)`."""
+    p0_bytes = json.dumps(list(item["canonical_p0"]), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    phys_fp = {
+        "schema": pre["plan_schema"],
+        "evidence_mode": pre["evidence_mode"],
+        "model_profile": pre["model_profile"],
+        "task_id": item["task_id"],
+        "base_sha": item.get("base_sha"),
+        "p0_sha256": hashlib.sha256(p0_bytes).hexdigest(),
+        "prompt_sha256": item["prompt_sha256_by_arm"][arm],
+        "rollout_limit_tokens": ROLLOUT_LIMIT_TOKENS_S2,
+        "timeout_seconds": TIMEOUT_SECONDS_S2,
+    }
+    raw = json.dumps(phys_fp, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24], phys_fp
+
+
 def execute_paired_stage2(
     *,
     plan_path: Path,
@@ -860,8 +933,9 @@ def execute_paired_stage2(
     expected_plan_sha256: str | None = None,
     expected_pilot_ids_sha256: str | None = None,
     executor_fn: ArmExecutorFn | None = None,
+    allow_partial_budget: bool = False,
 ) -> dict[str, Any]:
-    """Run (or preflight-only) Stage-2 R/L/S paired verification with atomic ledger resume and safe P₀ fallback."""
+    """Run (or preflight-only) Stage-2 paired verification (`3-arm` or `5-arm`) with atomic ledger resume & dedup."""
     pre = preflight_paired_run(
         plan_path=plan_path,
         pilot_ids_path=pilot_ids_path,
@@ -872,13 +946,17 @@ def execute_paired_stage2(
         expected_plan_sha256=expected_plan_sha256,
         expected_pilot_ids_sha256=expected_pilot_ids_sha256,
         require_credentials=(authorize_live and executor_fn is None),
+        allow_partial_budget=allow_partial_budget,
     )
     if not authorize_live:
         return {
             **{k: v for k, v in pre.items() if k != "items"},
             "dispatched_arm_runs": 0,
+            "dispatched_unique_physical_runs": 0,
             "note": "Preflight passed. Pass --authorize-live-models to dispatch Stage-2 runs.",
         }
+
+    is_five_arm = (pre["plan_schema"] == FIVE_ARM_PLAN_SCHEMA)
 
     with _acquire_runner_lock(output_dir):
         ledger_dir = output_dir / "ledger"
@@ -894,12 +972,246 @@ def execute_paired_stage2(
         for s in range(max(1, max_parallel)):
             slots.put(slot_base + s)
 
+        budget_lock = threading.Lock()
+        # Count ALL existing physical executions in ledger_dir (completed, dispatched, pending) toward cumulative max_runs!
+        existing_phys_keys: set[str] = {
+            p.stem[len("phys_") :] for p in ledger_dir.glob("phys_*.json") if p.is_file()
+        }
+        cumulative_phys_used = len(existing_phys_keys)
+        in_flight_phys_events: dict[str, threading.Event] = {}
+
         dispatched_count = 0
         reused_count = 0
+        dedup_alias_reused_count = 0
+        skipped_budget_count = 0
         pending_reconciliation: list[dict[str, str]] = []
         results_by_tid: dict[str, dict[str, Any]] = {}
 
-        def run_single_task(item: dict[str, Any]) -> tuple[str, dict[str, Any], int, int, list[dict[str, str]]]:
+        def _run_five_arm_task(item: dict[str, Any]) -> tuple[str, dict[str, Any], int, int, int, int, list[dict[str, str]]]:
+            nonlocal cumulative_phys_used
+            tid = item["task_id"]
+            ws = item["_workspace"]
+            p0 = list(item["canonical_p0"])
+            arms_out: dict[str, Any] = {}
+            loc_disp = 0
+            loc_reused = 0
+            loc_alias_reused = 0
+            loc_skipped_budget = 0
+            loc_pending: list[dict[str, str]] = []
+
+            for arm in item["arm_execution_order"]:
+                fp = _build_arm_fingerprint(pre=pre, item=item, arm=arm)
+                phys_key, phys_fp = _build_physical_exec_key(pre=pre, item=item, arm=arm)
+                phys_f = ledger_dir / f"phys_{phys_key}.json"
+                log_f = ledger_dir / f"{tid}__{arm_fs_name(arm)}.json"
+
+                # Check existing logical ledger fingerprint if present
+                if log_f.is_file():
+                    ex_log = read_json(log_f)
+                    if ex_log.get("fingerprint") != fp:
+                        raise RuntimeError(
+                            f"Logical ledger fingerprint mismatch for ({tid}, {arm}): refusing modified-input resume."
+                        )
+
+                # Thread-safe physical ledger check & cumulative budget reservation!
+                need_execute = False
+                wait_ev: threading.Event | None = None
+                budget_exceeded = False
+                existing_phys: dict[str, Any] | None = None
+
+                with budget_lock:
+                    if phys_f.is_file():
+                        existing_phys = read_json(phys_f)
+                        if existing_phys.get("physical_fingerprint") != phys_fp:
+                            raise RuntimeError(
+                                f"Physical ledger fingerprint mismatch for ({tid}, {arm}, phys={phys_key})."
+                            )
+                        pst = existing_phys.get("status")
+                        if pst == "DISPATCHED":
+                            if phys_key in in_flight_phys_events:
+                                wait_ev = in_flight_phys_events[phys_key]
+                            else:
+                                # Crashed mid-flight in a prior run -> promote to PENDING_RECONCILIATION; ALL aliases wait!
+                                existing_phys = {
+                                    **existing_phys,
+                                    "status": "PENDING_RECONCILIATION",
+                                    "reconciled_at": now_utc(),
+                                    "p1": list(p0),
+                                    "fallback_to_p0": True,
+                                    "failure_reason": "pending_reconciliation_interrupted_dispatch",
+                                }
+                                _atomic_write_json(phys_f, existing_phys)
+                    else:
+                        if cumulative_phys_used >= max_runs:
+                            budget_exceeded = True
+                        else:
+                            cumulative_phys_used += 1
+                            existing_phys_keys.add(phys_key)
+                            dispatched_phys = {
+                                "status": "DISPATCHED",
+                                "physical_key": phys_key,
+                                "physical_fingerprint": phys_fp,
+                                "source_arm": arm,
+                                "task_id": tid,
+                                "model_profile": pre["model_profile"],
+                                "dispatched_at": now_utc(),
+                            }
+                            _atomic_write_json(phys_f, dispatched_phys)
+                            in_flight_phys_events[phys_key] = threading.Event()
+                            need_execute = True
+
+                if wait_ev is not None:
+                    wait_ev.wait()
+                    existing_phys = read_json(phys_f)
+
+                if budget_exceeded:
+                    skip_rec = {
+                        "status": "SKIPPED_BUDGET_CAP",
+                        "fingerprint": fp,
+                        "physical_key": phys_key,
+                        "source_arm": None,
+                        "reused_from_physical_key": None,
+                        "dispatched_physically": False,
+                        "p1": list(p0),
+                        "fallback_to_p0": True,
+                        "failure_reason": "budget_cap_reached",
+                    }
+                    arms_out[arm] = skip_rec
+                    loc_skipped_budget += 1
+                    continue
+
+                if not need_execute:
+                    assert existing_phys is not None
+                    pst = existing_phys.get("status")
+                    src_arm = str(existing_phys.get("source_arm") or arm)
+                    if pst == "PENDING_RECONCILIATION":
+                        pend_log = {
+                            **existing_phys,
+                            "status": "PENDING_RECONCILIATION",
+                            "fingerprint": fp,
+                            "arm": arm,
+                            "physical_key": phys_key,
+                            "source_arm": src_arm,
+                            "reused_from_physical_key": (phys_key if src_arm != arm else None),
+                            "dispatched_physically": False,
+                        }
+                        _atomic_write_json(log_f, pend_log)
+                        arms_out[arm] = pend_log
+                        loc_pending.append({"task_id": tid, "arm": arm, "physical_key": phys_key, "source_arm": src_arm})
+                        continue
+                    if pst != "COMPLETED":
+                        raise RuntimeError(f"Unexpected physical ledger status {pst!r} for ({tid}, {arm}, phys={phys_key})")
+                    reused_log = {
+                        **existing_phys,
+                        "status": "COMPLETED",
+                        "fingerprint": fp,
+                        "arm": arm,
+                        "physical_key": phys_key,
+                        "source_arm": src_arm,
+                        "reused_from_physical_key": (phys_key if src_arm != arm else None),
+                        "dispatched_physically": False,
+                    }
+                    _atomic_write_json(log_f, reused_log)
+                    arms_out[arm] = reused_log
+                    if src_arm != arm:
+                        loc_alias_reused += 1
+                    else:
+                        loc_reused += 1
+                    continue
+
+                # Execute unique physical run!
+                slot = slots.get()
+                try:
+                    raw_res = run_fn({
+                        "task_id": tid,
+                        "arm": arm,
+                        "physical_key": phys_key,
+                        "model_profile": model_profile,
+                        "prompt_path": str(item["_prompt_paths"][arm]),
+                        "prompt_sha256": item["prompt_sha256_by_arm"][arm],
+                        "base_workspace": str(ws),
+                        "stage1_task_dir": item["stage1_task_dir"],
+                        "arm_run_dir": str(output_dir / "runs" / tid / f"arm_{arm_fs_name(arm)}"),
+                        "runtime_bundle": runtime_bundle,
+                        "slot": slot,
+                    })
+                except Exception as exc:
+                    raw_res = {
+                        "returncode": -1,
+                        "raw_response": "",
+                        "failure_reason": f"executor_exception:{type(exc).__name__}:{exc}",
+                        "cleanup_error": None,
+                        "started_at": now_utc(),
+                        "finished_at": now_utc(),
+                        "elapsed_seconds": None,
+                        "usage": None,
+                    }
+                finally:
+                    slots.put(slot)
+                loc_disp += 1
+
+                raw_txt = str(raw_res.get("raw_response") or "")
+                exec_fail = raw_res.get("failure_reason")
+                delta_doc: dict[str, Any] | None = None
+                parse_err: str | None = None
+                if not exec_fail:
+                    delta_doc, parse_err = parse_stage2_delta(raw_txt)
+
+                final_fail = exec_fail or parse_err
+                merged = apply_stage2_delta(
+                    repo_root=ws,
+                    canonical_p0=p0,
+                    delta=(None if final_fail else delta_doc),
+                )
+                phys_done = {
+                    "status": "COMPLETED",
+                    "physical_key": phys_key,
+                    "physical_fingerprint": phys_fp,
+                    "source_arm": arm,
+                    "p1": merged["p1"],
+                    "fallback_to_p0": merged["fallback_to_p0"],
+                    "valid_add": merged["valid_add"],
+                    "valid_remove": merged["valid_remove"],
+                    "dropped_invalid_add": merged["dropped_invalid_add"],
+                    "conflict_canceled": merged["conflict_canceled"],
+                    "failure_reason": final_fail,
+                    "cleanup_error": raw_res.get("cleanup_error"),
+                    "prompt_sha256": item["prompt_sha256_by_arm"][arm],
+                    "raw_output_sha256": hashlib.sha256(raw_txt.encode("utf-8")).hexdigest(),
+                    "notes": (delta_doc or {}).get("notes", ""),
+                    "started_at": raw_res.get("started_at"),
+                    "finished_at": raw_res.get("finished_at"),
+                    "elapsed_seconds": raw_res.get("elapsed_seconds"),
+                    "usage": _normalize_usage(raw_res.get("usage")),
+                }
+                _atomic_write_json(phys_f, phys_done)
+                with budget_lock:
+                    ev = in_flight_phys_events.pop(phys_key, None)
+                    if ev is not None:
+                        ev.set()
+
+                log_done = {
+                    **phys_done,
+                    "fingerprint": fp,
+                    "arm": arm,
+                    "reused_from_physical_key": None,
+                    "dispatched_physically": True,
+                }
+                _atomic_write_json(log_f, log_done)
+                arms_out[arm] = log_done
+
+            row = {
+                "task_id": tid,
+                "dataset": item["dataset"],
+                "canonical_p0": p0,
+                "arms": arms_out,
+            }
+            return tid, row, loc_disp, loc_reused, loc_alias_reused, loc_skipped_budget, loc_pending
+
+        def run_single_task(item: dict[str, Any]) -> tuple[str, dict[str, Any], int, int, int, int, list[dict[str, str]]]:
+            if is_five_arm:
+                return _run_five_arm_task(item)
+
             tid = item["task_id"]
             ws = item["_workspace"]
             p0 = list(item["canonical_p0"])
@@ -921,7 +1233,6 @@ def execute_paired_stage2(
                         )
                     st = existing.get("status")
                     if st == "DISPATCHED":
-                        # Interrupted mid-flight: mark PENDING_RECONCILIATION, NEVER auto-re-dispatch!
                         reconcile_rec = {
                             **existing,
                             "status": "PENDING_RECONCILIATION",
@@ -944,7 +1255,6 @@ def execute_paired_stage2(
                     loc_reused += 1
                     continue
 
-                # Phase 1: Atomically record DISPATCHED with full fingerprints BEFORE invoking executor
                 dispatched_rec = {
                     "status": "DISPATCHED",
                     "fingerprint": fp,
@@ -1015,7 +1325,6 @@ def execute_paired_stage2(
                     "elapsed_seconds": raw_res.get("elapsed_seconds"),
                     "usage": _normalize_usage(raw_res.get("usage")),
                 }
-                # Phase 2: Atomically promote ledger to COMPLETED
                 _atomic_write_json(ledger_f, arm_rec)
                 arms_out[arm] = arm_rec
 
@@ -1025,23 +1334,27 @@ def execute_paired_stage2(
                 "canonical_p0": p0,
                 "arms": arms_out,
             }
-            return tid, row, loc_disp, loc_reused, loc_pending
+            return tid, row, loc_disp, loc_reused, 0, 0, loc_pending
 
         if max_parallel <= 1:
             for it in pre["items"]:
-                tid, row, d_cnt, r_cnt, p_list = run_single_task(it)
+                tid, row, d_cnt, r_cnt, a_cnt, s_cnt, p_list = run_single_task(it)
                 results_by_tid[tid] = row
                 dispatched_count += d_cnt
                 reused_count += r_cnt
+                dedup_alias_reused_count += a_cnt
+                skipped_budget_count += s_cnt
                 pending_reconciliation.extend(p_list)
         else:
             with ThreadPoolExecutor(max_workers=max_parallel) as pool:
                 futs = [pool.submit(run_single_task, it) for it in pre["items"]]
                 for fut in as_completed(futs):
-                    tid, row, d_cnt, r_cnt, p_list = fut.result()
+                    tid, row, d_cnt, r_cnt, a_cnt, s_cnt, p_list = fut.result()
                     results_by_tid[tid] = row
                     dispatched_count += d_cnt
                     reused_count += r_cnt
+                    dedup_alias_reused_count += a_cnt
+                    skipped_budget_count += s_cnt
                     pending_reconciliation.extend(p_list)
 
         runs_jsonl = output_dir / "paired-runs.jsonl"
@@ -1056,11 +1369,17 @@ def execute_paired_stage2(
             "model_profile": pre["model_profile"],
             "plan_schema": pre["plan_schema"],
             "evidence_mode": pre["evidence_mode"],
+            "arms": pre["arms"],
             "plan_sha256": pre["plan_sha256"],
             "pilot_ids_sha256": pre["pilot_ids_sha256"],
             "task_count": len(ordered_tids),
+            "logical_arm_results": len(ordered_tids) * len(pre["arms"]),
             "dispatched_arm_runs": dispatched_count,
+            "dispatched_unique_physical_runs": dispatched_count,
             "reused_ledger_arm_runs": reused_count,
+            "dedup_alias_reused_arm_runs": dedup_alias_reused_count,
+            "skipped_budget_cap_arm_runs": skipped_budget_count,
+            "cumulative_physical_runs_used": cumulative_phys_used,
             "pending_reconciliation_count": len(pending_reconciliation),
             "pending_reconciliation_arms": pending_reconciliation,
             "paired_runs_jsonl": str(runs_jsonl),

@@ -49,13 +49,37 @@ from public_static_evidence import (  # type: ignore
 )
 
 EVIDENCE_MODE_LEGACY = "legacy-source-v1"
-SUPPORTED_EVIDENCE_MODES: tuple[str, ...] = (EVIDENCE_MODE_LEGACY, EVIDENCE_MODE_LOCATIONS_RELATIONS)
+EVIDENCE_MODE_FIVE_ARM_Q0 = "five-arm-q0-v1"
+FIVE_ARM_PLAN_SCHEMA = "v515-stage2-five-arm-plan-v1"
+SUPPORTED_EVIDENCE_MODES: tuple[str, ...] = (EVIDENCE_MODE_LEGACY, EVIDENCE_MODE_LOCATIONS_RELATIONS, EVIDENCE_MODE_FIVE_ARM_Q0)
+ALLOWED_TRAIN_DATASETS: frozenset[str] = frozenset({"train_pos157", "train_neg40"})
+_FORBIDDEN_GATE_HOST_COLUMNS: frozenset[str] = frozenset({
+    "gold",
+    "gold_testcases",
+    "gold_count",
+    "label",
+    "labels",
+    "role",
+    "candidate_role",
+    "f1_gain",
+    "macro_f1_gain",
+    "gain",
+    "fn_covered",
+    "fp_covered",
+    "tp_covered",
+    "positive_gain",
+})
 
 ROLLOUT_LIMIT_TOKENS_S2 = 120_000
 REMINDER_TOKENS_S2 = [20_000, 8_000]
 TIMEOUT_SECONDS_S2 = 900
 SUPPORTED_PAIRED_ARMS: tuple[str, ...] = ("R", "L", "S")
 FIVE_PAIRED_ARMS: tuple[str, ...] = ("R", "L", "S", "S+Repo", "S+Repo+CS")
+
+
+def arm_fs_name(arm: str) -> str:
+    """Filesystem- and Docker-project-safe arm identifier (e.g. `S+Repo+CS` -> `S_Repo_CS`)."""
+    return arm.replace("+", "_")
 
 
 def _get_git_head_sha() -> str | None:
@@ -581,6 +605,404 @@ def prepare_paired_stage2_arms(
         "items": plan_items,
     }
     write_json(output_dir / "paired-plan.json", manifest)
+    return manifest
+
+
+def sanitize_c2_gate_decisions_csv(
+    *,
+    raw_gate_oof_csv: Path,
+    output_csv: Path,
+    group: str = "C2",
+    k: int = 8,
+    budget: str = "b40",
+) -> Path:
+    """Export strictly public `(model, task_id, triggered)` gate-decision list with zero host labels/gain/diagnostics."""
+    import csv as _csv
+
+    if not raw_gate_oof_csv.is_file():
+        raise FileNotFoundError(f"Missing gate OOF CSV: {raw_gate_oof_csv}")
+    rows: list[dict[str, str]] = []
+    with raw_gate_oof_csv.open("r", encoding="utf-8", newline="") as fh:
+        for row in _csv.DictReader(fh):
+            if row.get("group") == group and int(row.get("k") or 0) == k and row.get("budget") == budget:
+                rows.append({
+                    "model": str(row["model"]),
+                    "task_id": str(row["task_id"]),
+                    "triggered": "True" if str(row.get("triggered")) == "True" else "False",
+                })
+    if not rows:
+        raise ValueError(f"No gate decisions found for group={group}, k={k}, budget={budget} in {raw_gate_oof_csv}")
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    with output_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = _csv.DictWriter(fh, fieldnames=["model", "task_id", "triggered"])
+        w.writeheader()
+        w.writerows(rows)
+    return output_csv
+
+
+def load_sanitized_c2_task_ids(*, sanitized_gate_csv: Path, model_profile: str) -> list[str]:
+    """Fail-closed loader for sanitized C2 gate decisions (`model,task_id,triggered` ONLY)."""
+    import csv as _csv
+
+    if not sanitized_gate_csv.is_file():
+        raise FileNotFoundError(f"Missing sanitized C2 gate CSV: {sanitized_gate_csv}")
+    with sanitized_gate_csv.open("r", encoding="utf-8", newline="") as fh:
+        reader = _csv.DictReader(fh)
+        cols = set(reader.fieldnames or [])
+        forbidden = cols & _FORBIDDEN_GATE_HOST_COLUMNS
+        if forbidden or cols != {"model", "task_id", "triggered"}:
+            raise ValueError(
+                f"Sanitized C2 gate CSV must have exact columns {{model, task_id, triggered}} "
+                f"(got {sorted(cols)}, forbidden={sorted(forbidden)})"
+            )
+        tids: list[str] = []
+        seen: set[str] = set()
+        for row in reader:
+            if str(row["model"]) != model_profile:
+                continue
+            tid = str(row["task_id"]).strip()
+            if not tid:
+                raise ValueError("Empty task_id in sanitized C2 gate CSV")
+            if tid in seen:
+                raise ValueError(f"Duplicate task_id {tid!r} for model {model_profile!r} in {sanitized_gate_csv}")
+            seen.add(tid)
+            if str(row["triggered"]) == "True":
+                tids.append(tid)
+    if not tids:
+        raise ValueError(f"Zero triggered tasks for model {model_profile!r} in {sanitized_gate_csv}")
+    return sorted(tids)
+
+
+def verify_assembled_five_arm_prompts(
+    *,
+    item: dict[str, Any],
+    materials_dir: Path,
+    fact_refs_by_id: dict[str, dict[str, Any]] | None = None,
+    rendered_repo_facts: list[dict[str, Any]] | None = None,
+    rendered_cs_questions: list[dict[str, Any]] | None = None,
+    locations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Independently verify assembled full `prompt.txt` bytes, offsets, shared prefix/suffix, and visible spans."""
+    from public_static_evidence import audit_visible_spans_from_utf8_bytes  # type: ignore
+
+    errors: list[str] = []
+    tid = str(item["task_id"])
+    prefixes: set[bytes] = set()
+    suffixes: set[bytes] = set()
+    ev_bytes_by_arm: dict[str, bytes] = {}
+    offsets_map = item.get("prompt_offsets_by_arm") or {}
+    sha_map = item.get("prompt_sha256_by_arm") or {}
+
+    for arm in FIVE_PAIRED_ARMS:
+        pf = materials_dir / f"arm_{arm_fs_name(arm)}" / "tasks" / tid / "prompt.txt"
+        if not pf.is_file():
+            errors.append(f"missing_prompt_file:{arm}")
+            continue
+        pb = pf.read_bytes()
+        if hashlib.sha256(pb).hexdigest() != sha_map.get(arm):
+            errors.append(f"prompt_sha256_mismatch:{arm}")
+        off = offsets_map.get(arm) or {}
+        p_end = int(off.get("prefix_end_byte", -1))
+        e_start = int(off.get("evidence_start_byte", -1))
+        e_end = int(off.get("evidence_end_byte", -1))
+        s_start = int(off.get("suffix_start_byte", -1))
+        tot = int(off.get("total_bytes", -1))
+        if not (0 <= p_end == e_start <= e_end == s_start <= tot == len(pb)):
+            errors.append(f"invalid_byte_offsets:{arm}")
+            continue
+        prefixes.add(pb[:p_end])
+        suffixes.add(pb[s_start:])
+        ev_slice = pb[e_start:e_end]
+        if ev_slice.startswith(b"\n"):
+            ev_slice = ev_slice[1:]
+        ev_bytes_by_arm[arm] = ev_slice
+        if off.get("base_json_span"):
+            js, je = int(off["base_json_span"][0]), int(off["base_json_span"][1])
+            try:
+                parsed = json.loads(pb[js:je].decode("utf-8"))
+                if not isinstance(parsed, dict) or "locations" not in parsed:
+                    errors.append(f"base_json_span_missing_locations:{arm}")
+            except Exception:
+                errors.append(f"base_json_span_invalid_json:{arm}")
+
+    if len(prefixes) != 1:
+        errors.append("shared_prefix_mismatch_across_five_arms")
+    if len(suffixes) != 1:
+        errors.append("shared_suffix_mismatch_across_five_arms")
+    if ev_bytes_by_arm.get("R", b"") != b"":
+        errors.append("R_arm_evidence_not_empty")
+    if "S" in ev_bytes_by_arm and "S+Repo" in ev_bytes_by_arm:
+        if not ev_bytes_by_arm["S+Repo"].startswith(ev_bytes_by_arm["S"]):
+            errors.append("S_Repo_prefix_mismatch_in_assembled_prompt")
+    if "S+Repo" in ev_bytes_by_arm and "S+Repo+CS" in ev_bytes_by_arm:
+        if not ev_bytes_by_arm["S+Repo+CS"].startswith(ev_bytes_by_arm["S+Repo"]):
+            errors.append("S_Repo_CS_prefix_mismatch_in_assembled_prompt")
+
+    if (
+        fact_refs_by_id is not None
+        and rendered_repo_facts is not None
+        and rendered_cs_questions is not None
+        and locations is not None
+        and "S+Repo+CS" in ev_bytes_by_arm
+    ):
+        vis = audit_visible_spans_from_utf8_bytes(
+            s_repo_cs_bytes=ev_bytes_by_arm["S+Repo+CS"],
+            displayed_candidate_ids=list(item.get("displayed_candidate_ids") or []),
+            locations=locations,
+            rendered_repo_facts=rendered_repo_facts,
+            rendered_cs_questions=rendered_cs_questions,
+            fact_refs_by_id=fact_refs_by_id,
+        )
+        if not vis["passed"]:
+            errors.extend(f"assembled_visible_span:{e}" for e in vis["error_messages"])
+
+    return {"ok": len(errors) == 0, "errors": errors}
+
+
+def prepare_five_arm_stage2_materials(
+    *,
+    stage1_model_root: Path,
+    prompt_manifest_jsonl: Path,
+    arms_text_jsonl: Path,
+    t9d_audit_json: Path,
+    output_dir: Path,
+    model_profile: str,
+    selection_mode: str,
+    task_ids: list[str] | None = None,
+    sanitized_c2_csv: Path | None = None,
+    fact_refs_jsonl: Path | None = None,
+    ranker: str = "B0",
+    k: int = 8,
+    seed: str = "v515-five-arm-order-20261218",
+) -> dict[str, Any]:
+    """Prepare versioned 5-arm (`v515-stage2-five-arm-plan-v1`) materials & `pilot-plan.json` (0 live calls).
+
+    Strictly separates `selection_mode == "fixed_common"` (requires explicit `task_ids`, ignores C2)
+    vs `selection_mode == "c2_policy"` (requires `sanitized_c2_csv` with exact `{model, task_id, triggered}`).
+    Fails closed on any missing, empty, duplicate, unsealed, wrong-partition, or hash-mismatched input.
+    """
+    import csv as _csv
+
+    if selection_mode not in ("fixed_common", "c2_policy"):
+        raise ValueError(f"Unsupported selection_mode: {selection_mode!r}")
+    spec = resolve_model_profile(model_profile)
+
+    # 1. Bind & verify T9d passed audit report + exact arms-text SHA-256
+    if not t9d_audit_json.is_file():
+        raise FileNotFoundError(f"Missing T9d delivery audit report: {t9d_audit_json}")
+    t9d_rep = read_json(t9d_audit_json)
+    if t9d_rep.get("passed") is not True or int(t9d_rep.get("failed_configs") or 0) != 0:
+        raise RuntimeError(f"T9d audit report did not pass: {t9d_audit_json}")
+    actual_arms_sha = sha256_file(arms_text_jsonl)
+    if str(t9d_rep.get("arms_text_sha256") or "") != actual_arms_sha:
+        raise RuntimeError(
+            f"arms-text.jsonl SHA-256 mismatch with T9d audit: expected {t9d_rep.get('arms_text_sha256')}, got {actual_arms_sha}"
+        )
+    t9d_audit_sha = sha256_file(t9d_audit_json)
+    manifest_sha = sha256_file(prompt_manifest_jsonl)
+
+    # 2. Resolve task list strictly by selection_mode (NEVER fallback to all sealed tasks!)
+    sanitized_c2_sha: str | None = None
+    if selection_mode == "c2_policy":
+        if sanitized_c2_csv is None:
+            raise ValueError("selection_mode='c2_policy' requires sanitized_c2_csv (no fallback allowed)")
+        selected_tids = load_sanitized_c2_task_ids(sanitized_gate_csv=sanitized_c2_csv, model_profile=spec.profile_name)
+        sanitized_c2_sha = sha256_file(sanitized_c2_csv)
+    else:
+        if not task_ids:
+            raise ValueError("selection_mode='fixed_common' requires a non-empty task_ids list")
+        if len(task_ids) != len(set(task_ids)):
+            raise ValueError("Duplicate task IDs detected in fixed_common task_ids")
+        selected_tids = list(task_ids)
+
+    # 3. Load sealed Stage-1 P0 & target metadata (training partitions ONLY)
+    seals_f = stage1_model_root / "native-train-seals.jsonl"
+    if not seals_f.is_file():
+        raise FileNotFoundError(f"Missing sealed P0 file: {seals_f}")
+    seals_by_tid: dict[str, dict[str, Any]] = {}
+    for ln in seals_f.read_text(encoding="utf-8").splitlines():
+        if ln.strip():
+            rec = json.loads(ln)
+            seals_by_tid[str(rec["task_id"])] = rec
+
+    target_meta_by_tid: dict[str, dict[str, Any]] = {}
+    dataset_by_tid: dict[str, str] = {}
+    for sub, dname in (("train157__A_stage1", "train_pos157"), ("train_neg40__A_stage1", "train_neg40")):
+        pf = stage1_model_root / sub / "plan.json"
+        if pf.is_file():
+            for tgt in read_json(pf).get("targets") or []:
+                tid_t = str(tgt["task_id"])
+                target_meta_by_tid[tid_t] = tgt
+                dataset_by_tid[tid_t] = dname
+
+    man_by_tid: dict[str, dict[str, Any]] = {}
+    for ln in prompt_manifest_jsonl.read_text(encoding="utf-8").splitlines():
+        if ln.strip():
+            r = json.loads(ln)
+            if str(r["model"]) == spec.profile_name and str(r["ranker"]) == ranker and int(r["k"]) == k:
+                man_by_tid[str(r["task_id"])] = r
+
+    arms_by_tid: dict[str, dict[str, str]] = {}
+    for ln in arms_text_jsonl.read_text(encoding="utf-8").splitlines():
+        if ln.strip():
+            r = json.loads(ln)
+            if str(r["model"]) == spec.profile_name and str(r["ranker"]) == ranker and int(r["k"]) == k:
+                arms_by_tid[str(r["task_id"])] = dict(r["arm_texts"])
+
+    refs_by_id: dict[str, dict[str, Any]] | None = None
+    if fact_refs_jsonl is not None and fact_refs_jsonl.is_file():
+        refs_by_id = {}
+        for ln in fact_refs_jsonl.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                rr = json.loads(ln)
+                refs_by_id[str(rr["ref_id"])] = rr
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    plan_items: list[dict[str, Any]] = []
+    hash_rows: list[dict[str, Any]] = []
+    total_unique_physical_runs = 0
+
+    for tid in selected_tids:
+        seal_rec = seals_by_tid.get(tid)
+        if not seal_rec or seal_rec.get("sealed") is not True:
+            raise RuntimeError(f"Unsealed or missing Stage-1 P0 for {spec.profile_name}/{tid}")
+        dset = dataset_by_tid.get(tid) or str(seal_rec.get("dataset") or "")
+        if dset not in ALLOWED_TRAIN_DATASETS:
+            raise RuntimeError(f"Illegal partition {dset!r} for {tid}; training partitions only ({sorted(ALLOWED_TRAIN_DATASETS)})")
+        if tid not in target_meta_by_tid:
+            raise KeyError(f"Missing Stage-1 target metadata for {tid}")
+        if tid not in man_by_tid or tid not in arms_by_tid:
+            raise KeyError(f"Missing frozen T9b.2 Q0 manifest/arms for ({spec.profile_name}, {tid}, {ranker}, k={k})")
+
+        tdir = Path(target_meta_by_tid[tid]["task_dir"])
+        tmd_path = tdir / "experiment-inputs/task.md"
+        if not tmd_path.is_file():
+            raise FileNotFoundError(f"Missing task.md for {tid}: {tmd_path}")
+        task_md = tmd_path.read_text(encoding="utf-8")
+        task_md_sha = sha256_file(tmd_path)
+        p0 = list(seal_rec.get("canonical_p0") or [])
+        p0_bytes = json.dumps(p0, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        p0_sha = hashlib.sha256(p0_bytes).hexdigest()
+
+        man = man_by_tid[tid]
+        atxts = arms_by_tid[tid]
+        sec_offs = man.get("section_offsets") or {}
+
+        order = list(FIVE_PAIRED_ARMS)
+        rng.shuffle(order)
+
+        prompt_sha_by_arm: dict[str, str] = {}
+        prompt_bytes_by_arm: dict[str, int] = {}
+        prompt_offsets_by_arm: dict[str, dict[str, Any]] = {}
+
+        for arm in FIVE_PAIRED_ARMS:
+            ptxt, poff = render_stage2_five_arm_prompt_with_offsets(
+                arm=arm,
+                task_markdown=task_md,
+                canonical_p0=p0,
+                evidence_block=atxts[arm],
+                section_offsets=sec_offs.get(arm),
+            )
+            p_file = output_dir / f"arm_{arm_fs_name(arm)}" / "tasks" / tid / "prompt.txt"
+            p_file.parent.mkdir(parents=True, exist_ok=True)
+            p_file.write_text(ptxt, encoding="utf-8")
+            prompt_sha_by_arm[arm] = poff["full_prompt_sha256"]
+            prompt_bytes_by_arm[arm] = int(poff["total_bytes"])
+            prompt_offsets_by_arm[arm] = poff
+            hash_rows.append({
+                "model_profile": spec.profile_name,
+                "task_id": tid,
+                "dataset": dset,
+                "arm": arm,
+                "prompt_bytes": int(poff["total_bytes"]),
+                "prompt_sha256": poff["full_prompt_sha256"],
+                "locations_sha256": str(man["locations_sha256"]),
+                "p0_sha256": p0_sha,
+            })
+
+        uniq_cnt = len(set(prompt_sha_by_arm.values()))
+        total_unique_physical_runs += uniq_cnt
+        item = {
+            "task_id": tid,
+            "dataset": dset,
+            "stage1_task_dir": str(tdir),
+            "base_sha": str(man.get("base_sha") or seal_rec.get("base_sha") or ""),
+            "task_md_sha256": task_md_sha,
+            "p0_sha256": p0_sha,
+            "canonical_p0": p0,
+            "displayed_candidate_ids": list(man.get("displayed_candidate_ids") or []),
+            "locations_sha256": str(man["locations_sha256"]),
+            "arm_execution_order": order,
+            "prompt_sha256_by_arm": prompt_sha_by_arm,
+            "prompt_bytes_by_arm": prompt_bytes_by_arm,
+            "prompt_offsets_by_arm": prompt_offsets_by_arm,
+            "unique_prompt_sha_count": uniq_cnt,
+        }
+
+        # Post-assembly full-prompt byte-offset & visible-span verification!
+        v_locs = None
+        if refs_by_id is not None and atxts.get("L"):
+            m_j = re.search(r"```json\n(.*?)\n```", atxts["L"], flags=re.DOTALL)
+            if m_j:
+                v_locs = json.loads(m_j.group(1)).get("locations")
+        vres = verify_assembled_five_arm_prompts(
+            item=item,
+            materials_dir=output_dir,
+            fact_refs_by_id=refs_by_id,
+            rendered_repo_facts=list(man.get("rendered_repo_facts") or []),
+            rendered_cs_questions=list(man.get("rendered_cs_questions") or []),
+            locations=v_locs,
+        )
+        if not vres["ok"]:
+            raise RuntimeError(f"Post-assembly five-arm prompt verification failed for {tid}: {vres['errors'][:5]}")
+
+        plan_items.append(item)
+
+    hashes_csv = output_dir / "canonical-prompt-hashes.csv"
+    with hashes_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = _csv.DictWriter(fh, fieldnames=list(hash_rows[0].keys()))
+        w.writeheader()
+        w.writerows(hash_rows)
+
+    pilot_ids_path = output_dir / "pilot-ids.json"
+    write_json(pilot_ids_path, selected_tids)
+
+    manifest = {
+        "schema": FIVE_ARM_PLAN_SCHEMA,
+        "evidence_mode": EVIDENCE_MODE_FIVE_ARM_Q0,
+        "created_at": now_utc(),
+        "live_model_calls_made": 0,
+        "model_profile": spec.profile_name,
+        "selection_mode": selection_mode,
+        "sanitized_c2_csv_sha256": sanitized_c2_sha,
+        "ranker": ranker,
+        "k": k,
+        "question_policy": "Q0",
+        "code_commit": _get_git_head_sha(),
+        "seed": seed,
+        "t9d_audit_path": str(t9d_audit_json),
+        "t9d_audit_sha256": t9d_audit_sha,
+        "arms_text_sha256": actual_arms_sha,
+        "prompt_manifest_sha256": manifest_sha,
+        "canonical_prompt_hashes_sha256": sha256_file(hashes_csv),
+        "stage2_budget": {
+            "rollout_limit_tokens": ROLLOUT_LIMIT_TOKENS_S2,
+            "reminder_tokens": list(REMINDER_TOKENS_S2),
+            "timeout_seconds": TIMEOUT_SECONDS_S2,
+        },
+        "tool_config": {
+            "codex_ephemeral": True,
+            "workspace_readonly": True,
+            "network_disabled": True,
+        },
+        "task_count": len(plan_items),
+        "arms": list(FIVE_PAIRED_ARMS),
+        "planned_logical_arm_runs": len(plan_items) * len(FIVE_PAIRED_ARMS),
+        "planned_unique_physical_runs": total_unique_physical_runs,
+        "items": plan_items,
+    }
+    write_json(output_dir / "pilot-plan.json", manifest)
     return manifest
 
 
