@@ -520,6 +520,7 @@ class RepoSourceIndex:
     all_tests: list[dict[str, Any]] = field(default_factory=list)
     tests_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     tests_by_called_leaf_lower: dict[str, list[str]] = field(default_factory=dict)
+    cache_hit: bool = False
 
     def resolve_fixture_for_test_file(self, test_rel_path: str, fixture_name: str) -> tuple[str, list[dict[str, Any]]]:
         """Resolve pytest fixture definition respecting conftest.py directory shadowing.
@@ -586,6 +587,24 @@ class RepoSourceIndex:
         return "unresolved", []
 
 
+def _build_tests_by_called_leaf_lower(
+    all_tests: list[dict[str, Any]],
+    test_files: dict[str, dict[str, Any]],
+) -> dict[str, list[str]]:
+    """Build deterministic lowercase callee-leaf -> sorted unique test IDs (direct + 1-hop same-file helpers)."""
+    by_leaf: dict[str, list[str]] = defaultdict(list)
+    for t in all_tests:
+        for lf in t["called_leaves"]:
+            by_leaf[lf.lower()].append(t["test_id"])
+        tf_helpers = (test_files.get(t["rel_path"]) or {}).get("helpers") or {}
+        for lf in t["called_leaves"]:
+            h_rec = tf_helpers.get(lf) or (tf_helpers.get(f"{t['class_name']}.{lf}") if t["class_name"] else None)
+            if h_rec:
+                for h_lf in h_rec.get("called_leaves") or []:
+                    by_leaf[h_lf.lower()].append(t["test_id"])
+    return {k: sorted(set(v)) for k, v in by_leaf.items()}
+
+
 def build_or_load_source_index(
     repo_root: Path,
     *,
@@ -639,11 +658,8 @@ def build_or_load_source_index(
                         all_tests=cached["all_tests"],
                     )
                     idx.tests_by_id = {t["test_id"]: t for t in idx.all_tests}
-                    by_leaf: dict[str, list[str]] = defaultdict(list)
-                    for t in idx.all_tests:
-                        for lf in t["called_leaves"]:
-                            by_leaf[lf.lower()].append(t["test_id"])
-                    idx.tests_by_called_leaf_lower = dict(by_leaf)
+                    idx.tests_by_called_leaf_lower = _build_tests_by_called_leaf_lower(idx.all_tests, idx.test_files)
+                    idx.cache_hit = True
                     return idx
             except Exception:
                 pass
@@ -706,18 +722,8 @@ def build_or_load_source_index(
         all_tests=all_tests,
     )
     idx.tests_by_id = {t["test_id"]: t for t in all_tests}
-    by_leaf = defaultdict(list)
-    for t in all_tests:
-        for lf in t["called_leaves"]:
-            by_leaf[lf.lower()].append(t["test_id"])
-        # Also credit 1-hop same-file helper calls to the test's reachable leaf index!
-        tf_helpers = (test_files.get(t["rel_path"]) or {}).get("helpers") or {}
-        for lf in t["called_leaves"]:
-            h_rec = tf_helpers.get(lf) or (tf_helpers.get(f"{t['class_name']}.{lf}") if t["class_name"] else None)
-            if h_rec:
-                for h_lf in h_rec.get("called_leaves") or []:
-                    by_leaf[h_lf.lower()].append(t["test_id"])
-    idx.tests_by_called_leaf_lower = {k: sorted(set(v)) for k, v in by_leaf.items()}
+    idx.tests_by_called_leaf_lower = _build_tests_by_called_leaf_lower(all_tests, test_files)
+    idx.cache_hit = False
 
     if disk_file is not None:
         payload = {

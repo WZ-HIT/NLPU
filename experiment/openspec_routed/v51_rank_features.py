@@ -85,6 +85,9 @@ def export_public_d_features(
             a1_audit_errors = 0
             a1_v_not_subset_k6 = 0
             long_ident_displayed = 0
+            cache_hit_tasks = 0
+            cache_miss_tasks = 0
+            d_manifest_tasks: dict[str, Any] = {}
 
             for tid in sorted(seals_by_tid.keys()):
                 seal = seals_by_tid[tid]
@@ -101,6 +104,10 @@ def export_public_d_features(
                 p0 = list(seal.get("canonical_p0") or [])
 
                 idx = build_or_load_source_index(ws, cache_dir=cache_dir, use_disk_cache=True)
+                if getattr(idx, "cache_hit", False):
+                    cache_hit_tasks += 1
+                else:
+                    cache_miss_tasks += 1
                 bundle = extract_task_evidence(task_id=tid, task_markdown=task_md, index=idx, canonical_p0=p0)
 
                 # Verify A1 P6.1 long-identifier fix on `render_location_pair`
@@ -132,15 +139,46 @@ def export_public_d_features(
                 total_feature_rows += len(f_rows)
                 total_ref_rows += len(r_rows)
 
+                d_order_payload = [
+                    [int(r["raw_deep_rank"]), r["test_id"], float(r["raw_score"])]
+                    for r in f_rows
+                ]
+                d_order_sha = hashlib.sha256(
+                    json.dumps(d_order_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                d_manifest_tasks[tid] = {
+                    "base_sha": tgt_meta.get("base_sha"),
+                    "task_md_sha256": sha256_file(s1_tdir / "experiment-inputs/task.md"),
+                    "tree_sha256": idx.tree_sha256,
+                    "p0_sha256": hashlib.sha256(
+                        json.dumps(p0, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest(),
+                    "cache_hit": bool(getattr(idx, "cache_hit", False)),
+                    "d_count": len(f_rows),
+                    "d_order_sha256": d_order_sha,
+                }
+
             per_model_stats[model] = {
                 "sealed_tasks": sealed_count,
                 "unsealed_tasks": unsealed_tids,
                 "d_candidates_exported": d_cand_total,
+                "cache_hit_tasks": cache_hit_tasks,
+                "cache_miss_tasks": cache_miss_tasks,
                 "a1_location_audit_errors": a1_audit_errors,
                 "a1_v_not_subset_k6_tasks": a1_v_not_subset_k6,
                 "a1_long_ident_over64_displayed": long_ident_displayed,
                 "seals_sha256": sha256_file(seals_f),
             }
+            write_json(
+                output_dir / f"d-manifest-{model}.json",
+                {
+                    "schema": "v515-d-manifest-v1",
+                    "model_profile": model,
+                    "analyzer_version": ANALYZER_VERSION,
+                    "feature_rule_version": FEATURE_RULE_VERSION,
+                    "tasks": d_manifest_tasks,
+                },
+            )
 
     summary = {
         "schema": "v515-public-features-export-v1",
