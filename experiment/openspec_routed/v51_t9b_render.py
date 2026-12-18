@@ -68,77 +68,224 @@ def _render_task_base_relations_worker(args_tuple: tuple[Any, ...]) -> tuple[str
     return model, tid, rels_by_k
 
 
-def _build_question_migration(
+def _build_question_migration_v3(
     *,
     previous_manifest_jsonl: Path,
     new_manifest_by_key: dict[tuple[str, str, str, int], dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Compare v1 rendered questions in `previous_manifest_jsonl` against v2 rendered questions."""
+    """Bidirectional 1-to-1 question migration between `previous_manifest_jsonl` and new manifest.
+
+    Guarantees exact accounting invariants:
+      - `old_total == matched + removed`
+      - `new_total == matched + added`
+    Separately flags: `reordered`, `clause_changed`, `f_labels_changed`, `refs_changed`,
+    `body_changed`, `fact_bytes_changed`.
+    """
     rows: list[dict[str, Any]] = []
     counts: dict[str, int] = defaultdict(int)
+    old_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     for ln in previous_manifest_jsonl.read_text(encoding="utf-8").splitlines():
-        if not ln.strip():
-            continue
-        old_m = json.loads(ln)
-        key = (str(old_m["model"]), str(old_m["task_id"]), str(old_m["ranker"]), int(old_m["k"]))
+        if ln.strip():
+            m = json.loads(ln)
+            old_by_key[(str(m["model"]), str(m["task_id"]), str(m["ranker"]), int(m["k"]))] = m
+
+    def _fact_bytes(man: dict[str, Any], f_labels: list[str]) -> bytes:
+        f_map = {str(e["f_label"]): str(e.get("rendered_line") or "") for e in (man.get("rendered_repo_facts") or [])}
+        return "\n".join(f_map.get(fl, "") for fl in f_labels).encode("utf-8")
+
+    all_keys = sorted(set(old_by_key.keys()) | set(new_manifest_by_key.keys()))
+    for key in all_keys:
+        old_m = old_by_key.get(key) or {}
         new_m = new_manifest_by_key.get(key) or {}
+        old_qs = list(old_m.get("rendered_cs_questions") or [])
         new_qs = list(new_m.get("rendered_cs_questions") or [])
-        new_by_cands: dict[tuple[int, ...], list[dict[str, Any]]] = defaultdict(list)
-        for nq in new_qs:
-            new_by_cands[tuple(int(x) for x in nq["candidate_indices"])].append(nq)
+        counts["old_total"] += len(old_qs)
+        counts["new_total"] += len(new_qs)
 
-        for oq in old_m.get("rendered_cs_questions") or []:
+        used_new: set[int] = set()
+        matched_pairs: list[tuple[int, int]] = []
+        used_old: set[int] = set()
+
+        # Pass 1: exact (candidate_indices, clause_id) 1-to-1 match
+        for oi, oq in enumerate(old_qs):
             oc = tuple(int(x) for x in oq["candidate_indices"])
-            old_clause = str(oq["clause_id"])
-            old_flabels = list(oq.get("f_labels") or [])
-            cands_m = new_by_cands.get(oc) or []
-            matched = None
-            for cand_q in cands_m:
-                if cand_q["clause_id"] == old_clause:
-                    matched = cand_q
+            ocl = str(oq["clause_id"])
+            for ni, nq in enumerate(new_qs):
+                if ni in used_new:
+                    continue
+                nc = tuple(int(x) for x in nq["candidate_indices"])
+                if nc == oc and str(nq["clause_id"]) == ocl:
+                    used_old.add(oi)
+                    used_new.add(ni)
+                    matched_pairs.append((oi, ni))
                     break
-            if matched is None and old_clause == "CLAUSE_CHECK_MULTI_CASE_COVERAGE":
-                for cand_q in cands_m:
-                    if cand_q["clause_id"] in ("CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE", "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE"):
-                        matched = cand_q
-                        break
 
-            if matched is None:
-                action = "dropped"
-                new_clause = ""
-                new_flabels: list[str] = []
-                reason = "dynamic_or_unsupported_type_or_cropped_f_line"
-            elif matched["clause_id"] != old_clause:
-                action = "rewritten_clause"
-                new_clause = str(matched["clause_id"])
-                new_flabels = list(matched.get("f_labels") or [])
-                reason = f"split_clause_by_evidence_type:{old_clause}->{new_clause}"
-            elif list(matched.get("f_labels") or []) != old_flabels:
-                action = "relinked_f"
-                new_clause = str(matched["clause_id"])
-                new_flabels = list(matched.get("f_labels") or [])
-                reason = f"f_labels_fixed:{old_flabels}->{new_flabels}"
-            else:
-                action = "kept"
-                new_clause = str(matched["clause_id"])
-                new_flabels = list(matched.get("f_labels") or [])
-                reason = "verified_and_unchanged"
+        # Pass 2: same candidate_indices + compatible clause rewrite 1-to-1 match
+        for oi, oq in enumerate(old_qs):
+            if oi in used_old:
+                continue
+            oc = tuple(int(x) for x in oq["candidate_indices"])
+            ocl = str(oq["clause_id"])
+            for ni, nq in enumerate(new_qs):
+                if ni in used_new:
+                    continue
+                nc = tuple(int(x) for x in nq["candidate_indices"])
+                ncl = str(nq["clause_id"])
+                compat = (
+                    ocl == "CLAUSE_CHECK_MULTI_CASE_COVERAGE"
+                    and ncl in ("CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE", "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE")
+                )
+                if nc == oc and compat:
+                    used_old.add(oi)
+                    used_new.add(ni)
+                    matched_pairs.append((oi, ni))
+                    break
 
-            counts[action] += 1
+        for oi, ni in matched_pairs:
+            oq, nq = old_qs[oi], new_qs[ni]
+            old_fls = list(oq.get("f_labels") or [])
+            new_fls = list(nq.get("f_labels") or [])
+            old_refs = list(oq.get("necessary_ref_ids") or oq.get("ref_ids") or [])
+            new_refs = list(nq.get("necessary_ref_ids") or nq.get("ref_ids") or [])
+            reordered = str(oq.get("q_label") or "") != str(nq.get("q_label") or "")
+            clause_changed = str(oq["clause_id"]) != str(nq["clause_id"])
+            f_labels_changed = old_fls != new_fls
+            refs_changed = old_refs != new_refs
+            body_changed = str(oq.get("body") or "") != str(nq.get("body") or "")
+            fact_bytes_changed = _fact_bytes(old_m, old_fls) != _fact_bytes(new_m, new_fls)
+
+            counts["matched"] += 1
+            counts["reordered"] += int(reordered)
+            counts["clause_changed"] += int(clause_changed)
+            counts["f_labels_changed"] += int(f_labels_changed)
+            counts["refs_changed"] += int(refs_changed)
+            counts["body_changed"] += int(body_changed)
+            counts["fact_bytes_changed"] += int(fact_bytes_changed)
+
             rows.append({
                 "model": key[0],
                 "task_id": key[1],
                 "ranker": key[2],
                 "k": key[3],
-                "candidate_indices": ",".join(str(x) for x in oc),
-                "old_clause_id": old_clause,
-                "new_clause_id": new_clause,
-                "old_f_labels": ",".join(old_flabels),
-                "new_f_labels": ",".join(new_flabels),
-                "migration_action": action,
-                "reason": reason,
+                "status": "matched",
+                "old_q_label": str(oq.get("q_label") or ""),
+                "new_q_label": str(nq.get("q_label") or ""),
+                "candidate_indices": ",".join(str(x) for x in oq["candidate_indices"]),
+                "old_clause_id": str(oq["clause_id"]),
+                "new_clause_id": str(nq["clause_id"]),
+                "old_f_labels": ",".join(old_fls),
+                "new_f_labels": ",".join(new_fls),
+                "reordered": reordered,
+                "clause_changed": clause_changed,
+                "f_labels_changed": f_labels_changed,
+                "refs_changed": refs_changed,
+                "body_changed": body_changed,
+                "fact_bytes_changed": fact_bytes_changed,
             })
+
+        for oi, oq in enumerate(old_qs):
+            if oi in used_old:
+                continue
+            counts["removed"] += 1
+            rows.append({
+                "model": key[0],
+                "task_id": key[1],
+                "ranker": key[2],
+                "k": key[3],
+                "status": "removed",
+                "old_q_label": str(oq.get("q_label") or ""),
+                "new_q_label": "",
+                "candidate_indices": ",".join(str(x) for x in oq["candidate_indices"]),
+                "old_clause_id": str(oq["clause_id"]),
+                "new_clause_id": "",
+                "old_f_labels": ",".join(oq.get("f_labels") or []),
+                "new_f_labels": "",
+                "reordered": False,
+                "clause_changed": False,
+                "f_labels_changed": False,
+                "refs_changed": False,
+                "body_changed": False,
+                "fact_bytes_changed": False,
+            })
+
+        for ni, nq in enumerate(new_qs):
+            if ni in used_new:
+                continue
+            counts["added"] += 1
+            rows.append({
+                "model": key[0],
+                "task_id": key[1],
+                "ranker": key[2],
+                "k": key[3],
+                "status": "added",
+                "old_q_label": "",
+                "new_q_label": str(nq.get("q_label") or ""),
+                "candidate_indices": ",".join(str(x) for x in nq["candidate_indices"]),
+                "old_clause_id": "",
+                "new_clause_id": str(nq["clause_id"]),
+                "old_f_labels": "",
+                "new_f_labels": ",".join(nq.get("f_labels") or []),
+                "reordered": False,
+                "clause_changed": False,
+                "f_labels_changed": False,
+                "refs_changed": False,
+                "body_changed": False,
+                "fact_bytes_changed": False,
+            })
+
+    assert counts["old_total"] == counts["matched"] + counts["removed"], "old_total != matched + removed"
+    assert counts["new_total"] == counts["matched"] + counts["added"], "new_total != matched + added"
     return rows, dict(counts)
+
+
+def _resolve_previous_span_review(
+    *,
+    previous_span_review_csv: Path,
+    migration_rows: list[dict[str, Any]],
+    span_audit_by_mtkq: dict[tuple[str, str, int, str], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Mark every row of `v515-t9b1-span-review.csv` as `fixed`, `rewritten`, or `omitted`."""
+    mig_by_old_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+    for mr in migration_rows:
+        if mr["status"] in ("matched", "removed") and mr["old_q_label"]:
+            mig_by_old_key[(str(mr["model"]), str(mr["task_id"]), int(mr["k"]), str(mr["old_q_label"]))] = mr
+
+    out_rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = defaultdict(int)
+    with previous_span_review_csv.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            m, tid, kv, oql = row["model"], row["task_id"], int(row["k"]), row["q_label"]
+            mr = mig_by_old_key.get((m, tid, kv, oql))
+            if mr is None or mr["status"] == "removed":
+                resolution = "omitted"
+                new_ql = ""
+                new_fls = ""
+                new_passed = True
+            else:
+                new_ql = str(mr["new_q_label"])
+                new_fls = str(mr["new_f_labels"])
+                aud = span_audit_by_mtkq.get((m, tid, kv, new_ql)) or {}
+                new_passed = bool(aud.get("passed", False))
+                if not new_passed:
+                    resolution = "still_failing"
+                elif mr["clause_changed"] or mr["body_changed"]:
+                    resolution = "rewritten"
+                else:
+                    resolution = "fixed"
+            counts[resolution] += 1
+            out_rows.append({
+                "model": m,
+                "task_id": tid,
+                "k": kv,
+                "old_q_label": oql,
+                "old_clause_id": row["clause_id"],
+                "old_f_labels": row["f_labels"],
+                "new_q_label": new_ql,
+                "new_f_labels": new_fls,
+                "resolution": resolution,
+                "new_visible_span_audit_passed": new_passed,
+            })
+    return out_rows, dict(counts)
 
 
 def run_t9b_five_arm_render(
@@ -152,6 +299,7 @@ def run_t9b_five_arm_render(
     public_output_dir: Path,
     source_index_cache_dir: Path | None = None,
     previous_manifest_jsonl: Path | None = None,
+    previous_span_review_csv: Path | None = None,
     host_output_dir: Path | None = None,
     train_labels_path: Path | None = None,
     t7c_oof_csv: Path | None = None,
@@ -251,9 +399,15 @@ def run_t9b_five_arm_render(
     manifest_path = public_output_dir / "prompt-manifest.jsonl"
     arms_text_path = public_output_dir / "arms-text.jsonl"
     diff_rows: list[dict[str, Any]] = []
+    span_audit_rows: list[dict[str, Any]] = []
+    span_audit_by_mtkq: dict[tuple[str, str, int, str], dict[str, Any]] = {}
     rendered_by_mk: dict[tuple[str, int], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any]]] = defaultdict(list)
     new_manifest_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     total_audit_errors = 0
+    total_missing_necessary_span_errors = 0
+    total_wrong_side_pairing_errors = 0
+    total_oob_candidate_errors = 0
+    total_cross_file_path_missing_errors = 0
     stats_by_mk: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
     with manifest_path.open("w", encoding="utf-8") as fm, arms_text_path.open("w", encoding="utf-8") as ft:
@@ -280,6 +434,15 @@ def run_t9b_five_arm_render(
             if res.locations_sha256 != sel["locations_sha256"]:
                 res.audit_errors.append("locations_sha256_mismatch_with_t6b")
             total_audit_errors += len(res.audit_errors)
+            vis_a = res.visible_span_audit or {}
+            total_missing_necessary_span_errors += int(vis_a.get("missing_necessary_span_errors") or 0)
+            total_wrong_side_pairing_errors += int(vis_a.get("wrong_side_pairing_errors") or 0)
+            total_oob_candidate_errors += int(vis_a.get("oob_candidate_errors") or 0)
+            total_cross_file_path_missing_errors += int(vis_a.get("cross_file_path_missing_errors") or 0)
+            for pqa in vis_a.get("per_question_audit") or []:
+                srow = {"model": m, "task_id": tid, "ranker": ranker, "k": kv, **pqa}
+                span_audit_rows.append(srow)
+                span_audit_by_mtkq[(m, tid, kv, str(pqa["q_label"]))] = srow
 
             man_rec = {
                 "renderer_version": CONSTRAINT_RENDERER_VERSION,
@@ -304,6 +467,7 @@ def run_t9b_five_arm_render(
                 "available_cs_questions_count": res.available_cs_questions_count,
                 "omitted_repo_facts_count": res.omitted_repo_facts_count,
                 "omitted_cs_questions_count": res.omitted_cs_questions_count,
+                "omitted_question_reasons": res.omitted_question_reasons,
                 "repo_fallback_reason": res.repo_fallback_reason,
                 "cs_fallback_reason": res.cs_fallback_reason,
                 "audit_errors": res.audit_errors,
@@ -360,20 +524,42 @@ def run_t9b_five_arm_render(
             w.writeheader()
             w.writerows(diff_rows)
 
+    span_audit_csv = public_output_dir / "span-audit.csv"
+    if span_audit_rows:
+        with span_audit_csv.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(span_audit_rows[0].keys()))
+            w.writeheader()
+            w.writerows(span_audit_rows)
+
     q_mig_counts: dict[str, int] = {}
+    mig_rows: list[dict[str, Any]] = []
+    old_span_res_counts: dict[str, int] = {}
     if previous_manifest_jsonl is not None and previous_manifest_jsonl.is_file():
-        mig_rows, q_mig_counts = _build_question_migration(
+        mig_rows, q_mig_counts = _build_question_migration_v3(
             previous_manifest_jsonl=previous_manifest_jsonl,
             new_manifest_by_key=new_manifest_by_key,
         )
-        mig_csv = public_output_dir / "question-migration.csv"
+        mig_csv = public_output_dir / "question-migration-v3.csv"
         if mig_rows:
             with mig_csv.open("w", encoding="utf-8", newline="") as fh:
                 w = csv.DictWriter(fh, fieldnames=list(mig_rows[0].keys()))
                 w.writeheader()
                 w.writerows(mig_rows)
 
-    # T9b.1 strict ref-subset & type-consistency verification across ALL rendered questions
+        if previous_span_review_csv is not None and previous_span_review_csv.is_file():
+            res_rows, old_span_res_counts = _resolve_previous_span_review(
+                previous_span_review_csv=previous_span_review_csv,
+                migration_rows=mig_rows,
+                span_audit_by_mtkq=span_audit_by_mtkq,
+            )
+            res_csv = public_output_dir / "old-span-review-resolution.csv"
+            if res_rows:
+                with res_csv.open("w", encoding="utf-8", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(res_rows[0].keys()))
+                    w.writeheader()
+                    w.writerows(res_rows)
+
+    # Strict ref-subset & type-consistency verification across ALL rendered questions
     q_ref_outside_f_errors = 0
     q_wrong_type_errors = 0
     for man_rec in new_manifest_by_key.values():
@@ -386,25 +572,41 @@ def run_t9b_five_arm_render(
                 if fe is None or (req_tpls and fe["template_id"] not in req_tpls):
                     q_wrong_type_errors += 1
                 else:
-                    f_refs_union.update(fe.get("ref_ids") or [])
-            if not set(q.get("ref_ids") or []).issubset(f_refs_union):
+                    f_refs_union.update(fe.get("displayed_ref_ids") or fe.get("ref_ids") or [])
+            if not set(q.get("necessary_ref_ids") or q.get("ref_ids") or []).issubset(f_refs_union):
                 q_ref_outside_f_errors += 1
 
     pub_summary = {
-        "schema": "v515-t9b-render-summary-v2",
+        "schema": "v515-t9b-render-summary-v3",
         "renderer_version": CONSTRAINT_RENDERER_VERSION,
         "rendered_at": now_utc(),
         "live_model_calls_made": 0,
         "prompt_manifest_sha256": sha256_file(manifest_path),
         "arms_text_sha256": sha256_file(arms_text_path),
         "prompt_diff_sha256": sha256_file(diff_csv),
+        "span_audit_sha256": sha256_file(span_audit_csv) if span_audit_csv.is_file() else "",
         "total_rendered_configs": len(diff_rows),
+        "total_rendered_questions": len(span_audit_rows),
         "total_audit_errors": total_audit_errors,
         "q_ref_outside_f_errors": q_ref_outside_f_errors,
         "q_wrong_type_errors": q_wrong_type_errors,
+        "visible_missing_necessary_span_errors": total_missing_necessary_span_errors,
+        "visible_wrong_side_pairing_errors": total_wrong_side_pairing_errors,
+        "visible_oob_candidate_errors": total_oob_candidate_errors,
+        "visible_cross_file_path_missing_errors": total_cross_file_path_missing_errors,
         "question_migration_counts": q_mig_counts,
+        "old_span_review_resolution_counts": old_span_res_counts,
         "stats_by_config": {k: dict(v) for k, v in sorted(stats_by_mk.items())},
-        "passed": total_audit_errors == 0 and q_ref_outside_f_errors == 0 and q_wrong_type_errors == 0 and len(diff_rows) > 0,
+        "passed": (
+            total_audit_errors == 0
+            and q_ref_outside_f_errors == 0
+            and q_wrong_type_errors == 0
+            and total_missing_necessary_span_errors == 0
+            and total_wrong_side_pairing_errors == 0
+            and total_oob_candidate_errors == 0
+            and total_cross_file_path_missing_errors == 0
+            and len(diff_rows) > 0
+        ),
     }
     write_json(public_output_dir / "t9b-render-summary.json", pub_summary)
 
@@ -420,9 +622,20 @@ def run_t9b_five_arm_render(
                     if row["group"] == "C2" and int(row["k"]) == 8 and row["budget"] == "b40":
                         c2_trig_by_mt[(row["model"], row["task_id"])] = (row["triggered"] == "True")
 
+        old_qs_by_mtk: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        if previous_manifest_jsonl is not None and previous_manifest_jsonl.is_file():
+            for ln in previous_manifest_jsonl.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    om = json.loads(ln)
+                    old_qs_by_mtk[(str(om["model"]), str(om["task_id"]), int(om["k"]))] = list(om.get("rendered_cs_questions") or [])
+
+        stage_list = ["pre_pack_all", "post_render_all", "post_render_c2_gated"]
+        if old_qs_by_mtk:
+            stage_list = ["before_fix_post_render_all", "before_fix_post_render_c2_gated", *stage_list]
+
         for (m, kv), items in sorted(rendered_by_mk.items()):
-            for stage_name in ("pre_pack_all", "post_render_all", "post_render_c2_gated"):
-                if stage_name == "post_render_c2_gated" and kv != 8:
+            for stage_name in stage_list:
+                if stage_name in ("post_render_c2_gated", "before_fix_post_render_c2_gated") and kv != 8:
                     continue
                 fn_c = fp_c = tp_c = distr_c = 0
                 fn_prs: set[str] = set()
@@ -431,7 +644,7 @@ def run_t9b_five_arm_render(
                 for sel, cmp_b, heur_b, res in items:
                     tid = str(sel["task_id"])
                     sname = splits_by_m[m].get(tid, "")
-                    if stage_name == "post_render_c2_gated" and not c2_trig_by_mt.get((m, tid), False):
+                    if stage_name in ("post_render_c2_gated", "before_fix_post_render_c2_gated") and not c2_trig_by_mt.get((m, tid), False):
                         continue
                     disp_ids = list(sel["displayed_candidate_ids"])
                     idx_to_id = {i: cid for i, cid in enumerate(disp_ids, start=1)}
@@ -440,6 +653,10 @@ def run_t9b_five_arm_render(
                     if stage_name == "pre_pack_all":
                         q_cands = {idx_to_id[c] for d in (heur_b.get("directives") or []) for c in d["candidate_indices"] if c in idx_to_id}
                         has_delta = len(heur_b.get("directives") or []) > 0
+                    elif stage_name.startswith("before_fix_"):
+                        oqs = old_qs_by_mtk.get((m, tid, kv)) or []
+                        q_cands = {idx_to_id[c] for q in oqs for c in q["candidate_indices"] if c in idx_to_id}
+                        has_delta = len(oqs) > 0
                     else:
                         q_cands = {idx_to_id[c] for q in res.rendered_cs_questions for c in q["candidate_indices"] if c in idx_to_id}
                         has_delta = len(res.rendered_cs_questions) > 0
@@ -509,6 +726,7 @@ def _main() -> int:
     parser.add_argument("--public-output-dir", type=Path, required=True)
     parser.add_argument("--source-index-cache", type=Path, default=None)
     parser.add_argument("--previous-manifest", type=Path, default=None)
+    parser.add_argument("--previous-span-review-csv", type=Path, default=None)
     parser.add_argument("--host-output-dir", type=Path, default=None)
     parser.add_argument("--train-labels", type=Path, default=None)
     parser.add_argument("--t7c-oof-csv", type=Path, default=None)
@@ -526,6 +744,7 @@ def _main() -> int:
         public_output_dir=args.public_output_dir,
         source_index_cache_dir=args.source_index_cache,
         previous_manifest_jsonl=args.previous_manifest,
+        previous_span_review_csv=args.previous_span_review_csv,
         host_output_dir=args.host_output_dir,
         train_labels_path=args.train_labels,
         t7c_oof_csv=args.t7c_oof_csv,

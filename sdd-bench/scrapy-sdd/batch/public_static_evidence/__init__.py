@@ -46,6 +46,7 @@ from .eligibility_evidence import (
     extract_task_eligibility_evidence,
 )
 from .constraint_renderer import (
+    ALLOWED_F_TEMPLATES,
     CONSTRAINT_RENDERER_VERSION,
     DEFAULT_BASE_S_MAX_BYTES,
     DEFAULT_MAX_QUESTIONS,
@@ -54,6 +55,7 @@ from .constraint_renderer import (
     FIVE_ARMS,
     FROZEN_QUESTION_TEXT_BY_CLAUSE,
     FiveArmRenderResult,
+    audit_visible_spans_from_utf8_bytes,
     render_five_arm_evidence_blocks,
 )
 
@@ -64,6 +66,7 @@ __all__ = [
     "FEATURE_RULE_VERSION",
     "COMPARISON_RULE_VERSION",
     "ALLOWED_COMPARISON_KINDS",
+    "ALLOWED_F_TEMPLATES",
     "HEURISTICS_RULE_VERSION",
     "FROZEN_HEURISTIC_TEMPLATES",
     "ELIGIBILITY_EVIDENCE_VERSION",
@@ -96,5 +99,6 @@ __all__ = [
     "build_testing_heuristics",
     "validate_comparison_and_heuristics",
     "extract_task_eligibility_evidence",
+    "audit_visible_spans_from_utf8_bytes",
     "render_five_arm_evidence_blocks",
 ]
