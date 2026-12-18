@@ -68,6 +68,79 @@ def _render_task_base_relations_worker(args_tuple: tuple[Any, ...]) -> tuple[str
     return model, tid, rels_by_k
 
 
+def _build_question_migration(
+    *,
+    previous_manifest_jsonl: Path,
+    new_manifest_by_key: dict[tuple[str, str, str, int], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Compare v1 rendered questions in `previous_manifest_jsonl` against v2 rendered questions."""
+    rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = defaultdict(int)
+    for ln in previous_manifest_jsonl.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        old_m = json.loads(ln)
+        key = (str(old_m["model"]), str(old_m["task_id"]), str(old_m["ranker"]), int(old_m["k"]))
+        new_m = new_manifest_by_key.get(key) or {}
+        new_qs = list(new_m.get("rendered_cs_questions") or [])
+        new_by_cands: dict[tuple[int, ...], list[dict[str, Any]]] = defaultdict(list)
+        for nq in new_qs:
+            new_by_cands[tuple(int(x) for x in nq["candidate_indices"])].append(nq)
+
+        for oq in old_m.get("rendered_cs_questions") or []:
+            oc = tuple(int(x) for x in oq["candidate_indices"])
+            old_clause = str(oq["clause_id"])
+            old_flabels = list(oq.get("f_labels") or [])
+            cands_m = new_by_cands.get(oc) or []
+            matched = None
+            for cand_q in cands_m:
+                if cand_q["clause_id"] == old_clause:
+                    matched = cand_q
+                    break
+            if matched is None and old_clause == "CLAUSE_CHECK_MULTI_CASE_COVERAGE":
+                for cand_q in cands_m:
+                    if cand_q["clause_id"] in ("CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE", "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE"):
+                        matched = cand_q
+                        break
+
+            if matched is None:
+                action = "dropped"
+                new_clause = ""
+                new_flabels: list[str] = []
+                reason = "dynamic_or_unsupported_type_or_cropped_f_line"
+            elif matched["clause_id"] != old_clause:
+                action = "rewritten_clause"
+                new_clause = str(matched["clause_id"])
+                new_flabels = list(matched.get("f_labels") or [])
+                reason = f"split_clause_by_evidence_type:{old_clause}->{new_clause}"
+            elif list(matched.get("f_labels") or []) != old_flabels:
+                action = "relinked_f"
+                new_clause = str(matched["clause_id"])
+                new_flabels = list(matched.get("f_labels") or [])
+                reason = f"f_labels_fixed:{old_flabels}->{new_flabels}"
+            else:
+                action = "kept"
+                new_clause = str(matched["clause_id"])
+                new_flabels = list(matched.get("f_labels") or [])
+                reason = "verified_and_unchanged"
+
+            counts[action] += 1
+            rows.append({
+                "model": key[0],
+                "task_id": key[1],
+                "ranker": key[2],
+                "k": key[3],
+                "candidate_indices": ",".join(str(x) for x in oc),
+                "old_clause_id": old_clause,
+                "new_clause_id": new_clause,
+                "old_f_labels": ",".join(old_flabels),
+                "new_f_labels": ",".join(new_flabels),
+                "migration_action": action,
+                "reason": reason,
+            })
+    return rows, dict(counts)
+
+
 def run_t9b_five_arm_render(
     *,
     selected_candidates_jsonl: Path,
@@ -78,6 +151,7 @@ def run_t9b_five_arm_render(
     models: list[str],
     public_output_dir: Path,
     source_index_cache_dir: Path | None = None,
+    previous_manifest_jsonl: Path | None = None,
     host_output_dir: Path | None = None,
     train_labels_path: Path | None = None,
     t7c_oof_csv: Path | None = None,
@@ -178,6 +252,7 @@ def run_t9b_five_arm_render(
     arms_text_path = public_output_dir / "arms-text.jsonl"
     diff_rows: list[dict[str, Any]] = []
     rendered_by_mk: dict[tuple[str, int], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any]]] = defaultdict(list)
+    new_manifest_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     total_audit_errors = 0
     stats_by_mk: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
@@ -234,6 +309,7 @@ def run_t9b_five_arm_render(
                 "audit_errors": res.audit_errors,
             }
             fm.write(json.dumps(man_rec, ensure_ascii=False) + "\n")
+            new_manifest_by_key[(m, tid, ranker, kv)] = man_rec
             ft.write(json.dumps({
                 "model": m,
                 "task_id": tid,
@@ -284,8 +360,38 @@ def run_t9b_five_arm_render(
             w.writeheader()
             w.writerows(diff_rows)
 
+    q_mig_counts: dict[str, int] = {}
+    if previous_manifest_jsonl is not None and previous_manifest_jsonl.is_file():
+        mig_rows, q_mig_counts = _build_question_migration(
+            previous_manifest_jsonl=previous_manifest_jsonl,
+            new_manifest_by_key=new_manifest_by_key,
+        )
+        mig_csv = public_output_dir / "question-migration.csv"
+        if mig_rows:
+            with mig_csv.open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(mig_rows[0].keys()))
+                w.writeheader()
+                w.writerows(mig_rows)
+
+    # T9b.1 strict ref-subset & type-consistency verification across ALL rendered questions
+    q_ref_outside_f_errors = 0
+    q_wrong_type_errors = 0
+    for man_rec in new_manifest_by_key.values():
+        f_by_label = {e["f_label"]: e for e in man_rec["rendered_repo_facts"]}
+        for q in man_rec["rendered_cs_questions"]:
+            req_tpls = set(q.get("required_fact_templates") or ())
+            f_refs_union: set[str] = set()
+            for fl in q.get("f_labels") or []:
+                fe = f_by_label.get(fl)
+                if fe is None or (req_tpls and fe["template_id"] not in req_tpls):
+                    q_wrong_type_errors += 1
+                else:
+                    f_refs_union.update(fe.get("ref_ids") or [])
+            if not set(q.get("ref_ids") or []).issubset(f_refs_union):
+                q_ref_outside_f_errors += 1
+
     pub_summary = {
-        "schema": "v515-t9b-render-summary-v1",
+        "schema": "v515-t9b-render-summary-v2",
         "renderer_version": CONSTRAINT_RENDERER_VERSION,
         "rendered_at": now_utc(),
         "live_model_calls_made": 0,
@@ -294,8 +400,11 @@ def run_t9b_five_arm_render(
         "prompt_diff_sha256": sha256_file(diff_csv),
         "total_rendered_configs": len(diff_rows),
         "total_audit_errors": total_audit_errors,
+        "q_ref_outside_f_errors": q_ref_outside_f_errors,
+        "q_wrong_type_errors": q_wrong_type_errors,
+        "question_migration_counts": q_mig_counts,
         "stats_by_config": {k: dict(v) for k, v in sorted(stats_by_mk.items())},
-        "passed": total_audit_errors == 0 and len(diff_rows) > 0,
+        "passed": total_audit_errors == 0 and q_ref_outside_f_errors == 0 and q_wrong_type_errors == 0 and len(diff_rows) > 0,
     }
     write_json(public_output_dir / "t9b-render-summary.json", pub_summary)
 
@@ -399,6 +508,7 @@ def _main() -> int:
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--public-output-dir", type=Path, required=True)
     parser.add_argument("--source-index-cache", type=Path, default=None)
+    parser.add_argument("--previous-manifest", type=Path, default=None)
     parser.add_argument("--host-output-dir", type=Path, default=None)
     parser.add_argument("--train-labels", type=Path, default=None)
     parser.add_argument("--t7c-oof-csv", type=Path, default=None)
@@ -415,6 +525,7 @@ def _main() -> int:
         models=args.models,
         public_output_dir=args.public_output_dir,
         source_index_cache_dir=args.source_index_cache,
+        previous_manifest_jsonl=args.previous_manifest,
         host_output_dir=args.host_output_dir,
         train_labels_path=args.train_labels,
         t7c_oof_csv=args.t7c_oof_csv,

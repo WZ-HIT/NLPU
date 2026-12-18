@@ -97,6 +97,98 @@ class TestV51ConstraintRenderer(unittest.TestCase):
             # Zero legacy "single-case" fabrication
             self.assertNotIn("single-case", res.arm_texts["S+Repo+CS"].lower())
 
+    def test_t9b1_counterexamples_helper_vs_dynamic_param_cropped_f_explicit_list_and_incomplete_helper(self) -> None:
+        """T9b.1 Counterexamples 1–5:
+        1) Same source_fact_id with dynamic parametrize F1 + shared helper F2 -> helper question links to F2, NOT F1!
+        2) Budget crops F2 (helper) -> helper question MUST be omitted (never relinked to F1!).
+        3) Helper missing callsite (definition only) -> question omitted!
+        4) Dynamic loop -> NEVER receives 'table' wording!
+        5) Explicit list -> receives 'explicit input list' wording, NEVER 'expected-output' or 'table'!
+        """
+        src = (
+            "import pytest\n\n"
+            "def _check(v):\n"
+            "    assert v == 1\n\n"
+            "@pytest.mark.parametrize('x', get_dynamic_cases())\n"
+            "def test_dyn_and_helper(x):\n"
+            "    _check(x)\n\n"
+            "def test_explicit_list():\n"
+            "    cases = [1, 2, 3]\n"
+            "    for c in cases:\n"
+            "        assert c > 0\n\n"
+            "def test_dynamic_loop():\n"
+            "    for c in build_items():\n"
+            "        assert c > 0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "tests").mkdir()
+            (ws / "tests/test_ce.py").write_text(src, encoding="utf-8")
+            cands = [
+                "tests/test_ce.py::test_dyn_and_helper",
+                "tests/test_ce.py::test_explicit_list",
+                "tests/test_ce.py::test_dynamic_loop",
+            ]
+            f_rows, r_rows = extract_task_structural_facts(
+                workspace_dir=ws, model_profile="deepseek-flash", task_id="org__repo__pr9", base_sha="sha9", candidate_test_ids=cands
+            )
+            facts_by_tid = {r["test_id"]: r for r in f_rows}
+            refs_by_id = {r["ref_id"]: r for r in r_rows}
+            cmp_b = build_task_candidate_comparisons(
+                model="deepseek-flash", task_id="org__repo__pr9", base_sha="sha9",
+                displayed_candidate_ids=cands, facts_by_test_id=facts_by_tid, fact_refs_by_id=refs_by_id,
+            )
+            heur_b = build_testing_heuristics(comparison_bundle=cmp_b, fact_refs_by_id=refs_by_id)
+            locations = [
+                {"path": "tests/test_ce.py", "qualified_name": "test_dyn_and_helper", "start_line": 6, "end_line": 8},
+                {"path": "tests/test_ce.py", "qualified_name": "test_explicit_list", "start_line": 10, "end_line": 13},
+                {"path": "tests/test_ce.py", "qualified_name": "test_dynamic_loop", "start_line": 15, "end_line": 17},
+            ]
+
+            res = render_five_arm_evidence_blocks(
+                model="deepseek-flash", task_id="org__repo__pr9", ranker="B0", k=8,
+                locations=locations, base_relations=[], comparison_bundle=cmp_b, heuristics_bundle=heur_b,
+                fact_refs_by_id=refs_by_id, max_questions=4,
+            )
+            self.assertEqual(res.audit_errors, [])
+            f_by_label = {e["f_label"]: e for e in res.rendered_repo_facts}
+
+            # Counterexample 1: helper question MUST link to F_OWNERSHIP_SHARED, NEVER F_INPUT_DYNAMIC_PARAM!
+            helper_qs = [q for q in res.rendered_cs_questions if q["clause_id"] == "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP"]
+            self.assertEqual(len(helper_qs), 1)
+            for fl in helper_qs[0]["f_labels"]:
+                self.assertEqual(f_by_label[fl]["template_id"], "F_OWNERSHIP_SHARED")
+            # Minimal necessary refs MUST be subset of referenced F line refs!
+            f_refs = {r for fl in helper_qs[0]["f_labels"] for r in f_by_label[fl]["ref_ids"]}
+            self.assertTrue(set(helper_qs[0]["ref_ids"]).issubset(f_refs))
+
+            # Counterexample 4 & 5: explicit list uses explicit input list wording (no "table" / "expected-output"), dynamic loop has NO table question!
+            list_qs = [q for q in res.rendered_cs_questions if q["clause_id"] == "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE"]
+            self.assertEqual(len(list_qs), 1)
+            self.assertIn("explicit input list", list_qs[0]["rendered_line"])
+            self.assertNotIn("table", list_qs[0]["rendered_line"].lower())
+            self.assertNotIn("expected-output", list_qs[0]["rendered_line"].lower())
+            self.assertFalse(any(q["candidate_indices"] == [3] for q in res.rendered_cs_questions))
+
+            # Counterexample 2: tight budget crops F_OWNERSHIP_SHARED -> helper question MUST be omitted (never linked to F1)!
+            s_bytes = res.arm_bytes["S"]
+            # Allow only enough room for F1 (dynamic param) + CS reserve, cropping F2 (shared helper)
+            res_tight = render_five_arm_evidence_blocks(
+                model="deepseek-flash", task_id="org__repo__pr9", ranker="B0", k=8,
+                locations=locations, base_relations=[], comparison_bundle=cmp_b, heuristics_bundle=heur_b,
+                fact_refs_by_id=refs_by_id, total_max_bytes=s_bytes + 620, base_s_max_bytes=s_bytes, max_questions=4,
+            )
+            self.assertFalse(any(q["clause_id"] == "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP" for q in res_tight.rendered_cs_questions))
+
+            # Counterexample 3: helper with definition-only ref (missing callsite) -> omitted!
+            def_only_refs = {k: v for k, v in refs_by_id.items() if v["fact_kind"] != "helper_callsite"}
+            res_no_cs = render_five_arm_evidence_blocks(
+                model="deepseek-flash", task_id="org__repo__pr9", ranker="B0", k=8,
+                locations=locations, base_relations=[], comparison_bundle=cmp_b, heuristics_bundle=heur_b,
+                fact_refs_by_id=def_only_refs, max_questions=4,
+            )
+            self.assertFalse(any(q["clause_id"] == "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP" for q in res_no_cs.rendered_cs_questions))
+
     def test_disabled_round1_template_rejected_by_renderer(self) -> None:
         locations = [{"path": "tests/a.py", "qualified_name": "test_a", "start_line": 1, "end_line": 2}]
         heur_bad = {

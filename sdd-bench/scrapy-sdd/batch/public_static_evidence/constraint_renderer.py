@@ -32,7 +32,9 @@ from .location_renderer import (
     sha256_canonical,
 )
 
-CONSTRAINT_RENDERER_VERSION = "v515-constraint-renderer-v1"
+from .testing_heuristics import REQUIRED_FACT_TEMPLATES_BY_CLAUSE
+
+CONSTRAINT_RENDERER_VERSION = "v515-constraint-renderer-v2"
 FIVE_ARMS: tuple[str, ...] = ("R", "L", "S", "S+Repo", "S+Repo+CS")
 
 DEFAULT_TOTAL_MAX_BYTES = 8_192
@@ -47,31 +49,37 @@ DISABLED_ROUND1_TEMPLATES: frozenset[str] = frozenset({
     "H_ASSERT_MODE_VERIFIED_ORIGIN",
 })
 
-# Frozen English question templates keyed strictly by T9a.2 v2 `clause_id`
+# Frozen v2 English question templates keyed strictly by T9b.1 v3 `clause_id`
+# - Splits static parameter table vs explicit input list (never calls lists/loops "this table" or assumes expected-output columns!)
+# - Retains explicit "no change needed" option on every question!
 FROZEN_QUESTION_TEXT_BY_CLAUSE: dict[str, str] = {
-    "CLAUSE_CHECK_MULTI_CASE_COVERAGE": (
-        "Does the requested case fit this table's input and expected-output dimensions, "
-        "or would it require a separate test?"
+    "CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE": (
+        "Does the requested case fit this static parameter table's input dimensions, "
+        "require a separate test, or require no change to this test?"
+    ),
+    "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE": (
+        "Does the requested case fit this explicit input list, "
+        "require a separate test, or require no change to this test?"
     ),
     "CLAUSE_COMPARE_TWO_STATIC_PARAMETRIZE_TABLES": (
         "Do both static parameter tables cover distinct aspects of the requested change, "
-        "or is only one table affected?"
+        "does only one apply, or is no change needed?"
     ),
     "CLAUSE_COMPARE_STATIC_PARAMETRIZE_VS_DYNAMIC_OR_LOOP": (
-        "Check whether the requested case belongs in the static parameter table "
-        "or in the dynamic/loop-based test."
+        "Check whether the requested case applies to the static parameter table, "
+        "the dynamic or loop-based test, both, or neither."
     ),
     "CLAUSE_COMPARE_STATIC_PARAMETRIZE_VS_UNPARAMETRIZED_BODY": (
-        "Check whether the requested change applies to the parameterized table, "
-        "the unparameterized test, or both."
+        "Check whether the requested change applies to the static parameter table, "
+        "the unparameterized test, both, or neither."
     ),
     "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP": (
         "Inspect the shared helper or callback definition to verify whether the requested "
-        "change alters its checked behavior."
+        "change alters its checked behavior or requires no change."
     ),
     "CLAUSE_COMPARE_LOCAL_VS_SHARED_CHECK": (
         "Inspect both the local assertion and the shared helper or callback definition "
-        "to determine which test's checked behavior is affected."
+        "to determine which test's checked behavior is affected, or whether neither needs updating."
     ),
 }
 
@@ -218,45 +226,44 @@ def _build_repo_fact_entries(
                 body=f"Candidate {c} has {acnt} local assertion(s) ({kinds_str}). [L{c}, {span}]",
             )
 
-        # Shared helper / callback ownership
+        # Shared helper / callback ownership (emit one F line per asserting helper/callback so 1-to-many refs are complete!)
         own = str(sf.get("ownership_mode") or "unresolved_or_none")
         assert_helpers = [h for h in (sf.get("shared_helpers") or []) if h.get("helper_has_assertion")]
         assert_cbs = [cb for cb in (sf.get("callback_paths") or []) if cb.get("callback_has_assertion")]
         if own == "shared_helper_only" and assert_helpers:
-            h0 = assert_helpers[0]
-            cs_s = _fmt_ref_span([h0["callsite_ref_id"]], fact_refs_by_id)
-            df_s = _fmt_ref_span([h0["definition_ref_id"]], fact_refs_by_id)
-            _push(
-                source_fact_id=fid,
-                template_id="F_OWNERSHIP_SHARED",
-                candidate_indices=[c],
-                ref_ids=[h0["callsite_ref_id"], h0["definition_ref_id"]],
-                body=f"Candidate {c} delegates assertions to shared helper {h0['helper_name']}. [L{c}, call {cs_s}, def {df_s}]",
-            )
+            for h_item in assert_helpers:
+                cs_s = _fmt_ref_span([h_item["callsite_ref_id"]], fact_refs_by_id)
+                df_s = _fmt_ref_span([h_item["definition_ref_id"]], fact_refs_by_id)
+                _push(
+                    source_fact_id=fid,
+                    template_id="F_OWNERSHIP_SHARED",
+                    candidate_indices=[c],
+                    ref_ids=[h_item["callsite_ref_id"], h_item["definition_ref_id"]],
+                    body=f"Candidate {c} delegates assertions to shared helper {h_item['helper_name']}. [L{c}, call {cs_s}, def {df_s}]",
+                )
         elif own == "local_and_shared_helper" and assert_rids and (assert_helpers or assert_cbs):
-            if assert_helpers:
-                h0 = assert_helpers[0]
-                cs_s = _fmt_ref_span([h0["callsite_ref_id"]], fact_refs_by_id)
-                df_s = _fmt_ref_span([h0["definition_ref_id"]], fact_refs_by_id)
+            for h_item in assert_helpers:
+                cs_s = _fmt_ref_span([h_item["callsite_ref_id"]], fact_refs_by_id)
+                df_s = _fmt_ref_span([h_item["definition_ref_id"]], fact_refs_by_id)
                 loc_s = _fmt_ref_span(assert_rids[:1], fact_refs_by_id)
                 _push(
                     source_fact_id=fid,
                     template_id="F_OWNERSHIP_MIXED",
                     candidate_indices=[c],
-                    ref_ids=[assert_rids[0], h0["callsite_ref_id"], h0["definition_ref_id"]],
-                    body=f"Candidate {c} combines local assertions ({loc_s}) with shared helper {h0['helper_name']} (call {cs_s}, def {df_s}). [L{c}]",
+                    ref_ids=[assert_rids[0], h_item["callsite_ref_id"], h_item["definition_ref_id"]],
+                    body=f"Candidate {c} combines local assertions ({loc_s}) with shared helper {h_item['helper_name']} (call {cs_s}, def {df_s}). [L{c}]",
                 )
         elif own == "callback_assisted" and assert_cbs:
-            cb0 = assert_cbs[0]
-            cs_s = _fmt_ref_span([cb0["callsite_ref_id"]], fact_refs_by_id)
-            df_s = _fmt_ref_span([cb0["definition_ref_id"]], fact_refs_by_id)
-            _push(
-                source_fact_id=fid,
-                template_id="F_OWNERSHIP_CALLBACK",
-                candidate_indices=[c],
-                ref_ids=[cb0["callsite_ref_id"], cb0["definition_ref_id"]],
-                body=f"Candidate {c} verifies assertions via callback {cb0['callback_name']}. [L{c}, call {cs_s}, def {df_s}]",
-            )
+            for cb_item in assert_cbs:
+                cs_s = _fmt_ref_span([cb_item["callsite_ref_id"]], fact_refs_by_id)
+                df_s = _fmt_ref_span([cb_item["definition_ref_id"]], fact_refs_by_id)
+                _push(
+                    source_fact_id=fid,
+                    template_id="F_OWNERSHIP_CALLBACK",
+                    candidate_indices=[c],
+                    ref_ids=[cb_item["callsite_ref_id"], cb_item["definition_ref_id"]],
+                    body=f"Candidate {c} verifies assertions via callback {cb_item['callback_name']}. [L{c}, call {cs_s}, def {df_s}]",
+                )
 
     # 2. Structural pairwise differences (strictly NO same-behavior or same-object claims!)
     for cmp_obj in comparison_bundle.get("pairwise_comparisons") or []:
@@ -466,12 +473,7 @@ def render_five_arm_evidence_blocks(
         if repo_fb is None:
             repo_fb = "budget_fallback" if repo_entries else "natural_fallback"
 
-    rendered_fnum_by_fid: dict[str, int] = {}
-    for e in rendered_repo:
-        if e["source_fact_id"] not in rendered_fnum_by_fid:
-            rendered_fnum_by_fid[e["source_fact_id"]] = int(e["f_num"])
-
-    # 5. S+Repo+CS: append frozen-template conditional questions referencing ONLY actually rendered `F_n`!
+    # 5. S+Repo+CS: T9b.1 strict 1-to-many F-line matching by (candidate_indices, source_fact_id, required_fact_templates, ref_ids)!
     available_questions: list[dict[str, Any]] = []
     if not audit_errors and not heuristics_bundle.get("blocked_by_audit_errors"):
         for d in heuristics_bundle.get("directives") or []:
@@ -484,19 +486,57 @@ def render_five_arm_evidence_blocks(
             if not q_text:
                 audit_errors.append(f"unknown_clause_id:{cl_id}")
                 continue
-            # All dependent fact_ids MUST be rendered in S+Repo!
-            f_nums = [rendered_fnum_by_fid[fid] for fid in (d.get("fact_ids") or []) if fid in rendered_fnum_by_fid]
-            if not f_nums or len(f_nums) != len(d.get("fact_ids") or []):
+
+            req_templates = set(d.get("required_fact_templates") or REQUIRED_FACT_TEMPLATES_BY_CLAUSE.get(cl_id) or ())
+            req_fids = set(d.get("fact_ids") or [])
+            req_cands = list(d.get("candidate_indices") or [])
+            req_refs = list(d.get("ref_ids") or [])
+            req_refs_set = set(req_refs)
+            if not req_templates or not req_fids or not req_refs_set:
                 continue
+
+            # Find ALL rendered F lines matching (source_fact_id, candidate_indices, required_fact_templates)
+            matched_f_entries = [
+                e for e in rendered_repo
+                if e["source_fact_id"] in req_fids
+                and e["candidate_indices"] == req_cands
+                and e["template_id"] in req_templates
+            ]
+            if not matched_f_entries:
+                # Required F line type was omitted by budget or not produced -> omit question cleanly!
+                continue
+
+            # Verify that the union of matched F lines' ref_ids covers 100% of minimal necessary `req_refs`!
+            covered_refs: set[str] = set()
+            for e in matched_f_entries:
+                covered_refs.update(e.get("ref_ids") or [])
+            if not req_refs_set.issubset(covered_refs):
+                # Necessary ref missing from rendered F lines -> omit question cleanly (NEVER drop refs to pass!)
+                continue
+
+            # For helper/callback ownership questions, verify paired callsite+definition refs exist in matched F lines
+            if cl_id in ("CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP", "CLAUSE_COMPARE_LOCAL_VS_SHARED_CHECK"):
+                f_ref_objs = [fact_refs_by_id[r] for r in covered_refs if r in fact_refs_by_id]
+                h_cs = {str(r.get("detail") or "") for r in f_ref_objs if r.get("fact_kind") == "helper_callsite"}
+                h_df = {str(r.get("detail") or "") for r in f_ref_objs if r.get("fact_kind") == "helper_definition"}
+                cb_cs = {str(r.get("detail") or "").split("->", 1)[-1] for r in f_ref_objs if r.get("fact_kind") == "callback_callsite" and "->" in str(r.get("detail") or "")}
+                cb_df = {str(r.get("detail") or "") for r in f_ref_objs if r.get("fact_kind") == "callback_definition"}
+                if not ((h_cs & h_df) or (cb_cs & cb_df)):
+                    continue
+
+            f_nums = [int(e["f_num"]) for e in matched_f_entries]
             f_refs_str = ", ".join(f"F{n}" for n in f_nums)
             available_questions.append({
                 "directive_id": str(d["directive_id"]),
                 "template_id": tpl_id,
                 "clause_id": cl_id,
-                "candidate_indices": list(d["candidate_indices"]),
+                "required_fact_templates": sorted(req_templates),
+                "candidate_indices": req_cands,
                 "fact_ids": list(d["fact_ids"]),
                 "f_labels": [f"F{n}" for n in f_nums],
-                "ref_ids": list(d["ref_ids"]),
+                "f_templates": [str(e["template_id"]) for e in matched_f_entries],
+                "ref_ids": req_refs,
+                "context_ref_ids": list(d.get("context_ref_ids") or []),
                 "body": f"[{f_refs_str}]. {q_text}",
             })
 

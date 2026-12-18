@@ -26,15 +26,16 @@ from .candidate_comparison import (
     _ref_matches_scope,
 )
 
-HEURISTICS_RULE_VERSION = "v515-testing-heuristics-v2"
+HEURISTICS_RULE_VERSION = "v515-testing-heuristics-v3"
 
-# Frozen v2 catalog of semantically truthful templates & clauses
+# Frozen v3 catalog of semantically exact templates & clauses (no "this table" for lists/loops!)
 FROZEN_HEURISTIC_TEMPLATES: dict[str, tuple[str, ...]] = {
     "H_CASE_ORG_COMPARE": (
         "CLAUSE_COMPARE_TWO_STATIC_PARAMETRIZE_TABLES",
         "CLAUSE_COMPARE_STATIC_PARAMETRIZE_VS_DYNAMIC_OR_LOOP",
         "CLAUSE_COMPARE_STATIC_PARAMETRIZE_VS_UNPARAMETRIZED_BODY",
-        "CLAUSE_CHECK_MULTI_CASE_COVERAGE",
+        "CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE",
+        "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE",
     ),
     "H_ASSERT_MODE_VERIFIED_ORIGIN": (
         "CLAUSE_COMPARE_ASSERT_STRENGTH_VERIFIED_ORIGIN",
@@ -44,6 +45,17 @@ FROZEN_HEURISTIC_TEMPLATES: dict[str, tuple[str, ...]] = {
         "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP",
         "CLAUSE_COMPARE_LOCAL_VS_SHARED_CHECK",
     ),
+}
+
+# Explicit mapping from clause_id -> allowed Repo F-line template IDs (prevents wrong-type F linking!)
+REQUIRED_FACT_TEMPLATES_BY_CLAUSE: dict[str, tuple[str, ...]] = {
+    "CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE": ("F_INPUT_STATIC_PARAM",),
+    "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE": ("F_INPUT_EXPLICIT_LIST",),
+    "CLAUSE_COMPARE_TWO_STATIC_PARAMETRIZE_TABLES": ("F_CMP_TWO_STATIC_PARAM",),
+    "CLAUSE_COMPARE_STATIC_PARAMETRIZE_VS_DYNAMIC_OR_LOOP": ("F_CMP_PARAM_VS_DYN",),
+    "CLAUSE_COMPARE_STATIC_PARAMETRIZE_VS_UNPARAMETRIZED_BODY": ("F_CMP_PARAM_VS_UNPARAM",),
+    "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP": ("F_OWNERSHIP_SHARED", "F_OWNERSHIP_CALLBACK"),
+    "CLAUSE_COMPARE_LOCAL_VS_SHARED_CHECK": ("F_CMP_OWNERSHIP",),
 }
 
 _MAX_DIRECTIVES_PER_TASK = 8
@@ -110,7 +122,14 @@ def build_testing_heuristics(
     directives: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, tuple[int, ...]]] = set()
 
-    def _add(template_id: str, clause_id: str, cands: list[int], fact_ids: list[str], ref_ids: list[str]) -> None:
+    def _add(
+        template_id: str,
+        clause_id: str,
+        cands: list[int],
+        fact_ids: list[str],
+        ref_ids: list[str],
+        context_ref_ids: list[str] | None = None,
+    ) -> None:
         if len(directives) >= _MAX_DIRECTIVES_PER_TASK:
             return
         if template_id not in FROZEN_HEURISTIC_TEMPLATES or clause_id not in FROZEN_HEURISTIC_TEMPLATES[template_id]:
@@ -121,16 +140,20 @@ def build_testing_heuristics(
         if key in seen_keys:
             return
         seen_keys.add(key)
+        min_refs = list(dict.fromkeys(ref_ids))
+        ctx_refs = [r for r in dict.fromkeys(context_ref_ids or []) if r not in min_refs]
         directives.append({
             "directive_id": _make_directive_id(template_id, clause_id, cands, fact_ids),
             "template_id": template_id,
             "clause_id": clause_id,
+            "required_fact_templates": list(REQUIRED_FACT_TEMPLATES_BY_CLAUSE.get(clause_id) or ()),
             "candidate_indices": list(cands),
             "fact_ids": list(fact_ids),
-            "ref_ids": list(dict.fromkeys(ref_ids)),
+            "ref_ids": min_refs,
+            "context_ref_ids": ctx_refs,
         })
 
-    # 1. Pairwise comparisons (strictly mapped to semantically exact v2 clauses!)
+    # 1. Pairwise comparisons (strictly mapped to semantically exact v3 clauses!)
     for cmp_obj in pairwise:
         ckind = str(cmp_obj.get("comparison_kind") or "")
         cands = [int(cmp_obj["cand_a"]), int(cmp_obj["cand_b"])]
@@ -151,13 +174,22 @@ def build_testing_heuristics(
         elif ckind == "check_ownership_diff":
             _add("H_CHECK_OWNERSHIP_BOUNDARY", "CLAUSE_COMPARE_LOCAL_VS_SHARED_CHECK", cands, fids, rids)
 
-    # 2. Single-candidate structural safeguards
+    # 2. Single-candidate structural safeguards (minimal necessary ref_ids ONLY; background refs in context_ref_ids!)
     for sf in single_facts:
         idx = int(sf["candidate"])
         fids = [str(sf["fact_id"])]
-        rids = list(sf.get("ref_ids") or [])
-        if (sf.get("parametrize_max_rows_known") or 0) >= 3 or (sf.get("explicit_list_max_len") or 0) >= 3:
-            _add("H_CASE_ORG_COMPARE", "CLAUSE_CHECK_MULTI_CASE_COVERAGE", [idx], fids, rids)
+        all_rids = list(sf.get("ref_ids") or [])
+        org = str(sf.get("input_org_kind") or "no_detected_table_or_loop")
+
+        if org == "static_parametrize" and (sf.get("parametrize_max_rows_known") or 0) >= 3:
+            p_refs = [r for r in all_rids if (fact_refs_by_id.get(r) or {}).get("fact_kind") == "parametrize_table"]
+            if p_refs:
+                _add("H_CASE_ORG_COMPARE", "CLAUSE_CHECK_STATIC_PARAM_TABLE_COVERAGE", [idx], fids, p_refs, context_ref_ids=all_rids)
+        elif org == "explicit_input_list" and (sf.get("explicit_list_max_len") or 0) >= 3:
+            e_refs = [r for r in all_rids if (fact_refs_by_id.get(r) or {}).get("fact_kind") == "explicit_input_list"]
+            if e_refs:
+                _add("H_CASE_ORG_COMPARE", "CLAUSE_CHECK_EXPLICIT_LIST_COVERAGE", [idx], fids, e_refs, context_ref_ids=all_rids)
+
         if sf.get("ownership_mode") in ("shared_helper_only", "callback_assisted"):
             hc_refs: list[str] = []
             for h in sf.get("shared_helpers") or []:
@@ -167,7 +199,7 @@ def build_testing_heuristics(
                 if cb.get("callback_has_assertion"):
                     hc_refs.extend([str(cb["callsite_ref_id"]), str(cb["definition_ref_id"])])
             if hc_refs:
-                _add("H_CHECK_OWNERSHIP_BOUNDARY", "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP", [idx], fids, hc_refs)
+                _add("H_CHECK_OWNERSHIP_BOUNDARY", "CLAUSE_VERIFY_SHARED_HELPER_OR_CALLBACK_OWNERSHIP", [idx], fids, hc_refs, context_ref_ids=all_rids)
 
     fallback = (len(directives) == 0)
     return {
