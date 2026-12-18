@@ -847,6 +847,7 @@ class RenderedLocationPair:
     fact_trace: list[dict[str, Any]] = field(default_factory=list)
     dedup_trace: list[dict[str, Any]] = field(default_factory=list)
     audit_errors: list[dict[str, Any]] = field(default_factory=list)
+    locations_overflowed_budget: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -859,17 +860,47 @@ def render_location_pair(
     canonical_p0: list[str] | None = None,
     max_groups: int = DEFAULT_MAX_GROUPS,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    ordered_candidate_ids: list[str] | None = None,
 ) -> RenderedLocationPair:
-    """Single entry point generating `locations-relations-v1` evidence for arms `L` and `S`."""
+    """Single entry point generating `locations-relations-v1` evidence for arms `L` and `S`.
+
+    When `ordered_candidate_ids` is supplied (T6a), candidates are projected STRICTLY in that
+    order from frozen `bundle.groups` without ever reverting to the original `D` rank.
+    """
     p0_list = list(canonical_p0 or [])
     p0_set = set(p0_list)
     pre_display_trigger = evaluate_v51_trigger(bundle, p0_list, allowed_candidate_ids=None)
 
-    loc_res = build_locations(bundle.groups, index, max_groups=max_groups)
+    orig_d_rank_by_id: dict[str, int] = {g.test_id: i for i, g in enumerate(bundle.groups, start=1)}
+    orig_score_by_id: dict[str, float] = {g.test_id: float(g.score) for g in bundle.groups}
+    pre_audit_errors: list[dict[str, Any]] = []
+
+    if ordered_candidate_ids is not None:
+        grp_by_id: dict[str, CandidateEvidenceGroup] = {g.test_id: g for g in bundle.groups}
+        grp_by_phys: dict[str, CandidateEvidenceGroup] = {}
+        for g in bundle.groups:
+            rel, qual, _, _, _ = _normalize_physical_identity(g, index)
+            phys_id = f"{rel}::{qual}"
+            if phys_id not in grp_by_phys:
+                grp_by_phys[phys_id] = g
+        groups_to_render: list[CandidateEvidenceGroup] = []
+        for cid in ordered_candidate_ids:
+            g = grp_by_id.get(cid) or grp_by_phys.get(cid)
+            if g is None:
+                pre_audit_errors.append({
+                    "test_id": cid,
+                    "error": "ordered_candidate_not_in_frozen_D",
+                })
+                continue
+            groups_to_render.append(g)
+    else:
+        groups_to_render = list(bundle.groups)
+
+    loc_res = build_locations(groups_to_render, index, max_groups=max_groups)
     raw_locations: list[dict[str, Any]] = loc_res["locations"]
     selected_groups: list[CandidateEvidenceGroup] = loc_res["selected_groups"]
     file_cache: dict[str, tuple[str, int]] = loc_res["file_cache"]
-    audit_errors: list[dict[str, Any]] = list(loc_res["audit_errors"])
+    audit_errors: list[dict[str, Any]] = pre_audit_errors + list(loc_res["audit_errors"])
 
     # Map canonical physical IDs to 1-based candidate indices in `raw_locations`
     id_to_idx: dict[str, int] = {
@@ -1061,6 +1092,7 @@ def render_location_pair(
     dedup_ids = {d["raw_test_id"]: "duplicate_physical_definition" for d in loc_res["dedup_trace"] if "duplicate_of_display_rank" in d}
 
     all_traced_ids = list(dict.fromkeys([*bundle.candidate_pool_ids, *[g.test_id for g in bundle.groups]]))
+    ordered_set = set(ordered_candidate_ids) if ordered_candidate_ids is not None else None
     candidate_trace: list[dict[str, Any]] = []
     for tid in all_traced_ids:
         g_obj = deep_by_id.get(tid)
@@ -1071,6 +1103,8 @@ def render_location_pair(
                 drop_r = f"audit_error:{err_ids[tid]}"
             elif tid in dedup_ids:
                 drop_r = dedup_ids[tid]
+            elif ordered_set is not None and tid not in ordered_set:
+                drop_r = "not_in_ordered_ids"
             elif tid in deep_rank_by_id:
                 drop_r = "byte_budget" if packed["truncation_reason"] == "locations_byte_budget" else "max_groups_cap"
             else:
@@ -1078,7 +1112,8 @@ def render_location_pair(
         candidate_trace.append({
             "test_id": tid,
             "pool_rank": pool_rank_by_id.get(tid),
-            "deep_rank": deep_rank_by_id.get(tid),
+            "deep_rank": orig_d_rank_by_id.get(tid),
+            "raw_score": orig_score_by_id.get(tid),
             "display_rank": d_rank,
             "entry_paths": list(g_obj.entry_paths) if g_obj else [],
             "in_p0": tid in p0_set,
@@ -1088,6 +1123,7 @@ def render_location_pair(
 
     l_bytes = len(l_text.encode("utf-8"))
     s_bytes = len(s_text.encode("utf-8"))
+    locations_overflowed = len(final_locations) < len(raw_locations)
 
     # Self-audit before returning
     payload_errors = validate_location_relation_payload(l_payload, s_payload, index.repo_root, max_groups=max_groups)
@@ -1127,4 +1163,5 @@ def render_location_pair(
         fact_trace=fact_trace,
         dedup_trace=loc_res["dedup_trace"],
         audit_errors=audit_errors,
+        locations_overflowed_budget=locations_overflowed,
     )
