@@ -80,10 +80,14 @@ class TestV51PairRuntime(unittest.TestCase):
                     secret_file=dummy_secret,
                 )
 
-                # Verify structural 10.246.<slot>.* rewrite
+                # Verify structural 10.246.<slot>.* private + 10.247.<slot>.0/24 uplink rewrite
                 self.assertEqual(
                     doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"],
                     f"10.246.{idx}.0/24",
+                )
+                self.assertEqual(
+                    doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"],
+                    f"10.247.{idx}.0/24",
                 )
                 self.assertEqual(
                     doc["services"]["baseline-detect-proxy"]["networks"]["baseline-detect-private"]["ipv4_address"],

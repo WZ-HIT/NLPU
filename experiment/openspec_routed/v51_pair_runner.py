@@ -81,6 +81,7 @@ from .v51_paired_stage2 import (
 ArmExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
 
 STAGE2_SUBNET_SECOND_OCTET = 246
+STAGE2_UPLINK_SECOND_OCTET = 247
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -203,12 +204,15 @@ def build_stage2_compose_doc(
     include_secret: bool = True,
     secret_file: Path | None = None,
     subnet_second_octet: int = STAGE2_SUBNET_SECOND_OCTET,
+    uplink_second_octet: int = STAGE2_UPLINK_SECOND_OCTET,
 ) -> dict[str, Any]:
-    """Construct real Stage-2 Compose config via `render_baseline_compose` with structural 10.246 rewrite."""
+    """Construct real Stage-2 Compose config via `render_baseline_compose` with structural 10.246/10.247 rewrite."""
     if not _is_strict_int(slot) or not (1 <= slot <= 254):
         raise ValueError(f"Illegal Stage-2 subnet slot: {slot!r} (expected integer in 1..254)")
     if not _is_strict_int(subnet_second_octet) or not (0 <= subnet_second_octet <= 255):
         raise ValueError(f"Illegal subnet_second_octet: {subnet_second_octet!r}")
+    if not _is_strict_int(uplink_second_octet) or not (0 <= uplink_second_octet <= 255) or uplink_second_octet == subnet_second_octet:
+        raise ValueError(f"Illegal uplink_second_octet: {uplink_second_octet!r}")
 
     spec = resolve_model_profile(model_profile)
     masked = detect_masked_benchmark_paths() if masked_site_packages is None else list(masked_site_packages)
@@ -247,6 +251,11 @@ def build_stage2_compose_doc(
     assert isinstance(ipam_cfgs, list) and len(ipam_cfgs) == 1
     ipam_cfgs[0]["subnet"] = expected_subnet
 
+    expected_uplink_subnet = f"10.{uplink_second_octet}.{slot}.0/24"
+    doc["networks"]["baseline-detect-uplink"]["ipam"] = {
+        "config": [{"subnet": expected_uplink_subnet}]
+    }
+
     proxy_net = doc["services"]["baseline-detect-proxy"]["networks"]["baseline-detect-private"]
     proxy_net["ipv4_address"] = expected_proxy_ip
 
@@ -260,6 +269,7 @@ def build_stage2_compose_doc(
 
     # Field-by-field verification that no `10.245.` remnants remain on any rewritten field
     assert doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"] == expected_subnet
+    assert doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"] == expected_uplink_subnet
     assert doc["services"]["baseline-detect-proxy"]["networks"]["baseline-detect-private"]["ipv4_address"] == expected_proxy_ip
     assert doc["services"]["baseline-detect-agent"]["networks"]["baseline-detect-private"]["ipv4_address"] == expected_agent_ip
     assert doc["services"]["baseline-detect-agent"]["extra_hosts"] == [expected_extra_host]
@@ -787,7 +797,10 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
         include_secret=True,
     )
     subnet_cidr = compose_doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"]
-    assert_subnet_available(subnet_cidr)
+    uplink_cidr = compose_doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"]
+    active_nets = detect_active_docker_subnets()
+    assert_subnet_available(subnet_cidr, active_subnets=active_nets)
+    assert_subnet_available(uplink_cidr, active_subnets=active_nets)
 
     compose_f = run_dir / "compose.run.yaml"
     compose_f.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
