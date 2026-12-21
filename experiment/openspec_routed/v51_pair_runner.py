@@ -38,6 +38,7 @@ from typing import Any, Callable, Iterator
 import yaml
 
 from .external_baselines import (
+    NATIVE_TECH_DIRS,
     PORTABLE_NATIVE_ENTRYPOINT,
     PORTABLE_NATIVE_SHELL_ENV,
     _prepare_native_workspace,
@@ -911,8 +912,14 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
 
     if not any(ws_dst.iterdir()):
         _hardlink_or_copy_tree(Path(job["base_workspace"]), ws_dst)
-    _prepare_native_workspace(ws_dst, scratch_dir)
-    shutil.copy2(Path(job["stage1_task_dir"]) / "experiment-inputs/task.md", inp_dir / "task.md")
+        _prepare_native_workspace(ws_dst, scratch_dir)
+    else:
+        for tech_d in NATIVE_TECH_DIRS:
+            (scratch_dir / tech_d).mkdir(parents=True, exist_ok=True)
+    dst_task_md = inp_dir / "task.md"
+    if dst_task_md.exists() or dst_task_md.is_symlink():
+        dst_task_md.unlink()
+    shutil.copy2(Path(job["stage1_task_dir"]) / "experiment-inputs/task.md", dst_task_md)
     _make_read_only_files(inp_dir)
 
     rt = job["runtime_bundle"]

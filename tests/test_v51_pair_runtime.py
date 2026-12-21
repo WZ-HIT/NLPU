@@ -422,6 +422,34 @@ class TestV51PairRuntime(unittest.TestCase):
             self.assertTrue(any(c[:3] == ["docker", "rm", "-f"] for c in invoked_cmds))
             self.assertTrue(any(c[:3] == ["docker", "network", "rm"] for c in invoked_cmds))
 
+            # Re-entering the EXACT SAME `arm_run` directory (with 0o555 workspace & 0o444 task.md) must succeed without PermissionError!
+            def fake_ok_second_attempt(cmd, **kwargs):
+                if "compose" in cmd and "run" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        (json.dumps({"item": {"type": "agent_message", "text": '{"add":[],"remove":[]}'}}) + "\n").encode("utf-8"),
+                        b"",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch("experiment.openspec_routed.v51_pair_runner.detect_active_docker_subnets", return_value=set()):
+                with mock.patch("experiment.openspec_routed.v51_pair_runner.subprocess.run", side_effect=fake_ok_second_attempt):
+                    res2 = _default_container_arm_executor({
+                        "task_id": tid,
+                        "arm": "R",
+                        "model_profile": "deepseek-flash",
+                        "prompt_path": str(prompt_f),
+                        "base_workspace": str(t_dir / "workspace"),
+                        "stage1_task_dir": str(t_dir),
+                        "arm_run_dir": str(tmp_p / "arm_run"),
+                        "runtime_bundle": rt,
+                        "slot": 15,
+                    })
+            self.assertIsNone(res2["failure_reason"])
+            self.assertTrue(res2["agent_dispatched"])
+            self.assertFalse(res2["pre_dispatch_error"])
+
             # Verify execute_paired_stage2 rolls back un-dispatched ledger instead of writing COMPLETED fallback_to_p0!
             mat_dir = tmp_p / "materials"
             prepare_paired_stage2_arms(
