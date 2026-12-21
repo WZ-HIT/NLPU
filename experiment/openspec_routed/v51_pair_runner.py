@@ -189,6 +189,140 @@ def assert_subnet_available(subnet_cidr: str, active_subnets: set[str] | None = 
         )
 
 
+def _reclaim_dead_slot_resources(slot: int) -> list[str]:
+    """Reclaim non-running `v51-s2-*-s<slot>-*` containers and orphaned networks for `slot`.
+
+    Never touches running containers or resources outside `v51-s2-*` for `slot`.
+    """
+    reclaimed: list[str] = []
+    slot_c_tag = f"-s{slot}-"
+    slot_n_priv = f"-s{slot}_baseline-detect-private"
+    slot_n_up = f"-s{slot}_baseline-detect-uplink"
+    try:
+        ps_run = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if ps_run.returncode != 0:
+            return reclaimed
+        running_on_slot = [
+            nm.strip()
+            for nm in ps_run.stdout.splitlines()
+            if nm.strip().startswith("v51-s2-") and slot_c_tag in nm
+        ]
+        if running_on_slot:
+            # Active running container owns this slot; refuse cleanup so subnet check fails closed.
+            return reclaimed
+
+        ps_all = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if ps_all.returncode == 0:
+            dead_containers = [
+                nm.strip()
+                for nm in ps_all.stdout.splitlines()
+                if nm.strip().startswith("v51-s2-") and slot_c_tag in nm
+            ]
+            if dead_containers:
+                rm_cp = subprocess.run(
+                    ["docker", "rm", "-f", *dead_containers],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if rm_cp.returncode == 0:
+                    reclaimed.extend(dead_containers)
+
+        net_ls = subprocess.run(
+            ["docker", "network", "ls", "--format", "{{.Name}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if net_ls.returncode == 0:
+            orphan_nets = [
+                nm.strip()
+                for nm in net_ls.stdout.splitlines()
+                if nm.strip().startswith("v51-s2-")
+                and (nm.strip().endswith(slot_n_priv) or nm.strip().endswith(slot_n_up))
+            ]
+            if orphan_nets:
+                nrm_cp = subprocess.run(
+                    ["docker", "network", "rm", *orphan_nets],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if nrm_cp.returncode == 0:
+                    reclaimed.extend(orphan_nets)
+    except Exception:
+        return reclaimed
+    return reclaimed
+
+
+def _hard_teardown_compose_project(*, compose_f: Path, project_name: str) -> str | None:
+    """Tear down Stage-2 Compose stack with explicit container/network fallback cleanup."""
+    cleanup_error: str | None = None
+    need_fallback = False
+    try:
+        down_cp = subprocess.run(
+            ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "down", "-v", "--remove-orphans"],
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        if down_cp.returncode != 0:
+            cleanup_error = f"compose_down_exit_{down_cp.returncode}"
+            need_fallback = True
+    except Exception as exc:
+        cleanup_error = f"compose_down_exception:{type(exc).__name__}:{exc}"
+        need_fallback = True
+
+    if need_fallback:
+        with contextlib.suppress(Exception):
+            ps_q = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project_name}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+            cids = [ln.strip() for ln in (ps_q.stdout or "").splitlines() if ln.strip()] if ps_q.returncode == 0 else []
+            targets = list(dict.fromkeys([*cids, f"{project_name}-agent-1", f"{project_name}-baseline-detect-proxy-1"]))
+            subprocess.run(
+                ["docker", "rm", "-f", *targets],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                [
+                    "docker",
+                    "network",
+                    "rm",
+                    f"{project_name}_baseline-detect-private",
+                    f"{project_name}_baseline-detect-uplink",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+    return cleanup_error
+
+
 def build_stage2_compose_doc(
     *,
     project_name: str,
@@ -799,8 +933,26 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
     subnet_cidr = compose_doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"]
     uplink_cidr = compose_doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"]
     active_nets = detect_active_docker_subnets()
-    assert_subnet_available(subnet_cidr, active_subnets=active_nets)
-    assert_subnet_available(uplink_cidr, active_subnets=active_nets)
+    if subnet_cidr in active_nets or uplink_cidr in active_nets:
+        _reclaim_dead_slot_resources(slot)
+        active_nets = detect_active_docker_subnets()
+    try:
+        assert_subnet_available(subnet_cidr, active_subnets=active_nets)
+        assert_subnet_available(uplink_cidr, active_subnets=active_nets)
+    except Exception as exc:
+        return {
+            "returncode": -1,
+            "raw_response": "",
+            "failure_reason": f"pre_dispatch_subnet_collision:{type(exc).__name__}:{exc}",
+            "cleanup_error": None,
+            "agent_dispatched": False,
+            "pre_dispatch_error": True,
+            "slot_poisoned": True,
+            "started_at": now_utc(),
+            "finished_at": now_utc(),
+            "elapsed_seconds": 0.0,
+            "usage": _empty_usage("none"),
+        }
 
     compose_f = run_dir / "compose.run.yaml"
     compose_f.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
@@ -825,45 +977,66 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
     rc = -1
     err_reason: str | None = None
     cleanup_error: str | None = None
+    agent_dispatched = False
+    pre_dispatch_error = False
+    slot_poisoned = False
     try:
-        subprocess.run(
-            ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "baseline-detect-proxy"],
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        cp = subprocess.run(
-            [
-                "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
-                "run", "--rm", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
-            ],
-            input=prompt_bytes,
-            capture_output=True,
-            timeout=TIMEOUT_SECONDS_S2 + 90,
-        )
-        rc = cp.returncode
-        (out_dir / "agent.jsonl").write_bytes(cp.stdout)
-        (out_dir / "agent.stderr.log").write_bytes(cp.stderr)
-        if rc == 124:
-            err_reason = f"timeout_{TIMEOUT_SECONDS_S2}s"
-        elif rc != 0:
-            err_reason = f"container_exit_{rc}"
+        # Phase 1: Start sidecar proxy BEFORE dispatching agent (zero model API calls in this phase).
+        proxy_up_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                subprocess.run(
+                    ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "baseline-detect-proxy"],
+                    check=True,
+                    capture_output=True,
+                    timeout=180,
+                )
+                proxy_up_err = None
+                break
+            except Exception as exc:
+                proxy_up_err = exc
+                if attempt == 0:
+                    _hard_teardown_compose_project(compose_f=compose_f, project_name=proj)
+                    _reclaim_dead_slot_resources(slot)
+                    time.sleep(2.0)
+
+        if proxy_up_err is not None:
+            pre_dispatch_error = True
+            if isinstance(proxy_up_err, subprocess.TimeoutExpired):
+                err_reason = "pre_dispatch_proxy_up_timeout_180s"
+            else:
+                err_reason = f"pre_dispatch_proxy_up_error:{type(proxy_up_err).__name__}:{proxy_up_err}"
+        else:
+            # Phase 2: Dispatch isolated Stage-2 agent container.
+            agent_dispatched = True
+            cp = subprocess.run(
+                [
+                    "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
+                    "run", "--rm", "--name", f"{proj}-agent-1", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
+                ],
+                input=prompt_bytes,
+                capture_output=True,
+                timeout=TIMEOUT_SECONDS_S2 + 90,
+            )
+            rc = cp.returncode
+            (out_dir / "agent.jsonl").write_bytes(cp.stdout)
+            (out_dir / "agent.stderr.log").write_bytes(cp.stderr)
+            if rc == 124:
+                err_reason = f"timeout_{TIMEOUT_SECONDS_S2}s"
+            elif rc != 0:
+                err_reason = f"container_exit_{rc}"
     except subprocess.TimeoutExpired:
         err_reason = f"host_timeout_{TIMEOUT_SECONDS_S2 + 90}s"
     except Exception as exc:
         err_reason = f"runtime_exception:{type(exc).__name__}:{exc}"
     finally:
-        try:
-            down_cp = subprocess.run(
-                ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "down", "-v", "--remove-orphans"],
-                capture_output=True,
-                check=False,
-                timeout=60,
-            )
-            if down_cp.returncode != 0:
-                cleanup_error = f"compose_down_exit_{down_cp.returncode}"
-        except Exception as exc:
-            cleanup_error = f"compose_down_exception:{type(exc).__name__}:{exc}"
+        cleanup_error = _hard_teardown_compose_project(compose_f=compose_f, project_name=proj)
+        if cleanup_error is not None:
+            post_nets = detect_active_docker_subnets()
+            if subnet_cidr in post_nets or uplink_cidr in post_nets:
+                _reclaim_dead_slot_resources(slot)
+                post_nets = detect_active_docker_subnets()
+            slot_poisoned = (subnet_cidr in post_nets or uplink_cidr in post_nets)
 
     final_resp_f = out_dir / "final-response.txt"
     agent_jsonl_f = out_dir / "agent.jsonl"
@@ -880,6 +1053,9 @@ def _default_container_arm_executor(job: dict[str, Any]) -> dict[str, Any]:
         "raw_response": raw_text,
         "failure_reason": err_reason,
         "cleanup_error": cleanup_error,
+        "agent_dispatched": agent_dispatched,
+        "pre_dispatch_error": pre_dispatch_error,
+        "slot_poisoned": slot_poisoned,
         "started_at": started,
         "finished_at": now_utc(),
         "elapsed_seconds": round(time.monotonic() - t0, 3),
@@ -982,16 +1158,40 @@ def execute_paired_stage2(
         run_fn = executor_fn or _default_container_arm_executor
 
         slots: queue.Queue[int] = queue.Queue()
-        for s in range(max(1, max_parallel)):
+        live_slot_count = max(1, max_parallel)
+        for s in range(live_slot_count):
             slots.put(slot_base + s)
 
         budget_lock = threading.Lock()
+        infra_abort_reason: str | None = None
         # Count ALL existing physical executions in ledger_dir (completed, dispatched, pending) toward cumulative max_runs!
         existing_phys_keys: set[str] = {
             p.stem[len("phys_") :] for p in ledger_dir.glob("phys_*.json") if p.is_file()
         }
         cumulative_phys_used = len(existing_phys_keys)
         in_flight_phys_events: dict[str, threading.Event] = {}
+
+        def _acquire_healthy_slot() -> int:
+            while True:
+                with budget_lock:
+                    if infra_abort_reason is not None:
+                        raise RuntimeError(f"Aborted due to Stage-2 infrastructure fault: {infra_abort_reason}")
+                    if live_slot_count <= 0:
+                        raise RuntimeError("All Stage-2 Docker subnet slots were quarantined due to leaked networks.")
+                try:
+                    return slots.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+
+        def _release_or_quarantine_slot(slot: int, *, poisoned: bool) -> None:
+            nonlocal live_slot_count, infra_abort_reason
+            if not poisoned:
+                slots.put(slot)
+                return
+            with budget_lock:
+                live_slot_count = max(0, live_slot_count - 1)
+                if live_slot_count <= 0 and infra_abort_reason is None:
+                    infra_abort_reason = f"all_slots_poisoned_last_slot_{slot}"
 
         dispatched_count = 0
         reused_count = 0
@@ -1001,7 +1201,7 @@ def execute_paired_stage2(
         results_by_tid: dict[str, dict[str, Any]] = {}
 
         def _run_five_arm_task(item: dict[str, Any]) -> tuple[str, dict[str, Any], int, int, int, int, list[dict[str, str]]]:
-            nonlocal cumulative_phys_used
+            nonlocal cumulative_phys_used, infra_abort_reason
             tid = item["task_id"]
             ws = item["_workspace"]
             p0 = list(item["canonical_p0"])
@@ -1055,6 +1255,8 @@ def execute_paired_stage2(
                                 }
                                 _atomic_write_json(phys_f, existing_phys)
                     else:
+                        if infra_abort_reason is not None:
+                            raise RuntimeError(f"Aborted due to Stage-2 infrastructure fault: {infra_abort_reason}")
                         if cumulative_phys_used >= max_runs:
                             budget_exceeded = True
                         else:
@@ -1075,6 +1277,10 @@ def execute_paired_stage2(
 
                 if wait_ev is not None:
                     wait_ev.wait()
+                    if not phys_f.is_file():
+                        raise RuntimeError(
+                            f"Physical execution rolled back before dispatch for ({tid}, {arm}): {infra_abort_reason}"
+                        )
                     existing_phys = read_json(phys_f)
 
                 if budget_exceeded:
@@ -1133,7 +1339,20 @@ def execute_paired_stage2(
                     continue
 
                 # Execute unique physical run!
-                slot = slots.get()
+                try:
+                    slot = _acquire_healthy_slot()
+                except Exception:
+                    with budget_lock:
+                        with contextlib.suppress(OSError):
+                            phys_f.unlink()
+                        existing_phys_keys.discard(phys_key)
+                        cumulative_phys_used = max(0, cumulative_phys_used - 1)
+                        ev = in_flight_phys_events.pop(phys_key, None)
+                        if ev is not None:
+                            ev.set()
+                    raise
+
+                slot_poisoned = False
                 try:
                     raw_res = run_fn({
                         "task_id": tid,
@@ -1148,6 +1367,7 @@ def execute_paired_stage2(
                         "runtime_bundle": runtime_bundle,
                         "slot": slot,
                     })
+                    slot_poisoned = bool(raw_res.get("slot_poisoned", False))
                 except Exception as exc:
                     raw_res = {
                         "returncode": -1,
@@ -1160,7 +1380,24 @@ def execute_paired_stage2(
                         "usage": None,
                     }
                 finally:
-                    slots.put(slot)
+                    _release_or_quarantine_slot(slot, poisoned=slot_poisoned)
+
+                if raw_res.get("pre_dispatch_error"):
+                    fail_msg = str(raw_res.get("failure_reason") or "pre_dispatch_infra_error")
+                    with budget_lock:
+                        if infra_abort_reason is None:
+                            infra_abort_reason = f"{tid}:{arm}:{fail_msg}"
+                        with contextlib.suppress(OSError):
+                            phys_f.unlink()
+                        existing_phys_keys.discard(phys_key)
+                        cumulative_phys_used = max(0, cumulative_phys_used - 1)
+                        ev = in_flight_phys_events.pop(phys_key, None)
+                        if ev is not None:
+                            ev.set()
+                    raise RuntimeError(
+                        f"Pre-dispatch Docker infrastructure failure on ({tid}, {arm}) [0 model calls]: {fail_msg}"
+                    )
+
                 loc_disp += 1
 
                 raw_txt = str(raw_res.get("raw_response") or "")
@@ -1222,6 +1459,7 @@ def execute_paired_stage2(
             return tid, row, loc_disp, loc_reused, loc_alias_reused, loc_skipped_budget, loc_pending
 
         def run_single_task(item: dict[str, Any]) -> tuple[str, dict[str, Any], int, int, int, int, list[dict[str, str]]]:
+            nonlocal infra_abort_reason
             if is_five_arm:
                 return _run_five_arm_task(item)
 
@@ -1268,6 +1506,9 @@ def execute_paired_stage2(
                     loc_reused += 1
                     continue
 
+                with budget_lock:
+                    if infra_abort_reason is not None:
+                        raise RuntimeError(f"Aborted due to Stage-2 infrastructure fault: {infra_abort_reason}")
                 dispatched_rec = {
                     "status": "DISPATCHED",
                     "fingerprint": fp,
@@ -1277,7 +1518,14 @@ def execute_paired_stage2(
                 }
                 _atomic_write_json(ledger_f, dispatched_rec)
 
-                slot = slots.get()
+                try:
+                    slot = _acquire_healthy_slot()
+                except Exception:
+                    with contextlib.suppress(OSError):
+                        ledger_f.unlink()
+                    raise
+
+                slot_poisoned = False
                 try:
                     raw_res = run_fn({
                         "task_id": tid,
@@ -1291,6 +1539,7 @@ def execute_paired_stage2(
                         "runtime_bundle": runtime_bundle,
                         "slot": slot,
                     })
+                    slot_poisoned = bool(raw_res.get("slot_poisoned", False))
                 except Exception as exc:
                     raw_res = {
                         "returncode": -1,
@@ -1303,7 +1552,19 @@ def execute_paired_stage2(
                         "usage": None,
                     }
                 finally:
-                    slots.put(slot)
+                    _release_or_quarantine_slot(slot, poisoned=slot_poisoned)
+
+                if raw_res.get("pre_dispatch_error"):
+                    fail_msg = str(raw_res.get("failure_reason") or "pre_dispatch_infra_error")
+                    with budget_lock:
+                        if infra_abort_reason is None:
+                            infra_abort_reason = f"{tid}:{arm}:{fail_msg}"
+                    with contextlib.suppress(OSError):
+                        ledger_f.unlink()
+                    raise RuntimeError(
+                        f"Pre-dispatch Docker infrastructure failure on ({tid}, {arm}) [0 model calls]: {fail_msg}"
+                    )
+
                 loc_disp += 1
 
                 raw_txt = str(raw_res.get("raw_response") or "")

@@ -21,8 +21,10 @@ from experiment.openspec_routed.v51_pair_runner import (
     _acquire_runner_lock,
     _atomic_write_json,
     _default_container_arm_executor,
+    _hard_teardown_compose_project,
     _prepare_stage2_runtime_bundle,
     _read_usage_or_none,
+    _reclaim_dead_slot_resources,
     assert_subnet_available,
     build_stage2_compose_doc,
     check_stage2_runtime,
@@ -322,22 +324,25 @@ class TestV51PairRuntime(unittest.TestCase):
                     raise OSError("simulated docker daemon down error")
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-            with mock.patch("experiment.openspec_routed.v51_pair_runner.assert_subnet_available", return_value=None):
-                with mock.patch("experiment.openspec_routed.v51_pair_runner.subprocess.run", side_effect=fake_subproc):
-                    res = _default_container_arm_executor({
-                        "task_id": tid,
-                        "arm": "S",
-                        "model_profile": "deepseek-flash",
-                        "prompt_path": str(prompt_f),
-                        "base_workspace": str(t_dir / "workspace"),
-                        "stage1_task_dir": str(t_dir),
-                        "arm_run_dir": str(tmp_p / "arm_run"),
-                        "runtime_bundle": rt,
-                        "slot": 33,
-                    })
+            with mock.patch("experiment.openspec_routed.v51_pair_runner.detect_active_docker_subnets", return_value=set()):
+                with mock.patch("experiment.openspec_routed.v51_pair_runner.assert_subnet_available", return_value=None):
+                    with mock.patch("experiment.openspec_routed.v51_pair_runner.subprocess.run", side_effect=fake_subproc):
+                        res = _default_container_arm_executor({
+                            "task_id": tid,
+                            "arm": "S",
+                            "model_profile": "deepseek-flash",
+                            "prompt_path": str(prompt_f),
+                            "base_workspace": str(t_dir / "workspace"),
+                            "stage1_task_dir": str(t_dir),
+                            "arm_run_dir": str(tmp_p / "arm_run"),
+                            "runtime_bundle": rt,
+                            "slot": 33,
+                        })
 
             # Original timeout error preserved despite cleanup OSError
             self.assertEqual(res["failure_reason"], f"timeout_{TIMEOUT_SECONDS_S2}s")
+            self.assertTrue(res["agent_dispatched"])
+            self.assertFalse(res["pre_dispatch_error"])
             self.assertIn("OSError", res["cleanup_error"])
             # Fallback extraction from agent.jsonl works (str, not Path)
             self.assertIn("from-jsonl", res["raw_response"])
@@ -371,6 +376,125 @@ class TestV51PairRuntime(unittest.TestCase):
                     max_runs=10,
                     expected_pilot_ids_sha256="0" * 64,
                 )
+
+
+    def test_pre_dispatch_proxy_timeout_and_hard_teardown_and_ledger_rollback(self) -> None:
+        """Pre-dispatch proxy timeout must NOT masquerade as host_timeout_990s or write COMPLETED fallback ledgers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            s1_root, tid = _setup_mock_stage1_root(tmp_p)
+            t_dir = s1_root / "train157__A_stage1/tasks" / tid
+            rt = _prepare_stage2_runtime_bundle(tmp_p / "rt", "deepseek-flash")
+            prompt_f = tmp_p / "prompt.txt"
+            prompt_f.write_text("dummy prompt", encoding="utf-8")
+
+            invoked_cmds: list[list[str]] = []
+
+            def fake_proxy_timeout(cmd, **kwargs):
+                invoked_cmds.append(list(cmd))
+                if "compose" in cmd and "up" in cmd:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=180)
+                if "compose" in cmd and "down" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"down failed")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch("experiment.openspec_routed.v51_pair_runner.detect_active_docker_subnets", return_value=set()):
+                with mock.patch("experiment.openspec_routed.v51_pair_runner.time.sleep", return_value=None):
+                    with mock.patch("experiment.openspec_routed.v51_pair_runner.subprocess.run", side_effect=fake_proxy_timeout):
+                        res = _default_container_arm_executor({
+                            "task_id": tid,
+                            "arm": "R",
+                            "model_profile": "deepseek-flash",
+                            "prompt_path": str(prompt_f),
+                            "base_workspace": str(t_dir / "workspace"),
+                            "stage1_task_dir": str(t_dir),
+                            "arm_run_dir": str(tmp_p / "arm_run"),
+                            "runtime_bundle": rt,
+                            "slot": 15,
+                        })
+
+            self.assertFalse(res["agent_dispatched"])
+            self.assertTrue(res["pre_dispatch_error"])
+            self.assertEqual(res["failure_reason"], "pre_dispatch_proxy_up_timeout_180s")
+            # Agent container `compose run` was NEVER invoked!
+            self.assertFalse(any("compose" in c and "run" in c for c in invoked_cmds))
+            # Hard fallback teardown invoked `docker rm -f` and `docker network rm` when `compose down` returned exit 1!
+            self.assertTrue(any(c[:3] == ["docker", "rm", "-f"] for c in invoked_cmds))
+            self.assertTrue(any(c[:3] == ["docker", "network", "rm"] for c in invoked_cmds))
+
+            # Verify execute_paired_stage2 rolls back un-dispatched ledger instead of writing COMPLETED fallback_to_p0!
+            mat_dir = tmp_p / "materials"
+            prepare_paired_stage2_arms(
+                stage1_model_root=s1_root, output_dir=mat_dir, task_ids=[tid], model_profile="deepseek-flash"
+            )
+            plan_f = mat_dir / "paired-plan.json"
+            pilot_f = tmp_p / "pilot-ids.json"
+            pilot_f.write_text(json.dumps([tid]), encoding="utf-8")
+            out_dir = tmp_p / "run_out"
+
+            def pre_dispatch_fail_exec(job: dict) -> dict:
+                return {
+                    "returncode": -1,
+                    "raw_response": "",
+                    "failure_reason": "pre_dispatch_subnet_collision:RuntimeError:collision",
+                    "cleanup_error": None,
+                    "agent_dispatched": False,
+                    "pre_dispatch_error": True,
+                    "slot_poisoned": True,
+                    "started_at": "2026-12-21T00:00:00Z",
+                    "finished_at": "2026-12-21T00:00:00Z",
+                    "elapsed_seconds": 0.0,
+                    "usage": None,
+                }
+
+            with self.assertRaises(RuntimeError):
+                execute_paired_stage2(
+                    plan_path=plan_f,
+                    pilot_ids_path=pilot_f,
+                    model_profile="deepseek-flash",
+                    output_dir=out_dir,
+                    authorize_live=True,
+                    executor_fn=pre_dispatch_fail_exec,
+                )
+            # Zero ledger files must remain after pre-dispatch rollback!
+            self.assertEqual(list((out_dir / "ledger").glob("*.json")), [])
+
+    def test_reclaim_dead_slot_resources_respects_running_containers(self) -> None:
+        # 1. Running container on slot 12 -> must NOT remove anything
+        def fake_running(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"] and "-a" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "v51-s2-r-foo-s12-agent-1\n", "")
+            raise AssertionError(f"Should not run cleanup when container active: {cmd}")
+
+        with mock.patch("experiment.openspec_routed.v51_pair_runner.subprocess.run", side_effect=fake_running):
+            self.assertEqual(_reclaim_dead_slot_resources(12), [])
+
+        # 2. Only dead container & orphan networks on slot 12 -> removes both, leaves slot 13 untouched
+        removed: list[list[str]] = []
+
+        def fake_dead(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"] and "-a" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "v51-s2-r-other-s13-agent-1\n", "")
+            if cmd[:3] == ["docker", "ps", "-a"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "v51-s2-r-foo-s12-baseline-detect-proxy-1\nv51-s2-r-other-s13-agent-1\n", ""
+                )
+            if cmd[:3] == ["docker", "network", "ls"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "v51-s2-r-foo-s12_baseline-detect-private\nv51-s2-r-foo-s12_baseline-detect-uplink\nv51-s2-r-other-s13_baseline-detect-private\n",
+                    "",
+                )
+            removed.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("experiment.openspec_routed.v51_pair_runner.subprocess.run", side_effect=fake_dead):
+            rec = _reclaim_dead_slot_resources(12)
+        self.assertIn("v51-s2-r-foo-s12-baseline-detect-proxy-1", rec)
+        self.assertIn("v51-s2-r-foo-s12_baseline-detect-private", rec)
+        self.assertIn("v51-s2-r-foo-s12_baseline-detect-uplink", rec)
+        self.assertFalse(any("s13" in " ".join(c) for c in removed))
 
 
 if __name__ == "__main__":
