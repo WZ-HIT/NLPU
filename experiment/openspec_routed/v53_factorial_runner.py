@@ -1140,11 +1140,11 @@ def run_v53_container_isolation_probe(*, sample_workspace: Path, model_profile: 
         scratch = root / "scratch"
         out_d = root / "out"
         inp_d = root / "inp"
-        for d in (ws, scratch, out_d, inp_d):
+        for d in (scratch, out_d, inp_d):
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(scratch, 0o777)
         os.chmod(out_d, 0o777)
-        _hardlink_or_copy_tree(sample_workspace, ws)
+        shutil.copytree(sample_workspace, ws)
         _prepare_native_workspace(ws, scratch)
         (inp_d / "task.md").write_text("## Title\nProbe\n\n## Body\nOffline isolation probe.\n", encoding="utf-8")
         _make_read_only_files(inp_d)
