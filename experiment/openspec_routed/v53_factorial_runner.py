@@ -1,0 +1,1302 @@
+"""v5.3 Physical-Capability-Gated 2x2 Factorial Runner, Telemetry Collector & Offline Isolation Probe.
+
+Key Guarantees:
+1. Physical Mount Capability Separation (`PORTABLE_V53_ENTRYPOINT`):
+   - `spec_only` (`F0`, `F1`): mounts `/run/v53-spec:ro` ONLY; container entrypoint asserts
+     `! -e /run/v53-verify` and `! -e /run/fv-runtime` (exits 68 on any capability leak).
+   - `spec_and_verify` (`F0_plus`, `F1_plus`): mounts `/run/v53-spec:ro`, `/run/v53-verify:ro`,
+     and optional `/run/fv-runtime:ro` (Z3).
+   - `bare_free_review` (`Phase 4.5` `E`, `E_plus`): mounts NEITHER `/run/v53-spec` NOR `/run/v53-verify`.
+2. Fail-Closed Preflight & Atomic Two-Phase Ledger (`DISPATCHED` -> `COMPLETED`):
+   - Never makes live model API calls unless `--authorize-live-models` is explicitly passed.
+   - Uses dedicated Docker IPAM subnets `10.248.<slot>.0/24` (private) and `10.249.<slot>.0/24` (uplink).
+   - Content-addressed `physical_key` deduplication: `F1` and `F1_plus` share identical physical keys
+     across `equal_370k` and `deployed_250k`, avoiding duplicate live API calls via `--shared-physical-ledger`.
+   - Handles unsealed Stage-1 `P0` tasks cleanly: executes `F0 / F0_plus` normally on all 197 tasks,
+     and records `MISSING_PREREQUISITE_P0` (`has_failure=True`, `0` API calls) on `F1 / F1_plus`.
+3. Process Telemetry & Spec Quality Extraction (11 Metrics + Automatic Quality Rates):
+   - Extracts all 11 process telemetry fields and automatic spec/modeling quality metrics from
+     `/scratch` artifacts before container workspace teardown.
+4. `--probe-isolation` Offline `--network none` Container Self-Test:
+   - Boots real `--network none` Docker containers (zero secrets, zero network, zero model calls)
+     across all mount modes to verify physical capability separation end-to-end.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from typing import Any, Callable
+
+import yaml
+
+from .external_baselines import (
+    NATIVE_TECH_DIRS,
+    PORTABLE_NATIVE_SHELL_ENV,
+    _prepare_native_workspace,
+    extract_last_agent_message_from_jsonl,
+    parse_native_final_response,
+    render_baseline_compose,
+)
+from .model_profiles import resolve_model_profile, resolve_secret_file, verify_profile_bundle
+from .multirepo_runner import (
+    AGENT_IMAGE,
+    BENCH,
+    FV_RUNTIME_DIR,
+    PORTABLE_SITECUSTOMIZE,
+    REFERENCE_SECURITY_TASK,
+    _hardlink_or_copy_tree,
+    _make_read_only_files,
+    detect_masked_benchmark_paths,
+    now_utc,
+    read_json,
+    sha256_file,
+    write_json,
+)
+from .v51_pair_runner import (
+    _atomic_write_json,
+    _empty_usage,
+    _is_strict_int,
+    _normalize_usage,
+    _read_usage_or_none,
+    _validate_slot_range,
+    assert_subnet_available,
+    detect_active_docker_subnets,
+)
+from .v51_paired_stage2 import apply_stage2_delta, parse_stage2_delta
+from .v53_factorial_prompts import (
+    FACTORIAL_ARMS,
+    TIMING_ABLATION_ARMS,
+    V53_FACTORIAL_PLAN_SCHEMA,
+    audit_four_arm_prompt_symmetry,
+    prepare_v53_factorial_materials,
+)
+
+BATCH_DIR = BENCH / "batch"
+PUBLIC_V5_SRC = BATCH_DIR / "public_v5"
+PUBLIC_V53_SPEC_SRC = BATCH_DIR / "public_v53"
+PUBLIC_V53_VERIFY_SRC = BATCH_DIR / "public_v53_verify"
+for _p in (str(BATCH_DIR), str(BENCH), str(PUBLIC_V5_SRC)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import identity_resolver as id_res  # type: ignore
+
+V53_PRIVATE_SUBNET_OCTET = 248
+V53_UPLINK_SUBNET_OCTET = 249
+
+V53ArmExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
+
+PORTABLE_V53_ENTRYPOINT = """#!/bin/sh
+set -eu
+
+test "${HOME:-}" = /run/sdd-home || {
+  echo "HOME must be a fresh /run/sdd-home tmpfs" >&2
+  exit 65
+}
+test -d /workspace || {
+  echo "/workspace mount missing" >&2
+  exit 66
+}
+test ! -e /workspace/test-intentions || {
+  echo "TI material must not be mounted in v5.3 factorial arms" >&2
+  exit 66
+}
+test ! -e /run/sdd-public || {
+  echo "/run/sdd-public must not be mounted in v5.3 factorial arms" >&2
+  exit 66
+}
+test ! -e /run/fv-tools || {
+  echo "Legacy /run/fv-tools must not be mounted in v5.3 factorial arms" >&2
+  exit 66
+}
+test -d /scratch && test -w /scratch || {
+  echo "/scratch must be writable" >&2
+  exit 66
+}
+test -d /output && test -w /output || {
+  echo "/output must be writable" >&2
+  exit 66
+}
+
+expect_mode="${V53_EXPECT_MODE:-unset}"
+case "$expect_mode" in
+  spec_only)
+    test -f /run/v53-spec/v53_tool.py || {
+      echo "spec_only arm missing /run/v53-spec/v53_tool.py" >&2
+      exit 68
+    }
+    test ! -e /run/v53-verify || {
+      echo "CAPABILITY VIOLATION: /run/v53-verify mounted inside spec_only arm!" >&2
+      exit 68
+    }
+    test ! -e /run/fv-runtime || {
+      echo "CAPABILITY VIOLATION: /run/fv-runtime mounted inside spec_only arm!" >&2
+      exit 68
+    }
+    ;;
+  spec_and_verify)
+    test -f /run/v53-spec/v53_tool.py || {
+      echo "spec_and_verify arm missing /run/v53-spec/v53_tool.py" >&2
+      exit 68
+    }
+    test -f /run/v53-verify/v53_verify.py || {
+      echo "spec_and_verify arm missing /run/v53-verify/v53_verify.py" >&2
+      exit 68
+    }
+    ;;
+  bare_free_review)
+    test ! -e /run/v53-spec && test ! -e /run/v53-verify && test ! -e /run/fv-runtime || {
+      echo "CAPABILITY VIOLATION: formal tools mounted inside bare_free_review arm!" >&2
+      exit 68
+    }
+    ;;
+  *)
+    echo "Unknown V53_EXPECT_MODE: $expect_mode" >&2
+    exit 68
+    ;;
+esac
+
+python3 - <<'PY'
+import glob
+import os
+from pathlib import Path
+
+assert os.statvfs("/workspace").f_flag & os.ST_RDONLY, "/workspace must be read-only"
+assert not (os.statvfs("/scratch").f_flag & os.ST_RDONLY), "/scratch must be writable"
+assert not (os.statvfs("/run/sdd-home").f_flag & os.ST_RDONLY), "HOME must be writable tmpfs"
+ws = Path("/workspace")
+assert any(ws.iterdir()), "/workspace is empty"
+for d in (".git", ".agents"):
+    p = ws / d
+    assert p.is_dir() and not any(p.iterdir()), f"/workspace/{d} must be an empty directory"
+sdd_bin = Path("/opt/sdd-tools")
+assert not sdd_bin.exists() or not any(sdd_bin.iterdir()), "/opt/sdd-tools must be masked"
+opt_scrapy = Path("/opt/scrapy-source")
+assert not opt_scrapy.exists() or not any(opt_scrapy.iterdir()), "/opt/scrapy-source must be masked"
+
+bench_prefixes = (
+    "scrapy", "requests", "requests_file", "pandas", "matplotlib",
+    "mpl_toolkits", "pylab", "ansible", "ansible_test", "django",
+    "sklearn", "scikit_learn", "click", "fastapi", "networkx",
+)
+scan_roots = ["/opt", "/tmp"] + sorted(glob.glob("/usr/local/lib/python*")) + sorted(glob.glob("/usr/lib/python*"))
+for scan_root in scan_roots:
+    if not os.path.isdir(scan_root):
+        continue
+    for r, dirs, files in os.walk(scan_root):
+        if r == "/opt/agent" or r.startswith("/opt/agent/"):
+            dirs[:] = []
+            continue
+        base = os.path.basename(r).lower()
+        if base == "scrapy-source" or any(
+            base == p or base.startswith(p + "-") or base.startswith(p + ".")
+            for p in bench_prefixes
+        ):
+            leaked = [fn for fn in files if fn.endswith((".py", ".pyc", ".pyo", ".so"))]
+            if leaked:
+                raise SystemExit(f"Container isolation violation at {r}: {leaked[:5]}")
+PY
+
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$CODEX_HOME"
+marker="$HOME/.v53-stage-started"
+( set -C; printf '%s\\n' "v53:${expect_mode}" > "$marker" ) 2>/dev/null || {
+  echo "HOME is not fresh; refusing session reuse" >&2
+  exit 67
+}
+
+umask 077
+exec "$@"
+"""
+
+
+@contextlib.contextmanager
+def _acquire_v53_lock(output_dir: Path):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = output_dir / ".v53-factorial-runner.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another v53_factorial_runner instance holds lock {lock_path}") from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps({"pid": os.getpid(), "locked_at": now_utc()}) + "\n")
+        fh.flush()
+        yield lock_path
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
+def prepare_v53_runtime_bundle(
+    *,
+    runtime_root: Path,
+    model_profile: str,
+    rollout_limit_tokens: int,
+    reminder_tokens: list[int],
+) -> dict[str, Path]:
+    """Prepare isolated read-only Codex runtime config for a specific `(model_profile, rollout_limit_tokens)`."""
+    spec = resolve_model_profile(model_profile)
+    tag = f"{spec.profile_name}_{rollout_limit_tokens}"
+    runtime_dst = runtime_root / f"runtime_{tag}"
+    sec_dir = runtime_root / f"security_{spec.profile_name}"
+    tools_dir = runtime_root / "v53_tools"
+    spec_tool_dst = tools_dir / "v53_spec"
+    verify_tool_dst = tools_dir / "v53_verify"
+
+    if not runtime_dst.exists():
+        src_runtime = BENCH / "environments/agent-runtime/codex-0.153.4_node-24.20.0_uv-0.12.10_linux-amd64/config-templates"
+        shutil.copytree(src_runtime, runtime_dst)
+        cfg_toml = runtime_dst / "config.toml"
+        txt = cfg_toml.read_text(encoding="utf-8")
+        assert "limit_tokens = 100000" in txt
+        txt = txt.replace("limit_tokens = 100000", f"limit_tokens = {rollout_limit_tokens}")
+        txt = txt.replace("[25000, 10000]", str(reminder_tokens))
+        cfg_toml.write_text(txt, encoding="utf-8")
+        parsed = tomllib.loads(cfg_toml.read_text(encoding="utf-8"))
+        assert parsed["features"]["rollout_budget"]["limit_tokens"] == rollout_limit_tokens
+        assert parsed["features"]["rollout_budget"]["reminder_at_remaining_tokens"] == reminder_tokens
+        verify_profile_bundle(spec, runtime_dst, BENCH)
+        _make_read_only_files(runtime_dst)
+
+    if not sec_dir.exists():
+        sec_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REFERENCE_SECURITY_TASK / "compose/security/seccomp.json", sec_dir / "seccomp.json")
+        shutil.copy2(BENCH / spec.haproxy_cfg_relpath, sec_dir / "haproxy.cfg")
+        ep_f = sec_dir / "v53-entrypoint.sh"
+        ep_f.write_text(PORTABLE_V53_ENTRYPOINT, encoding="utf-8")
+        ep_f.chmod(0o555)
+        nse_f = sec_dir / "native-shell-env.sh"
+        nse_f.write_text(PORTABLE_NATIVE_SHELL_ENV, encoding="utf-8")
+        nse_f.chmod(0o444)
+        sc_f = sec_dir / "sitecustomize.py"
+        sc_f.write_text(PORTABLE_SITECUSTOMIZE, encoding="utf-8")
+        sc_f.chmod(0o444)
+        _make_read_only_files(sec_dir)
+
+    if not spec_tool_dst.exists():
+        shutil.copytree(PUBLIC_V53_SPEC_SRC, spec_tool_dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        _make_read_only_files(spec_tool_dst)
+
+    if not verify_tool_dst.exists():
+        shutil.copytree(PUBLIC_V53_VERIFY_SRC, verify_tool_dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        _make_read_only_files(verify_tool_dst)
+
+    return {
+        "runtime_dir": runtime_dst,
+        "seccomp_path": sec_dir / "seccomp.json",
+        "haproxy_cfg_path": sec_dir / "haproxy.cfg",
+        "entrypoint_path": sec_dir / "v53-entrypoint.sh",
+        "sitecustomize_path": sec_dir / "sitecustomize.py",
+        "v53_spec_dir": spec_tool_dst,
+        "v53_verify_dir": verify_tool_dst,
+    }
+
+
+def build_v53_compose_doc(
+    *,
+    project_name: str,
+    task_id: str,
+    model_profile: str,
+    mount_mode: str,
+    workspace_dir: Path,
+    task_input_dir: Path,
+    output_dir: Path,
+    scratch_dir: Path,
+    runtime_bundle: dict[str, Path],
+    slot: int,
+    include_secret: bool = True,
+) -> dict[str, Any]:
+    """Build Compose configuration enforcing physical capability mounts (`/run/v53-spec` vs `/run/v53-verify`)."""
+    if mount_mode not in {"spec_only", "spec_and_verify", "bare_free_review"}:
+        raise ValueError(f"Invalid mount_mode: {mount_mode!r}")
+
+    spec = resolve_model_profile(model_profile)
+    masked = detect_masked_benchmark_paths()
+    doc = render_baseline_compose(
+        baseline_method="native",
+        project_name=project_name,
+        task_id=task_id,
+        workspace_dir=workspace_dir,
+        planning_dir=None,
+        scratch_dir=scratch_dir,
+        task_input_dir=task_input_dir,
+        output_dir=output_dir,
+        runtime_dir=runtime_bundle["runtime_dir"],
+        public_detect_dir=None,
+        seccomp_path=runtime_bundle["seccomp_path"],
+        haproxy_cfg_path=runtime_bundle["haproxy_cfg_path"],
+        entrypoint_path=runtime_bundle["entrypoint_path"],
+        sitecustomize_path=runtime_bundle["sitecustomize_path"],
+        subnet_octet=slot,
+        masked_site_packages=masked,
+        include_secret=include_secret,
+        model_profile=spec.profile_name,
+    )
+
+    # Rewrite IPAM subnets to `10.248.<slot>.0/24` (private) and `10.249.<slot>.0/24` (uplink)
+    priv_prefix = f"10.{V53_PRIVATE_SUBNET_OCTET}.{slot}."
+    doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"] = f"{priv_prefix}0/24"
+    doc["networks"]["baseline-detect-uplink"]["ipam"] = {
+        "config": [{"subnet": f"10.{V53_UPLINK_SUBNET_OCTET}.{slot}.0/24"}]
+    }
+    doc["services"]["baseline-detect-proxy"]["networks"]["baseline-detect-private"]["ipv4_address"] = f"{priv_prefix}2"
+    agent_svc = doc["services"]["baseline-detect-agent"]
+    agent_svc["networks"]["baseline-detect-private"]["ipv4_address"] = f"{priv_prefix}3"
+    agent_svc["extra_hosts"] = [f"{spec.provider_host}={priv_prefix}2"]
+
+    # Inject `V53_EXPECT_MODE` and exact physical tool mounts
+    env = agent_svc.setdefault("environment", {})
+    if isinstance(env, dict):
+        env["V53_EXPECT_MODE"] = mount_mode
+        if mount_mode == "spec_and_verify" and FV_RUNTIME_DIR.is_dir():
+            env["FV_RUNTIME_DIR"] = "/run/fv-runtime"
+    elif isinstance(env, list):
+        env.append(f"V53_EXPECT_MODE={mount_mode}")
+        if mount_mode == "spec_and_verify" and FV_RUNTIME_DIR.is_dir():
+            env.append("FV_RUNTIME_DIR=/run/fv-runtime")
+
+    vols: list[Any] = agent_svc.setdefault("volumes", [])
+    if mount_mode in {"spec_only", "spec_and_verify"}:
+        vols.append(f"{runtime_bundle['v53_spec_dir']}:/run/v53-spec:ro")
+    if mount_mode == "spec_and_verify":
+        vols.append(f"{runtime_bundle['v53_verify_dir']}:/run/v53-verify:ro")
+        if FV_RUNTIME_DIR.is_dir():
+            vols.append(f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro")
+
+    return doc
+
+
+def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> dict[str, Any]:
+    """Extract all 11 process telemetry fields & automatic spec/modeling quality rates from `/scratch`."""
+    telemetry: dict[str, Any] = {
+        "clause_total_count": 0,
+        "clause_formalized_count": 0,
+        "formalizability_rate": 0.0,
+        "unsupported_assumption_count": 0,
+        "unsupported_assumption_rate": 0.0,
+        "searched_candidate_method_count": 0,
+        "origin_bound_method_count": 0,
+        "origin_resolution_rate": 0.0,
+        "verifier_invocation_count": 0,
+        "satisfiability_rate": None,
+        "proven_conflict_count": 0,
+        "valid_weak_witness_count": 0,
+        "preserved_counterevidence_count": 0,
+        "unknown_verdict_count": 0,
+        "post_verify_research_rounds": 0,
+        "post_verify_new_candidate_count": 0,
+        "final_evidence_backed_method_count": 0,
+        "valid_contract_produced": False,
+    }
+    if not scratch_dir.is_dir():
+        return telemetry
+
+    vc_p = scratch_dir / "validated_contract.json"
+    c_p = scratch_dir / "contract.json"
+    if vc_p.is_file():
+        try:
+            vc = read_json(vc_p)
+            telemetry["valid_contract_produced"] = bool(vc.get("ok"))
+            qm = vc.get("quality_metrics") or {}
+            telemetry["clause_total_count"] = int(qm.get("clause_total_count") or 0)
+            telemetry["clause_formalized_count"] = int(qm.get("clause_formalized_p0_p1_count") or 0)
+            telemetry["formalizability_rate"] = float(qm.get("formalizability_rate") or 0.0)
+            telemetry["unsupported_assumption_count"] = int(qm.get("unsupported_assumption_count") or 0)
+            telemetry["unsupported_assumption_rate"] = float(qm.get("unsupported_assumption_rate") or 0.0)
+        except Exception:
+            pass
+    elif c_p.is_file():
+        try:
+            raw_c = read_json(c_p)
+            telemetry["clause_total_count"] = len(raw_c.get("clauses") or []) if isinstance(raw_c, dict) else 0
+        except Exception:
+            pass
+
+    seen_modeled_ids: set[str] = set()
+    seen_origin_ids: set[str] = set()
+    tm_p = scratch_dir / "test_models.json"
+    if tm_p.is_file():
+        try:
+            tmd = read_json(tm_p)
+            for m in tmd.get("test_models") or []:
+                seen_modeled_ids.add(str(m["test_id"]))
+                if m.get("has_verified_call_origin"):
+                    seen_origin_ids.add(str(m["test_id"]))
+        except Exception:
+            pass
+
+    # Parse append-only `.v53_telemetry.jsonl` to capture multi-round searches & post-verify discoveries
+    tlog_p = scratch_dir / ".v53_telemetry.jsonl"
+    seen_verify_yet = False
+    pre_verify_cands: set[str] = set()
+    post_verify_cands: set[str] = set()
+    post_verify_rounds = 0
+    verify_calls = 0
+
+    if tlog_p.is_file():
+        try:
+            for ln in tlog_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not ln.strip():
+                    continue
+                ev = json.loads(ln)
+                ename = str(ev.get("event") or "")
+                if ename == "model_tests":
+                    ids = {str(x) for x in (ev.get("modeled_test_ids") or [])}
+                    seen_modeled_ids.update(ids)
+                    if seen_verify_yet:
+                        new_after = ids - pre_verify_cands - post_verify_cands
+                        if new_after:
+                            post_verify_rounds += 1
+                            post_verify_cands.update(new_after)
+                    else:
+                        pre_verify_cands.update(ids)
+                elif ename == "machine_verify_check":
+                    verify_calls += 1
+                    seen_verify_yet = True
+                elif ename == "update_obligations" and not seen_verify_yet:
+                    # For spec-only arms (F0/F1), track post-round-1 search iterations symmetrically
+                    it_num = int(ev.get("iteration") or 0)
+                    if it_num >= 2:
+                        post_verify_rounds = max(post_verify_rounds, it_num - 1)
+        except Exception:
+            pass
+
+    evidence_backed_ids: set[str] = set()
+    vr_p = scratch_dir / "verification_report.json"
+    if vr_p.is_file():
+        try:
+            vrd = read_json(vr_p)
+            vm = vrd.get("verification_metrics") or {}
+            telemetry["satisfiability_rate"] = vm.get("satisfiability_rate")
+            telemetry["proven_conflict_count"] = int(vm.get("proven_conflict_count") or 0)
+            telemetry["valid_weak_witness_count"] = int(vm.get("valid_weak_witness_count") or 0)
+            telemetry["preserved_counterevidence_count"] = int(vm.get("preserved_counterevidence_count") or 0)
+            telemetry["unknown_verdict_count"] = int(vm.get("unknown_count") or 0)
+            for tid, tsum in (vrd.get("per_test_summary") or {}).items():
+                if tsum.get("has_conflict") or tsum.get("has_weak_assertion_witness") or tsum.get("is_extension_owner"):
+                    evidence_backed_ids.add(str(tid))
+        except Exception:
+            pass
+
+    mat_p = scratch_dir / "obligation_matrix.json"
+    if mat_p.is_file():
+        try:
+            matd = read_json(mat_p)
+            seen_modeled_ids.update(str(x) for x in (matd.get("discovered_candidates") or []))
+            for tid, csum in (matd.get("candidate_joint_summary") or {}).items():
+                if csum.get("overall_recommendation") in {
+                    "HIGH_PRIORITY_LOCALIZE_AND_PROTECT",
+                    "RETAIN_AND_VERIFY_WEAK_ASSERTION_UPDATE",
+                    "RETAIN_AND_CHECK_IN_PLACE_EXTENSION",
+                }:
+                    evidence_backed_ids.add(str(tid))
+            hist = matd.get("history") or []
+            if not seen_verify_yet and len(hist) >= 2:
+                post_verify_cands.update(
+                    cid for h in hist[1:] for cid in (h.get("newly_discovered_ids") or [])
+                )
+        except Exception:
+            pass
+
+    n_searched = len(seen_modeled_ids)
+    n_orig = len(seen_origin_ids)
+    telemetry["searched_candidate_method_count"] = n_searched
+    telemetry["origin_bound_method_count"] = max(telemetry["origin_bound_method_count"], n_orig)
+    telemetry["origin_resolution_rate"] = round(n_orig / n_searched, 4) if n_searched else 0.0
+    telemetry["verifier_invocation_count"] = verify_calls
+    telemetry["post_verify_research_rounds"] = post_verify_rounds
+    telemetry["post_verify_new_candidate_count"] = len(post_verify_cands)
+    telemetry["final_evidence_backed_method_count"] = len(set(final_pred) & evidence_backed_ids)
+    return telemetry
+
+
+def parse_and_canonicalize_v53_output(
+    *,
+    stage: str,
+    repo_root: Path,
+    raw_text: str,
+    canonical_p0: list[str],
+    container_error: str | None,
+) -> dict[str, Any]:
+    """Canonicalize Stage-1 (`{"testcases": [...]}`) or Stage-2 (`{"add": [...], "remove": [...]}`) outputs."""
+    # Sanitize raw unescaped backslashes inside JSON notes/paths before parsing
+    cleaned = re.sub(r'\\(?!(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))', r"\\\\", raw_text or "")
+
+    if stage == "stage1":
+        if container_error and not cleaned.strip():
+            return {
+                "sealed": False,
+                "has_failure": True,
+                "failure_reason": container_error,
+                "final_pred": [],
+                "raw_candidates": [],
+                "valid_add": [],
+                "valid_remove": [],
+                "fallback_to_p0": False,
+            }
+        try:
+            raw_tc = parse_native_final_response(cleaned)
+        except ValueError as exc:
+            return {
+                "sealed": False,
+                "has_failure": True,
+                "failure_reason": container_error or f"stage1_parse_error:{exc}",
+                "final_pred": [],
+                "raw_candidates": [],
+                "valid_add": [],
+                "valid_remove": [],
+                "fallback_to_p0": False,
+            }
+        resolved = id_res.resolve_test_identity_list(repo_root, raw_tc) if raw_tc else {"canonical_p0": []}
+        canon = sorted(set(resolved["canonical_p0"]))
+        return {
+            "sealed": True,
+            "has_failure": False,
+            "failure_reason": None,
+            "final_pred": canon,
+            "raw_candidates": raw_tc,
+            "valid_add": [],
+            "valid_remove": [],
+            "fallback_to_p0": False,
+        }
+
+    # Stage 2 delta merge (`F1`, `F1_plus`, `E`, `E_plus`)
+    delta, parse_err = parse_stage2_delta(cleaned)
+    if delta is None:
+        return {
+            "sealed": True,
+            "has_failure": True,
+            "failure_reason": container_error or f"stage2_parse_error:{parse_err}",
+            "final_pred": list(canonical_p0),
+            "raw_candidates": [],
+            "valid_add": [],
+            "valid_remove": [],
+            "fallback_to_p0": True,
+        }
+    merged = apply_stage2_delta(repo_root=repo_root, canonical_p0=canonical_p0, delta=delta)
+    return {
+        "sealed": True,
+        "has_failure": False,
+        "failure_reason": None,
+        "final_pred": list(merged["p1"]),
+        "raw_candidates": list(delta.get("add") or []),
+        "valid_add": list(merged["valid_add"]),
+        "valid_remove": list(merged["valid_remove"]),
+        "fallback_to_p0": False,
+    }
+
+
+def preflight_v53_factorial_run(
+    *,
+    plan_path: Path,
+    task_ids_path: Path,
+    model_profile: str,
+    max_runs: int,
+    max_parallel: int = 1,
+    slot_base: int = 10,
+    expected_plan_sha256: str | None = None,
+    expected_task_ids_sha256: str | None = None,
+    shared_physical_ledger_dir: Path | None = None,
+    require_credentials: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed preflight checking plan, prompt symmetry, SHA-256s, physical dedup count, and budget."""
+    if not _is_strict_int(max_runs) or max_runs <= 0:
+        raise ValueError(f"max_runs must be a positive integer, got {max_runs!r}")
+    _validate_slot_range(slot_base, max_parallel)
+
+    if not plan_path.is_file():
+        raise FileNotFoundError(f"Missing plan: {plan_path}")
+    if not task_ids_path.is_file():
+        raise FileNotFoundError(f"Missing task_ids file: {task_ids_path}")
+
+    actual_plan_sha = sha256_file(plan_path)
+    if expected_plan_sha256 and actual_plan_sha != expected_plan_sha256:
+        raise RuntimeError(f"Plan SHA-256 mismatch: expected {expected_plan_sha256}, got {actual_plan_sha}")
+    actual_ids_sha = sha256_file(task_ids_path)
+    if expected_task_ids_sha256 and actual_ids_sha != expected_task_ids_sha256:
+        raise RuntimeError(f"task_ids SHA-256 mismatch: expected {expected_task_ids_sha256}, got {actual_ids_sha}")
+
+    spec = resolve_model_profile(model_profile)
+    plan = read_json(plan_path)
+    if plan.get("model_profile") != spec.profile_name:
+        raise RuntimeError(f"Model profile mismatch: plan={plan.get('model_profile')!r} != {spec.profile_name!r}")
+
+    schema = str(plan.get("schema") or "")
+    if schema not in {V53_FACTORIAL_PLAN_SCHEMA, "v53-phase45-timing-plan-v1"}:
+        raise RuntimeError(f"Unsupported v5.3 plan schema: {schema!r}")
+
+    active_arms = tuple(plan.get("arms") or ())
+    if schema == V53_FACTORIAL_PLAN_SCHEMA and active_arms != FACTORIAL_ARMS:
+        raise RuntimeError(f"Expected arms {list(FACTORIAL_ARMS)}, got {list(active_arms)}")
+    if schema == "v53-phase45-timing-plan-v1" and active_arms != TIMING_ABLATION_ARMS:
+        raise RuntimeError(f"Expected timing arms {list(TIMING_ABLATION_ARMS)}, got {list(active_arms)}")
+
+    selected_ids = read_json(task_ids_path)
+    if not isinstance(selected_ids, list) or not selected_ids or len(selected_ids) != len(set(selected_ids)):
+        raise ValueError("task_ids JSON must be a non-empty list of unique task_id strings")
+
+    if require_credentials:
+        secret = resolve_secret_file(spec)
+        if not secret.is_file() or secret.stat().st_size == 0:
+            raise RuntimeError(f"Missing or empty credential file: {secret}")
+
+    existing_phys_keys: set[str] = set()
+    if shared_physical_ledger_dir and shared_physical_ledger_dir.is_dir():
+        for pf in shared_physical_ledger_dir.glob("phys_*.json"):
+            try:
+                pdoc = read_json(pf)
+                if pdoc.get("state") == "COMPLETED" and pdoc.get("physical_key"):
+                    existing_phys_keys.add(str(pdoc["physical_key"]))
+            except Exception:
+                pass
+
+    items_by_tid = {str(it["task_id"]): it for it in (plan.get("items") or [])}
+    materials_dir = plan_path.parent
+    arm_configs = plan["arm_configs"]
+
+    validated_items: list[dict[str, Any]] = []
+    unique_new_phys_keys: set[str] = set()
+    skipped_missing_p0 = 0
+    reused_from_shared_ledger = 0
+
+    for tid in selected_ids:
+        if tid not in items_by_tid:
+            raise KeyError(f"Task {tid!r} missing from {plan_path}")
+        it = items_by_tid[tid]
+        ws = Path(it["stage1_task_dir"]) / "workspace"
+        tmd = Path(it["stage1_task_dir"]) / "experiment-inputs/task.md"
+        if not ws.is_dir() or not tmd.is_file() or sha256_file(tmd) != it.get("task_md_sha256"):
+            raise RuntimeError(f"Workspace or task.md hash verification failed for {tid}")
+
+        prompts_loaded: dict[str, str] = {}
+        prompt_paths: dict[str, Path] = {}
+        for arm in active_arms:
+            pf = materials_dir / f"arm_{arm}" / "tasks" / tid / "prompt.txt"
+            if not pf.is_file() or sha256_file(pf) != (it.get("prompt_sha256_by_arm") or {}).get(arm):
+                raise RuntimeError(f"Prompt missing or SHA-256 mismatch for ({tid}, {arm})")
+            prompts_loaded[arm] = pf.read_text(encoding="utf-8")
+            prompt_paths[arm] = pf
+
+            acfg = arm_configs[arm]
+            p0_ok = (
+                bool((it.get("prerequisite_p0_sealed_by_arm") or {}).get(arm, True))
+                if schema == "v53-phase45-timing-plan-v1"
+                else (True if acfg["stage"] == "stage1" else bool(it.get("prerequisite_p0_sealed", True)))
+            )
+            pkey = (it.get("physical_key_by_arm") or {}).get(arm)
+            if not p0_ok or pkey is None:
+                skipped_missing_p0 += 1
+            elif pkey in existing_phys_keys:
+                reused_from_shared_ledger += 1
+            else:
+                unique_new_phys_keys.add(str(pkey))
+
+        if schema == V53_FACTORIAL_PLAN_SCHEMA:
+            sym = audit_four_arm_prompt_symmetry(prompts_loaded)
+            if not sym["ok"]:
+                raise RuntimeError(f"Symmetry audit failed during preflight on {tid}: {sym['errors']}")
+
+        validated_items.append({**it, "_prompt_paths": prompt_paths, "_workspace": ws, "_task_md": tmd})
+
+    if len(unique_new_phys_keys) > max_runs:
+        raise RuntimeError(
+            f"Budget cap exceeded: {len(unique_new_phys_keys)} new physical runs required > max_runs={max_runs}"
+        )
+
+    return {
+        "status": "PREFLIGHT_PASS",
+        "plan_schema": schema,
+        "budget_regime": plan.get("budget_regime"),
+        "model_profile": spec.profile_name,
+        "plan_sha256": actual_plan_sha,
+        "task_ids_sha256": actual_ids_sha,
+        "arms": list(active_arms),
+        "arm_configs": arm_configs,
+        "task_count": len(validated_items),
+        "logical_arm_total": len(validated_items) * len(active_arms),
+        "new_unique_physical_runs": len(unique_new_phys_keys),
+        "reused_from_shared_physical_ledger": reused_from_shared_ledger,
+        "skipped_missing_prerequisite_p0": skipped_missing_p0,
+        "max_runs": max_runs,
+        "items": validated_items,
+    }
+
+
+def execute_v53_factorial_arms(
+    *,
+    plan_path: Path,
+    task_ids_path: Path,
+    model_profile: str,
+    output_dir: Path,
+    max_runs: int,
+    max_parallel: int = 1,
+    slot_base: int = 10,
+    authorize_live: bool = False,
+    expected_plan_sha256: str | None = None,
+    expected_task_ids_sha256: str | None = None,
+    shared_physical_ledger_dir: Path | None = None,
+    executor_fn: V53ArmExecutorFn | None = None,
+) -> dict[str, Any]:
+    """Execute (or preflight-only) v5.3 factorial arms with atomic ledger, physical dedup, and 11-metric telemetry."""
+    pre = preflight_v53_factorial_run(
+        plan_path=plan_path,
+        task_ids_path=task_ids_path,
+        model_profile=model_profile,
+        max_runs=max_runs,
+        max_parallel=max_parallel,
+        slot_base=slot_base,
+        expected_plan_sha256=expected_plan_sha256,
+        expected_task_ids_sha256=expected_task_ids_sha256,
+        shared_physical_ledger_dir=shared_physical_ledger_dir,
+        require_credentials=(authorize_live and executor_fn is None),
+    )
+    if not authorize_live:
+        return {
+            **{k: v for k, v in pre.items() if k != "items"},
+            "live_model_calls_made": 0,
+            "note": "Preflight passed. Pass --authorize-live-models to dispatch runs.",
+        }
+
+    with _acquire_v53_lock(output_dir):
+        phys_ledger_dir = output_dir / "physical-ledger"
+        logical_ledger_dir = output_dir / "logical-ledger"
+        runtime_root = output_dir / "runtime-bundles"
+        phys_ledger_dir.mkdir(parents=True, exist_ok=True)
+        logical_ledger_dir.mkdir(parents=True, exist_ok=True)
+
+        # Prepare runtime bundles per unique `(rollout_limit_tokens, reminder_tokens)`
+        rt_by_limit: dict[int, dict[str, Path]] = {}
+        if executor_fn is None:
+            for acfg in pre["arm_configs"].values():
+                lim = int(acfg["rollout_limit_tokens"])
+                if lim not in rt_by_limit:
+                    rt_by_limit[lim] = prepare_v53_runtime_bundle(
+                        runtime_root=runtime_root,
+                        model_profile=pre["model_profile"],
+                        rollout_limit_tokens=lim,
+                        reminder_tokens=list(acfg["reminder_tokens"]),
+                    )
+
+        phys_lock = threading.Lock()
+        dispatched_phys = 0
+
+        def _load_completed_phys(pkey: str) -> dict[str, Any] | None:
+            for ldir in ([phys_ledger_dir] + ([shared_physical_ledger_dir] if shared_physical_ledger_dir else [])):
+                fp = ldir / f"{pkey}.json"
+                if fp.is_file():
+                    doc = read_json(fp)
+                    if doc.get("state") == "COMPLETED":
+                        return doc
+                    if ldir == phys_ledger_dir and doc.get("state") == "DISPATCHED":
+                        raise RuntimeError(f"Physical key {pkey} is PENDING_RECONCILIATION in {fp}; refusing silent re-dispatch.")
+            return None
+
+        slot_q: queue.Queue[int] = queue.Queue()
+        for s in range(slot_base, slot_base + max_parallel):
+            slot_q.put(s)
+
+        def _run_one_task(it: dict[str, Any]) -> dict[str, Any]:
+            nonlocal dispatched_phys
+            tid = str(it["task_id"])
+            arms_out: dict[str, Any] = {}
+
+            for arm in it["arm_execution_order"]:
+                acfg = pre["arm_configs"][arm]
+                stage = str(acfg["stage"])
+                p0_list = (
+                    list((it.get("p0_by_arm") or {}).get(arm) or [])
+                    if pre["plan_schema"] == "v53-phase45-timing-plan-v1"
+                    else list(it.get("canonical_p0") or [])
+                )
+                p0_ok = (
+                    bool((it.get("prerequisite_p0_sealed_by_arm") or {}).get(arm, True))
+                    if pre["plan_schema"] == "v53-phase45-timing-plan-v1"
+                    else (True if stage == "stage1" else bool(it.get("prerequisite_p0_sealed", True)))
+                )
+                pkey = (it.get("physical_key_by_arm") or {}).get(arm)
+                log_file = logical_ledger_dir / f"{pre['model_profile']}__{tid}__{arm}.json"
+
+                if not p0_ok or pkey is None:
+                    rec = {
+                        "arm": arm,
+                        "stage": stage,
+                        "status": "MISSING_PREREQUISITE_P0",
+                        "sealed": False,
+                        "has_failure": True,
+                        "missing_prerequisite_p0": True,
+                        "failure_reason": "stage1_native_p0_unsealed",
+                        "final_pred": [],
+                        "valid_add": [],
+                        "valid_remove": [],
+                        "fallback_to_p0": False,
+                        "dispatched_physically": False,
+                        "physical_key": None,
+                        "prompt_sha256": it["prompt_sha256_by_arm"][arm],
+                        "usage": _empty_usage("none"),
+                        "telemetry": extract_v53_scratch_telemetry(Path("/nonexistent"), []),
+                    }
+                    _atomic_write_json(log_file, rec)
+                    arms_out[arm] = rec
+                    continue
+
+                with phys_lock:
+                    cached_phys = _load_completed_phys(pkey)
+                    need_dispatch = (cached_phys is None)
+                    if need_dispatch:
+                        if dispatched_phys >= max_runs:
+                            raise RuntimeError(f"max_runs={max_runs} reached before dispatching ({tid}, {arm})")
+                        dispatched_phys += 1
+                        _atomic_write_json(
+                            phys_ledger_dir / f"{pkey}.json",
+                            {
+                                "state": "DISPATCHED",
+                                "physical_key": pkey,
+                                "task_id": tid,
+                                "source_arm": arm,
+                                "dispatched_at": now_utc(),
+                            },
+                        )
+
+                if not need_dispatch and cached_phys is not None:
+                    rec = {
+                        **cached_phys["result"],
+                        "arm": arm,
+                        "dispatched_physically": False,
+                        "reused_from_physical_key": pkey,
+                    }
+                    _atomic_write_json(log_file, rec)
+                    arms_out[arm] = rec
+                    continue
+
+                slot = slot_q.get()
+                try:
+                    run_dir = output_dir / "runs" / tid / arm
+                    scratch_dir = run_dir / "scratch"
+                    scratch_dir.mkdir(parents=True, exist_ok=True)
+                    job = {
+                        "task_id": tid,
+                        "arm": arm,
+                        "stage": stage,
+                        "mount_mode": acfg["mount_mode"],
+                        "rollout_limit_tokens": int(acfg["rollout_limit_tokens"]),
+                        "timeout_seconds": int(acfg["timeout_seconds"]),
+                        "model_profile": pre["model_profile"],
+                        "base_workspace": it["_workspace"],
+                        "stage1_task_dir": it["stage1_task_dir"],
+                        "prompt_path": it["_prompt_paths"][arm],
+                        "canonical_p0": p0_list,
+                        "arm_run_dir": run_dir,
+                        "scratch_dir": scratch_dir,
+                        "runtime_bundle": rt_by_limit.get(int(acfg["rollout_limit_tokens"])),
+                        "slot": slot,
+                    }
+                    exec_fn = executor_fn or _default_v53_container_executor
+                    raw_exec = exec_fn(job)
+                finally:
+                    slot_q.put(slot)
+
+                parsed_out = parse_and_canonicalize_v53_output(
+                    stage=stage,
+                    repo_root=Path(it["_workspace"]),
+                    raw_text=str(raw_exec.get("raw_response") or ""),
+                    canonical_p0=p0_list,
+                    container_error=raw_exec.get("failure_reason"),
+                )
+                telemetry = extract_v53_scratch_telemetry(run_dir / "scratch", parsed_out["final_pred"])
+                usage = _normalize_usage(raw_exec.get("usage"))
+
+                res_rec = {
+                    "arm": arm,
+                    "stage": stage,
+                    "mount_mode": acfg["mount_mode"],
+                    "status": "FAILED_FALLBACK" if parsed_out["has_failure"] else "OK",
+                    "sealed": parsed_out["sealed"],
+                    "has_failure": parsed_out["has_failure"],
+                    "missing_prerequisite_p0": False,
+                    "failure_reason": parsed_out["failure_reason"],
+                    "final_pred": parsed_out["final_pred"],
+                    "valid_add": parsed_out["valid_add"],
+                    "valid_remove": parsed_out["valid_remove"],
+                    "fallback_to_p0": parsed_out["fallback_to_p0"],
+                    "dispatched_physically": True,
+                    "reused_from_physical_key": None,
+                    "physical_key": pkey,
+                    "prompt_sha256": it["prompt_sha256_by_arm"][arm],
+                    "elapsed_seconds": raw_exec.get("elapsed_seconds"),
+                    "started_at": raw_exec.get("started_at"),
+                    "finished_at": raw_exec.get("finished_at"),
+                    "usage": usage,
+                    "telemetry": telemetry,
+                }
+                _atomic_write_json(
+                    phys_ledger_dir / f"{pkey}.json",
+                    {
+                        "state": "COMPLETED",
+                        "physical_key": pkey,
+                        "completed_at": now_utc(),
+                        "result": res_rec,
+                    },
+                )
+                _atomic_write_json(log_file, res_rec)
+                arms_out[arm] = res_rec
+
+            return {
+                "task_id": tid,
+                "dataset": it["dataset"],
+                "prerequisite_p0_sealed": it.get("prerequisite_p0_sealed", True),
+                "canonical_p0": it.get("canonical_p0") or [],
+                "arms": {a: arms_out[a] for a in pre["arms"]},
+            }
+
+        results_by_tid: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+            futs = {pool.submit(_run_one_task, it): it["task_id"] for it in pre["items"]}
+            for fut in as_completed(futs):
+                row = fut.result()
+                results_by_tid[row["task_id"]] = row
+
+        ordered_rows = [results_by_tid[it["task_id"]] for it in pre["items"]]
+        runs_jsonl = output_dir / "factorial-runs.jsonl"
+        with runs_jsonl.open("w", encoding="utf-8") as fh:
+            for r in ordered_rows:
+                fh.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
+
+        comp_doc = {
+            "schema": "v53-factorial-run-completion-v1",
+            "completed_at": now_utc(),
+            "model_profile": pre["model_profile"],
+            "budget_regime": pre["budget_regime"],
+            "task_count": len(ordered_rows),
+            "dispatched_physical_runs": dispatched_phys,
+            "runs_jsonl": str(runs_jsonl),
+            "runs_jsonl_sha256": sha256_file(runs_jsonl),
+        }
+        _atomic_write_json(output_dir / "factorial-completion.json", comp_doc)
+        return comp_doc
+
+
+def _default_v53_container_executor(job: dict[str, Any]) -> dict[str, Any]:
+    """Run one isolated v5.3 arm inside a read-only Codex container with physical capability mounts."""
+    tid = job["task_id"]
+    arm = job["arm"]
+    spec = resolve_model_profile(job["model_profile"])
+    run_dir = Path(job["arm_run_dir"])
+    ws_dst = run_dir / "workspace"
+    out_dir = run_dir / "output"
+    scratch_dir = Path(job["scratch_dir"])
+    inp_dir = run_dir / "experiment-inputs"
+    for d in (ws_dst, out_dir, scratch_dir, inp_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o777)
+    os.chmod(scratch_dir, 0o777)
+
+    if not any(ws_dst.iterdir()):
+        _hardlink_or_copy_tree(Path(job["base_workspace"]), ws_dst)
+        _prepare_native_workspace(ws_dst, scratch_dir)
+    else:
+        for tech_d in NATIVE_TECH_DIRS:
+            (scratch_dir / tech_d).mkdir(parents=True, exist_ok=True)
+
+    dst_tmd = inp_dir / "task.md"
+    if dst_tmd.exists() or dst_tmd.is_symlink():
+        dst_tmd.unlink()
+    shutil.copy2(Path(job["stage1_task_dir"]) / "experiment-inputs/task.md", dst_tmd)
+    if job["stage"] == "stage2":
+        p0_f = inp_dir / "p0.json"
+        if p0_f.exists():
+            p0_f.unlink()
+        p0_f.write_text(json.dumps(list(job["canonical_p0"]), indent=2) + "\n", encoding="utf-8")
+    _make_read_only_files(inp_dir)
+
+    slot = int(job["slot"])
+    timeout_s = int(job["timeout_seconds"])
+    proj = f"v53-{arm.lower().replace('_', '')}-{tid.replace('_', '-').lower()[:34]}-s{slot}"
+    compose_doc = build_v53_compose_doc(
+        project_name=proj,
+        task_id=tid,
+        model_profile=spec.profile_name,
+        mount_mode=job["mount_mode"],
+        workspace_dir=ws_dst,
+        task_input_dir=inp_dir,
+        output_dir=out_dir,
+        scratch_dir=scratch_dir,
+        runtime_bundle=job["runtime_bundle"],
+        slot=slot,
+        include_secret=True,
+    )
+    priv_cidr = compose_doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"]
+    up_cidr = compose_doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"]
+    active = detect_active_docker_subnets()
+    assert_subnet_available(priv_cidr, active_subnets=active)
+    assert_subnet_available(up_cidr, active_subnets=active)
+
+    compose_f = run_dir / "compose.v53.yaml"
+    compose_f.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
+
+    catalog_parent = str(Path(spec.catalog_relpath).parent)
+    cmd_str = (
+        "set -eu; "
+        "export CODEX_HOME=/run/sdd-home/.codex-run; "
+        f"mkdir -p \"$CODEX_HOME/{catalog_parent}\"; "
+        "cp /run/sdd-home/.codex/config.toml \"$CODEX_HOME/config.toml\"; "
+        f"cp /run/sdd-home/.codex/{spec.config_filename} \"$CODEX_HOME/{spec.config_filename}\"; "
+        f"cp /run/sdd-home/.codex/{spec.catalog_relpath} \"$CODEX_HOME/{spec.catalog_relpath}\"; "
+        f"exec timeout --foreground --signal=TERM --kill-after=30s {timeout_s}s "
+        f"codex exec --skip-git-repo-check --strict-config --profile {spec.profile_name} "
+        "--ephemeral --json --add-dir /scratch --output-last-message /output/final-response.txt "
+        "-c 'shell_environment_policy.set.BASH_ENV=\"/run/native-shell-env.sh\"' "
+        "--color never -C /workspace -"
+    )
+    prompt_bytes = Path(job["prompt_path"]).read_bytes()
+    t0 = time.monotonic()
+    started = now_utc()
+    err_reason: str | None = None
+    try:
+        subprocess.run(
+            ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "baseline-detect-proxy"],
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+        cp = subprocess.run(
+            [
+                "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
+                "run", "--rm", "--name", f"{proj}-agent-1", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
+            ],
+            input=prompt_bytes,
+            capture_output=True,
+            timeout=timeout_s + 90,
+        )
+        (out_dir / "agent.jsonl").write_bytes(cp.stdout)
+        (out_dir / "agent.stderr.log").write_bytes(cp.stderr)
+        if cp.returncode == 124:
+            err_reason = f"timeout_{timeout_s}s"
+        elif cp.returncode != 0:
+            err_reason = f"container_exit_{cp.returncode}"
+    except subprocess.TimeoutExpired:
+        err_reason = f"host_timeout_{timeout_s + 90}s"
+    except Exception as exc:
+        err_reason = f"runtime_exception:{type(exc).__name__}:{exc}"
+    finally:
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "down", "-v", "--remove-orphans"],
+                capture_output=True,
+                timeout=60,
+            )
+
+    final_f = out_dir / "final-response.txt"
+    agent_f = out_dir / "agent.jsonl"
+    raw_txt = final_f.read_text(encoding="utf-8", errors="replace") if final_f.is_file() else ""
+    if not raw_txt.strip() and agent_f.is_file():
+        raw_txt = extract_last_agent_message_from_jsonl(agent_f.read_text(encoding="utf-8", errors="replace")) or ""
+
+    usage = _read_usage_or_none(out_dir / "token-usage.json", agent_f)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(ws_dst)
+
+    return {
+        "raw_response": raw_txt,
+        "failure_reason": err_reason,
+        "started_at": started,
+        "finished_at": now_utc(),
+        "elapsed_seconds": round(time.monotonic() - t0, 3),
+        "usage": usage,
+    }
+
+
+def run_v53_container_isolation_probe(*, sample_workspace: Path, model_profile: str = "deepseek-flash") -> dict[str, Any]:
+    """Boot real `--network none` Docker containers (0 secrets, 0 API calls) verifying physical mount isolation."""
+    masked = detect_masked_benchmark_paths()
+    results: dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(prefix="v53-iso-probe-") as td:
+        root = Path(td)
+        rt = prepare_v53_runtime_bundle(
+            runtime_root=root / "rt",
+            model_profile=model_profile,
+            rollout_limit_tokens=250_000,
+            reminder_tokens=[25_000, 10_000],
+        )
+        ws = root / "ws"
+        scratch = root / "scratch"
+        out_d = root / "out"
+        inp_d = root / "inp"
+        for d in (ws, scratch, out_d, inp_d):
+            d.mkdir(parents=True, exist_ok=True)
+        os.chmod(scratch, 0o777)
+        os.chmod(out_d, 0o777)
+        _hardlink_or_copy_tree(sample_workspace, ws)
+        _prepare_native_workspace(ws, scratch)
+        (inp_d / "task.md").write_text("## Title\nProbe\n\n## Body\nOffline isolation probe.\n", encoding="utf-8")
+        _make_read_only_files(inp_d)
+
+        for mode, inner_cmd in (
+            (
+                "spec_only",
+                "test ! -e /run/v53-verify && test ! -e /run/fv-runtime && python3 /run/v53-spec/v53_tool.py selftest",
+            ),
+            (
+                "spec_and_verify",
+                "python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest",
+            ),
+            (
+                "bare_free_review",
+                "test ! -e /run/v53-spec && test ! -e /run/v53-verify && echo '{\"bare_ok\": true}'",
+            ),
+        ):
+            cmd: list[str] = [
+                "docker", "run", "--rm", "--network", "none",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+                "--tmpfs", "/run/sdd-home:rw,noexec,nosuid,size=64m,mode=1777",
+                "-e", "HOME=/run/sdd-home",
+                "-e", "XDG_CACHE_HOME=/run/sdd-home/.cache",
+                "-e", "CODEX_HOME=/run/sdd-home/.codex",
+                "-e", f"V53_EXPECT_MODE={mode}",
+                "-e", "PYTHONPATH=/run/sitecustomize-dir",
+                "-v", f"{ws}:/workspace:ro",
+                "-v", f"{scratch}/.git:/workspace/.git:ro",
+                "-v", f"{scratch}/.agents:/workspace/.agents:ro",
+                "-v", f"{inp_d}:/task-input:ro",
+                "-v", f"{scratch}:/scratch:rw",
+                "-v", f"{out_d}:/output:rw",
+                "-v", f"{rt['entrypoint_path']}:/run/v53-entrypoint.sh:ro",
+                "-v", f"{rt['sitecustomize_path']}:/run/sitecustomize-dir/sitecustomize.py:ro",
+                "--tmpfs", "/opt/sdd-tools:ro,size=1m",
+            ]
+            for mp in masked:
+                cmd.extend(["--tmpfs", f"{mp}:ro,size=1m"])
+            if mode in {"spec_only", "spec_and_verify"}:
+                cmd.extend(["-v", f"{rt['v53_spec_dir']}:/run/v53-spec:ro"])
+            if mode == "spec_and_verify":
+                cmd.extend(["-v", f"{rt['v53_verify_dir']}:/run/v53-verify:ro"])
+                if FV_RUNTIME_DIR.is_dir():
+                    cmd.extend(["-e", "FV_RUNTIME_DIR=/run/fv-runtime", "-v", f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro"])
+
+            cmd.extend(["--entrypoint", "/run/v53-entrypoint.sh", AGENT_IMAGE, "/bin/sh", "-c", inner_cmd])
+            cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+            results[mode] = {
+                "ok": cp.returncode == 0,
+                "returncode": cp.returncode,
+                "stdout": cp.stdout.strip(),
+                "stderr": cp.stderr.strip(),
+            }
+
+        # Negative fault-injection check: mounting `/run/v53-verify` into `spec_only` MUST be blocked (exit 68)!
+        fault_cmd: list[str] = [
+            "docker", "run", "--rm", "--network", "none",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+            "--tmpfs", "/run/sdd-home:rw,noexec,nosuid,size=64m,mode=1777",
+            "-e", "HOME=/run/sdd-home",
+            "-e", "XDG_CACHE_HOME=/run/sdd-home/.cache",
+            "-e", "CODEX_HOME=/run/sdd-home/.codex",
+            "-e", "V53_EXPECT_MODE=spec_only",
+            "-v", f"{ws}:/workspace:ro",
+            "-v", f"{scratch}/.git:/workspace/.git:ro",
+            "-v", f"{scratch}/.agents:/workspace/.agents:ro",
+            "-v", f"{inp_d}:/task-input:ro",
+            "-v", f"{scratch}:/scratch:rw",
+            "-v", f"{out_d}:/output:rw",
+            "-v", f"{rt['entrypoint_path']}:/run/v53-entrypoint.sh:ro",
+            "-v", f"{rt['v53_spec_dir']}:/run/v53-spec:ro",
+            "-v", f"{rt['v53_verify_dir']}:/run/v53-verify:ro",
+            "--tmpfs", "/opt/sdd-tools:ro,size=1m",
+            "--entrypoint", "/run/v53-entrypoint.sh", AGENT_IMAGE, "/bin/sh", "-c", "echo leaked",
+        ]
+        f_cp = subprocess.run(fault_cmd, capture_output=True, text=True, check=False, timeout=60)
+        results["fault_injection_verify_in_spec_only_blocked"] = {
+            "ok": f_cp.returncode == 68,
+            "returncode": f_cp.returncode,
+            "stderr": f_cp.stderr.strip(),
+        }
+
+    all_ok = all(v["ok"] for v in results.values())
+    return {
+        "schema": "v53-container-isolation-probe-v1",
+        "probed_at": now_utc(),
+        "live_model_calls_made": 0,
+        "passed": all_ok,
+        "modes": results,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_prep = sub.add_parser("prepare")
+    p_prep.add_argument("--stage1-model-root", type=Path, required=True)
+    p_prep.add_argument("--task-ids", type=Path, required=True)
+    p_prep.add_argument("--output-dir", type=Path, required=True)
+    p_prep.add_argument("--model-profile", default="deepseek-flash")
+    p_prep.add_argument("--budget-regime", choices=("equal_370k", "deployed_250k"), default="equal_370k")
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--plan", type=Path, required=True)
+    p_run.add_argument("--task-ids", type=Path, required=True)
+    p_run.add_argument("--output-dir", type=Path, required=True)
+    p_run.add_argument("--model-profile", default="deepseek-flash")
+    p_run.add_argument("--max-runs", type=int, required=True)
+    p_run.add_argument("--max-parallel", type=int, default=1)
+    p_run.add_argument("--slot-base", type=int, default=10)
+    p_run.add_argument("--shared-physical-ledger", type=Path, default=None)
+    p_run.add_argument("--authorize-live-models", action="store_true")
+
+    p_probe = sub.add_parser("probe-isolation")
+    p_probe.add_argument("--sample-workspace", type=Path, required=True)
+    p_probe.add_argument("--model-profile", default="deepseek-flash")
+
+    args = parser.parse_args()
+    if args.command == "prepare":
+        tids = read_json(args.task_ids)
+        doc = prepare_v53_factorial_materials(
+            stage1_model_root=args.stage1_model_root,
+            output_dir=args.output_dir,
+            task_ids=tids,
+            model_profile=args.model_profile,
+            budget_regime=args.budget_regime,
+        )
+        print(json.dumps({"status": "PREPARED", "task_count": doc["task_count"], "plan": str(args.output_dir / "factorial-plan.json")}, indent=2))
+        return 0
+    if args.command == "probe-isolation":
+        res = run_v53_container_isolation_probe(sample_workspace=args.sample_workspace, model_profile=args.model_profile)
+        print(json.dumps(res, indent=2))
+        return 0 if res["passed"] else 1
+
+    res = execute_v53_factorial_arms(
+        plan_path=args.plan,
+        task_ids_path=args.task_ids,
+        model_profile=args.model_profile,
+        output_dir=args.output_dir,
+        max_runs=args.max_runs,
+        max_parallel=args.max_parallel,
+        slot_base=args.slot_base,
+        authorize_live=args.authorize_live_models,
+        shared_physical_ledger_dir=args.shared_physical_ledger,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
