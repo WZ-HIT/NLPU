@@ -375,11 +375,29 @@ def build_v53_compose_doc(
 
     vols: list[Any] = agent_svc.setdefault("volumes", [])
     if mount_mode in {"spec_only", "spec_and_verify"}:
-        vols.append(f"{runtime_bundle['v53_spec_dir']}:/run/v53-spec:ro")
+        vols.append({
+            "type": "bind",
+            "source": str(runtime_bundle["v53_spec_dir"]),
+            "target": "/run/v53-spec",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        })
     if mount_mode == "spec_and_verify":
-        vols.append(f"{runtime_bundle['v53_verify_dir']}:/run/v53-verify:ro")
+        vols.append({
+            "type": "bind",
+            "source": str(runtime_bundle["v53_verify_dir"]),
+            "target": "/run/v53-verify",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        })
         if FV_RUNTIME_DIR.is_dir():
-            vols.append(f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro")
+            vols.append({
+                "type": "bind",
+                "source": str(FV_RUNTIME_DIR),
+                "target": "/run/fv-runtime",
+                "read_only": True,
+                "bind": {"create_host_path": False},
+            })
 
     return doc
 
@@ -796,7 +814,11 @@ def execute_v53_factorial_arms(
                     )
 
         phys_lock = threading.Lock()
-        dispatched_phys = 0
+        dispatched_phys = sum(
+            1
+            for pf in phys_ledger_dir.glob("phys_*.json")
+            if read_json(pf).get("state") in {"COMPLETED", "DISPATCHED"}
+        )
 
         def _load_completed_phys(pkey: str) -> dict[str, Any] | None:
             for ldir in ([phys_ledger_dir] + ([shared_physical_ledger_dir] if shared_physical_ledger_dir else [])):
@@ -813,167 +835,204 @@ def execute_v53_factorial_arms(
         for s in range(slot_base, slot_base + max_parallel):
             slot_q.put(s)
 
-        def _run_one_task(it: dict[str, Any]) -> dict[str, Any]:
-            nonlocal dispatched_phys
+        total_logical = sum(len(it["arm_execution_order"]) for it in pre["items"])
+        done_logical = 0
+
+        def _run_one_arm(it: dict[str, Any], arm: str) -> tuple[str, str, dict[str, Any]]:
+            nonlocal dispatched_phys, done_logical
             tid = str(it["task_id"])
-            arms_out: dict[str, Any] = {}
+            acfg = pre["arm_configs"][arm]
+            stage = str(acfg["stage"])
+            p0_list = (
+                list((it.get("p0_by_arm") or {}).get(arm) or [])
+                if pre["plan_schema"] == "v53-phase45-timing-plan-v1"
+                else list(it.get("canonical_p0") or [])
+            )
+            p0_ok = (
+                bool((it.get("prerequisite_p0_sealed_by_arm") or {}).get(arm, True))
+                if pre["plan_schema"] == "v53-phase45-timing-plan-v1"
+                else (True if stage == "stage1" else bool(it.get("prerequisite_p0_sealed", True)))
+            )
+            pkey = (it.get("physical_key_by_arm") or {}).get(arm)
+            log_file = logical_ledger_dir / f"{pre['model_profile']}__{tid}__{arm}.json"
 
-            for arm in it["arm_execution_order"]:
-                acfg = pre["arm_configs"][arm]
-                stage = str(acfg["stage"])
-                p0_list = (
-                    list((it.get("p0_by_arm") or {}).get(arm) or [])
-                    if pre["plan_schema"] == "v53-phase45-timing-plan-v1"
-                    else list(it.get("canonical_p0") or [])
-                )
-                p0_ok = (
-                    bool((it.get("prerequisite_p0_sealed_by_arm") or {}).get(arm, True))
-                    if pre["plan_schema"] == "v53-phase45-timing-plan-v1"
-                    else (True if stage == "stage1" else bool(it.get("prerequisite_p0_sealed", True)))
-                )
-                pkey = (it.get("physical_key_by_arm") or {}).get(arm)
-                log_file = logical_ledger_dir / f"{pre['model_profile']}__{tid}__{arm}.json"
-
-                if not p0_ok or pkey is None:
-                    rec = {
-                        "arm": arm,
-                        "stage": stage,
-                        "status": "MISSING_PREREQUISITE_P0",
-                        "sealed": False,
-                        "has_failure": True,
-                        "missing_prerequisite_p0": True,
-                        "failure_reason": "stage1_native_p0_unsealed",
-                        "final_pred": [],
-                        "valid_add": [],
-                        "valid_remove": [],
-                        "fallback_to_p0": False,
-                        "dispatched_physically": False,
-                        "physical_key": None,
-                        "prompt_sha256": it["prompt_sha256_by_arm"][arm],
-                        "usage": _empty_usage("none"),
-                        "telemetry": extract_v53_scratch_telemetry(Path("/nonexistent"), []),
-                    }
-                    _atomic_write_json(log_file, rec)
-                    arms_out[arm] = rec
-                    continue
-
+            if not p0_ok or pkey is None:
+                rec = {
+                    "arm": arm,
+                    "stage": stage,
+                    "status": "MISSING_PREREQUISITE_P0",
+                    "sealed": False,
+                    "has_failure": True,
+                    "missing_prerequisite_p0": True,
+                    "failure_reason": "stage1_native_p0_unsealed",
+                    "final_pred": [],
+                    "valid_add": [],
+                    "valid_remove": [],
+                    "fallback_to_p0": False,
+                    "dispatched_physically": False,
+                    "physical_key": None,
+                    "prompt_sha256": it["prompt_sha256_by_arm"][arm],
+                    "usage": _empty_usage("none"),
+                    "telemetry": extract_v53_scratch_telemetry(Path("/nonexistent"), []),
+                }
+                _atomic_write_json(log_file, rec)
                 with phys_lock:
-                    cached_phys = _load_completed_phys(pkey)
-                    need_dispatch = (cached_phys is None)
-                    if need_dispatch:
-                        if dispatched_phys >= max_runs:
-                            raise RuntimeError(f"max_runs={max_runs} reached before dispatching ({tid}, {arm})")
-                        dispatched_phys += 1
-                        _atomic_write_json(
-                            phys_ledger_dir / f"{pkey}.json",
-                            {
-                                "state": "DISPATCHED",
-                                "physical_key": pkey,
-                                "task_id": tid,
-                                "source_arm": arm,
-                                "dispatched_at": now_utc(),
-                            },
-                        )
+                    done_logical += 1
+                    cur_done = done_logical
+                print(f"[v5.3] ({cur_done}/{total_logical}) {tid} {arm} status=MISSING_PREREQUISITE_P0", flush=True)
+                return tid, arm, rec
 
-                if not need_dispatch and cached_phys is not None:
-                    rec = {
-                        **cached_phys["result"],
-                        "arm": arm,
-                        "dispatched_physically": False,
-                        "reused_from_physical_key": pkey,
-                    }
-                    _atomic_write_json(log_file, rec)
-                    arms_out[arm] = rec
-                    continue
+            with phys_lock:
+                cached_phys = _load_completed_phys(pkey)
+                need_dispatch = (cached_phys is None)
+                if need_dispatch:
+                    if dispatched_phys >= max_runs:
+                        raise RuntimeError(f"max_runs={max_runs} reached before dispatching ({tid}, {arm})")
+                    dispatched_phys += 1
+                    _atomic_write_json(
+                        phys_ledger_dir / f"{pkey}.json",
+                        {
+                            "state": "DISPATCHED",
+                            "physical_key": pkey,
+                            "task_id": tid,
+                            "source_arm": arm,
+                            "dispatched_at": now_utc(),
+                        },
+                    )
 
-                slot = slot_q.get()
-                try:
-                    run_dir = output_dir / "runs" / tid / arm
-                    scratch_dir = run_dir / "scratch"
-                    scratch_dir.mkdir(parents=True, exist_ok=True)
-                    job = {
-                        "task_id": tid,
-                        "arm": arm,
-                        "stage": stage,
-                        "mount_mode": acfg["mount_mode"],
-                        "rollout_limit_tokens": int(acfg["rollout_limit_tokens"]),
-                        "timeout_seconds": int(acfg["timeout_seconds"]),
-                        "model_profile": pre["model_profile"],
-                        "base_workspace": it["_workspace"],
-                        "stage1_task_dir": it["stage1_task_dir"],
-                        "prompt_path": it["_prompt_paths"][arm],
-                        "canonical_p0": p0_list,
-                        "arm_run_dir": run_dir,
-                        "scratch_dir": scratch_dir,
-                        "runtime_bundle": rt_by_limit.get(int(acfg["rollout_limit_tokens"])),
-                        "slot": slot,
-                    }
-                    exec_fn = executor_fn or _default_v53_container_executor
-                    raw_exec = exec_fn(job)
-                finally:
-                    slot_q.put(slot)
-
-                parsed_out = parse_and_canonicalize_v53_output(
-                    stage=stage,
-                    repo_root=Path(it["_workspace"]),
-                    raw_text=str(raw_exec.get("raw_response") or ""),
-                    canonical_p0=p0_list,
-                    container_error=raw_exec.get("failure_reason"),
+            if not need_dispatch and cached_phys is not None:
+                rec = {
+                    **cached_phys["result"],
+                    "arm": arm,
+                    "dispatched_physically": False,
+                    "reused_from_physical_key": pkey,
+                }
+                _atomic_write_json(log_file, rec)
+                with phys_lock:
+                    done_logical += 1
+                    cur_done = done_logical
+                print(
+                    f"[v5.3] ({cur_done}/{total_logical}) {tid} {arm} status={rec.get('status')} (reused)",
+                    flush=True,
                 )
-                telemetry = extract_v53_scratch_telemetry(run_dir / "scratch", parsed_out["final_pred"])
-                usage = _normalize_usage(raw_exec.get("usage"))
+                return tid, arm, rec
 
-                res_rec = {
+            slot = slot_q.get()
+            try:
+                run_dir = output_dir / "runs" / tid / arm
+                scratch_dir = run_dir / "scratch"
+                scratch_dir.mkdir(parents=True, exist_ok=True)
+                job = {
+                    "task_id": tid,
                     "arm": arm,
                     "stage": stage,
                     "mount_mode": acfg["mount_mode"],
-                    "status": "FAILED_FALLBACK" if parsed_out["has_failure"] else "OK",
-                    "sealed": parsed_out["sealed"],
-                    "has_failure": parsed_out["has_failure"],
-                    "missing_prerequisite_p0": False,
-                    "failure_reason": parsed_out["failure_reason"],
-                    "final_pred": parsed_out["final_pred"],
-                    "valid_add": parsed_out["valid_add"],
-                    "valid_remove": parsed_out["valid_remove"],
-                    "fallback_to_p0": parsed_out["fallback_to_p0"],
-                    "dispatched_physically": True,
-                    "reused_from_physical_key": None,
-                    "physical_key": pkey,
-                    "prompt_sha256": it["prompt_sha256_by_arm"][arm],
-                    "elapsed_seconds": raw_exec.get("elapsed_seconds"),
-                    "started_at": raw_exec.get("started_at"),
-                    "finished_at": raw_exec.get("finished_at"),
-                    "usage": usage,
-                    "telemetry": telemetry,
+                    "rollout_limit_tokens": int(acfg["rollout_limit_tokens"]),
+                    "timeout_seconds": int(acfg["timeout_seconds"]),
+                    "model_profile": pre["model_profile"],
+                    "base_workspace": it["_workspace"],
+                    "stage1_task_dir": it["stage1_task_dir"],
+                    "prompt_path": it["_prompt_paths"][arm],
+                    "canonical_p0": p0_list,
+                    "arm_run_dir": run_dir,
+                    "scratch_dir": scratch_dir,
+                    "runtime_bundle": rt_by_limit.get(int(acfg["rollout_limit_tokens"])),
+                    "slot": slot,
                 }
-                _atomic_write_json(
-                    phys_ledger_dir / f"{pkey}.json",
-                    {
-                        "state": "COMPLETED",
-                        "physical_key": pkey,
-                        "completed_at": now_utc(),
-                        "result": res_rec,
-                    },
-                )
-                _atomic_write_json(log_file, res_rec)
-                arms_out[arm] = res_rec
+                exec_fn = executor_fn or _default_v53_container_executor
+                raw_exec = exec_fn(job)
+            finally:
+                slot_q.put(slot)
 
-            return {
-                "task_id": tid,
+            if raw_exec.get("pre_dispatch_error") and not raw_exec.get("agent_dispatched", True):
+                with phys_lock:
+                    dispatched_phys = max(0, dispatched_phys - 1)
+                    with contextlib.suppress(OSError):
+                        (phys_ledger_dir / f"{pkey}.json").unlink()
+                raise RuntimeError(
+                    f"Pre-dispatch Docker fault before agent launch on ({tid}, {arm}): {raw_exec.get('failure_reason')}"
+                )
+
+            parsed_out = parse_and_canonicalize_v53_output(
+                stage=stage,
+                repo_root=Path(it["_workspace"]),
+                raw_text=str(raw_exec.get("raw_response") or ""),
+                canonical_p0=p0_list,
+                container_error=raw_exec.get("failure_reason"),
+            )
+            telemetry = extract_v53_scratch_telemetry(run_dir / "scratch", parsed_out["final_pred"])
+            usage = _normalize_usage(raw_exec.get("usage"))
+
+            res_rec = {
+                "arm": arm,
+                "stage": stage,
+                "mount_mode": acfg["mount_mode"],
+                "status": "FAILED_FALLBACK" if parsed_out["has_failure"] else "OK",
+                "sealed": parsed_out["sealed"],
+                "has_failure": parsed_out["has_failure"],
+                "missing_prerequisite_p0": False,
+                "failure_reason": parsed_out["failure_reason"],
+                "final_pred": parsed_out["final_pred"],
+                "valid_add": parsed_out["valid_add"],
+                "valid_remove": parsed_out["valid_remove"],
+                "fallback_to_p0": parsed_out["fallback_to_p0"],
+                "dispatched_physically": True,
+                "reused_from_physical_key": None,
+                "physical_key": pkey,
+                "prompt_sha256": it["prompt_sha256_by_arm"][arm],
+                "elapsed_seconds": raw_exec.get("elapsed_seconds"),
+                "started_at": raw_exec.get("started_at"),
+                "finished_at": raw_exec.get("finished_at"),
+                "usage": usage,
+                "telemetry": telemetry,
+            }
+            _atomic_write_json(
+                phys_ledger_dir / f"{pkey}.json",
+                {
+                    "state": "COMPLETED",
+                    "physical_key": pkey,
+                    "completed_at": now_utc(),
+                    "result": res_rec,
+                },
+            )
+            _atomic_write_json(log_file, res_rec)
+            with phys_lock:
+                done_logical += 1
+                cur_done = done_logical
+            print(
+                f"[v5.3] ({cur_done}/{total_logical}) {tid} {arm} status={res_rec['status']} "
+                f"pred={len(res_rec['final_pred'])} clauses={telemetry['clause_total_count']} "
+                f"verif={telemetry['verifier_invocation_count']} elapsed={res_rec['elapsed_seconds']}s",
+                flush=True,
+            )
+            return tid, arm, res_rec
+
+        # Schedule across (round_idx, task) so every task's randomized arm permutation is interleaved
+        # while avoiding task-level tail blocking across concurrent slots.
+        scheduled_jobs: list[tuple[dict[str, Any], str]] = []
+        max_arms = max((len(it["arm_execution_order"]) for it in pre["items"]), default=0)
+        for r_idx in range(max_arms):
+            for it in pre["items"]:
+                if r_idx < len(it["arm_execution_order"]):
+                    scheduled_jobs.append((it, it["arm_execution_order"][r_idx]))
+
+        arms_by_tid: dict[str, dict[str, Any]] = {it["task_id"]: {} for it in pre["items"]}
+        with ThreadPoolExecutor(max_workers=max_parallel) as pool:
+            futs = [pool.submit(_run_one_arm, it, arm) for it, arm in scheduled_jobs]
+            for fut in as_completed(futs):
+                tid_r, arm_r, rec_r = fut.result()
+                arms_by_tid[tid_r][arm_r] = rec_r
+
+        ordered_rows = [
+            {
+                "task_id": it["task_id"],
                 "dataset": it["dataset"],
                 "prerequisite_p0_sealed": it.get("prerequisite_p0_sealed", True),
                 "canonical_p0": it.get("canonical_p0") or [],
-                "arms": {a: arms_out[a] for a in pre["arms"]},
+                "arms": {a: arms_by_tid[it["task_id"]][a] for a in pre["arms"]},
             }
-
-        results_by_tid: dict[str, dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=max_parallel) as pool:
-            futs = {pool.submit(_run_one_task, it): it["task_id"] for it in pre["items"]}
-            for fut in as_completed(futs):
-                row = fut.result()
-                results_by_tid[row["task_id"]] = row
-
-        ordered_rows = [results_by_tid[it["task_id"]] for it in pre["items"]]
+            for it in pre["items"]
+        ]
         runs_jsonl = output_dir / "factorial-runs.jsonl"
         with runs_jsonl.open("w", encoding="utf-8") as fh:
             for r in ordered_rows:
@@ -991,6 +1050,63 @@ def execute_v53_factorial_arms(
         }
         _atomic_write_json(output_dir / "factorial-completion.json", comp_doc)
         return comp_doc
+
+
+_DOCKER_LIFECYCLE_LOCK = threading.Lock()
+
+
+def _reclaim_dead_v53_slot_resources(slot: int) -> None:
+    """Reclaim non-running `v53-*` containers and orphaned networks for `slot`."""
+    slot_tag = f"-s{slot}"
+    try:
+        ps_run = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, check=False, timeout=15)
+        if ps_run.returncode != 0:
+            return
+        if any(nm.strip().startswith("v53-") and (f"{slot_tag}-" in nm or nm.strip().endswith(slot_tag)) for nm in ps_run.stdout.splitlines()):
+            return
+        ps_all = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True, check=False, timeout=15)
+        if ps_all.returncode == 0:
+            dead = [
+                nm.strip()
+                for nm in ps_all.stdout.splitlines()
+                if nm.strip().startswith("v53-") and (f"{slot_tag}-" in nm or nm.strip().endswith(slot_tag))
+            ]
+            if dead:
+                subprocess.run(["docker", "rm", "-f", *dead], capture_output=True, check=False, timeout=30)
+        net_ls = subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}"], capture_output=True, text=True, check=False, timeout=15)
+        if net_ls.returncode == 0:
+            orphans = [
+                nm.strip()
+                for nm in net_ls.stdout.splitlines()
+                if nm.strip().startswith("v53-")
+                and (nm.strip().endswith(f"{slot_tag}_baseline-detect-private") or nm.strip().endswith(f"{slot_tag}_baseline-detect-uplink"))
+            ]
+            if orphans:
+                subprocess.run(["docker", "network", "rm", *orphans], capture_output=True, check=False, timeout=30)
+    except Exception:
+        pass
+
+
+def _hard_teardown_v53_compose_project(compose_f: Path, project_name: str) -> None:
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "down", "-v", "--remove-orphans"],
+            capture_output=True,
+            timeout=60,
+        )
+    with contextlib.suppress(Exception):
+        ps_all = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True, check=False, timeout=15)
+        if ps_all.returncode == 0:
+            rem = [nm.strip() for nm in ps_all.stdout.splitlines() if nm.strip().startswith(project_name)]
+            if rem:
+                subprocess.run(["docker", "rm", "-f", *rem], capture_output=True, check=False, timeout=30)
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["docker", "network", "rm", f"{project_name}_baseline-detect-private", f"{project_name}_baseline-detect-uplink"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
 
 
 def _default_v53_container_executor(job: dict[str, Any]) -> dict[str, Any]:
@@ -1044,9 +1160,25 @@ def _default_v53_container_executor(job: dict[str, Any]) -> dict[str, Any]:
     )
     priv_cidr = compose_doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"]
     up_cidr = compose_doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"]
-    active = detect_active_docker_subnets()
-    assert_subnet_available(priv_cidr, active_subnets=active)
-    assert_subnet_available(up_cidr, active_subnets=active)
+    with _DOCKER_LIFECYCLE_LOCK:
+        active = detect_active_docker_subnets()
+        if priv_cidr in active or up_cidr in active:
+            _reclaim_dead_v53_slot_resources(slot)
+            active = detect_active_docker_subnets()
+        try:
+            assert_subnet_available(priv_cidr, active_subnets=active)
+            assert_subnet_available(up_cidr, active_subnets=active)
+        except Exception as exc:
+            return {
+                "raw_response": "",
+                "failure_reason": f"pre_dispatch_subnet_collision:{type(exc).__name__}:{exc}",
+                "agent_dispatched": False,
+                "pre_dispatch_error": True,
+                "started_at": now_utc(),
+                "finished_at": now_utc(),
+                "elapsed_seconds": 0.0,
+                "usage": _empty_usage("none"),
+            }
 
     compose_f = run_dir / "compose.v53.yaml"
     compose_f.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
@@ -1069,39 +1201,57 @@ def _default_v53_container_executor(job: dict[str, Any]) -> dict[str, Any]:
     t0 = time.monotonic()
     started = now_utc()
     err_reason: str | None = None
+    agent_dispatched = False
+    pre_dispatch_error = False
     try:
-        subprocess.run(
-            ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "baseline-detect-proxy"],
-            check=True,
-            capture_output=True,
-            timeout=180,
-        )
-        cp = subprocess.run(
-            [
-                "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
-                "run", "--rm", "--name", f"{proj}-agent-1", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
-            ],
-            input=prompt_bytes,
-            capture_output=True,
-            timeout=timeout_s + 90,
-        )
-        (out_dir / "agent.jsonl").write_bytes(cp.stdout)
-        (out_dir / "agent.stderr.log").write_bytes(cp.stderr)
-        if cp.returncode == 124:
-            err_reason = f"timeout_{timeout_s}s"
-        elif cp.returncode != 0:
-            err_reason = f"container_exit_{cp.returncode}"
+        proxy_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                with _DOCKER_LIFECYCLE_LOCK:
+                    subprocess.run(
+                        ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "baseline-detect-proxy"],
+                        check=True,
+                        capture_output=True,
+                        timeout=180,
+                    )
+                proxy_err = None
+                break
+            except Exception as exc:
+                proxy_err = exc
+                if attempt == 0:
+                    with _DOCKER_LIFECYCLE_LOCK:
+                        _hard_teardown_v53_compose_project(compose_f, proj)
+                        _reclaim_dead_v53_slot_resources(slot)
+                    time.sleep(2.0)
+
+        if proxy_err is not None:
+            pre_dispatch_error = True
+            err_reason = f"pre_dispatch_proxy_up_error:{type(proxy_err).__name__}:{proxy_err}"
+        else:
+            agent_dispatched = True
+            cp = subprocess.run(
+                [
+                    "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
+                    "run", "--rm", "--name", f"{proj}-agent-1", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
+                ],
+                input=prompt_bytes,
+                capture_output=True,
+                timeout=timeout_s + 90,
+            )
+            (out_dir / "agent.jsonl").write_bytes(cp.stdout)
+            (out_dir / "agent.stderr.log").write_bytes(cp.stderr)
+            if cp.returncode == 124:
+                err_reason = f"timeout_{timeout_s}s"
+            elif cp.returncode != 0:
+                err_reason = f"container_exit_{cp.returncode}"
     except subprocess.TimeoutExpired:
         err_reason = f"host_timeout_{timeout_s + 90}s"
     except Exception as exc:
         err_reason = f"runtime_exception:{type(exc).__name__}:{exc}"
     finally:
-        with contextlib.suppress(Exception):
-            subprocess.run(
-                ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "down", "-v", "--remove-orphans"],
-                capture_output=True,
-                timeout=60,
-            )
+        with _DOCKER_LIFECYCLE_LOCK:
+            _hard_teardown_v53_compose_project(compose_f, proj)
+            _reclaim_dead_v53_slot_resources(slot)
 
     final_f = out_dir / "final-response.txt"
     agent_f = out_dir / "agent.jsonl"
@@ -1116,6 +1266,8 @@ def _default_v53_container_executor(job: dict[str, Any]) -> dict[str, Any]:
     return {
         "raw_response": raw_txt,
         "failure_reason": err_reason,
+        "agent_dispatched": agent_dispatched,
+        "pre_dispatch_error": pre_dispatch_error,
         "started_at": started,
         "finished_at": now_utc(),
         "elapsed_seconds": round(time.monotonic() - t0, 3),
