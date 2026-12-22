@@ -45,6 +45,11 @@ from .eligibility_evidence import (
     ELIGIBILITY_EVIDENCE_VERSION,
     extract_task_eligibility_evidence,
 )
+from .addition_verifier import (
+    ADDITION_VERIFIER_VERSION,
+    MethodAdditionVerdict,
+    verify_candidate_additions,
+)
 from .constraint_renderer import (
     ALLOWED_F_TEMPLATES,
     CONSTRAINT_RENDERER_VERSION,
@@ -70,6 +75,9 @@ __all__ = [
     "HEURISTICS_RULE_VERSION",
     "FROZEN_HEURISTIC_TEMPLATES",
     "ELIGIBILITY_EVIDENCE_VERSION",
+    "ADDITION_VERIFIER_VERSION",
+    "MethodAdditionVerdict",
+    "verify_candidate_additions",
     "CONSTRAINT_RENDERER_VERSION",
     "DEFAULT_BASE_S_MAX_BYTES",
     "DEFAULT_MAX_QUESTIONS",
