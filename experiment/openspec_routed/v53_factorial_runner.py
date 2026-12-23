@@ -518,6 +518,7 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
         "saved_verification_report_file_count": 0,
         "unique_verification_report_hash_count": 0,
         "duplicate_saved_report_files_deduplicated": 0,
+        "truncated_stdout_summary_files_ignored": 0,
         "satisfiability_rate": None,
         "proven_conflict_count": 0,
         "proven_conflict_formal_count": 0,
@@ -540,6 +541,7 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
             "saved_report_files": 0,
             "unique_report_hashes": 0,
             "duplicate_saved_files_ignored": 0,
+            "truncated_stdout_summaries_ignored": 0,
             "unlogged_unique_saved_files": 0,
             "reconciled": True,
         },
@@ -557,6 +559,7 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
     test_model_docs: list[tuple[Path, dict[str, Any]]] = []
     saved_vr_docs: list[tuple[Path, dict[str, Any], str]] = []
     matrix_docs: list[tuple[Path, dict[str, Any]]] = []
+    truncated_stdout_ignored = 0
 
     for jf in json_files:
         try:
@@ -566,11 +569,26 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
         if not isinstance(doc, dict):
             continue
         sch = str(doc.get("schema") or "")
+        if doc.get("truncated_stdout") is True and (
+            sch.startswith("v53-machine-verification-report-")
+            or sch.startswith("v532-machine-verification-report-")
+            or ("verification_metrics" in doc and "per_test_summary" in doc)
+        ):
+            truncated_stdout_ignored += 1
+            continue
         if sch.startswith("v53-local-contract-") or ("quality_metrics" in doc and "ok" in doc):
             validated_contracts.append((jf, doc))
-        elif sch.startswith("v53-test-semantic-model-") or ("test_models" in doc and isinstance(doc.get("test_models"), list)):
+        elif (
+            sch.startswith("v53-test-semantic-model-")
+            or sch.startswith("v532-test-semantic-model-")
+            or ("test_models" in doc and isinstance(doc.get("test_models"), list))
+        ):
             test_model_docs.append((jf, doc))
-        elif sch.startswith("v53-machine-verification-report-") or ("pair_results" in doc and isinstance(doc.get("pair_results"), list)):
+        elif (
+            sch.startswith("v53-machine-verification-report-")
+            or sch.startswith("v532-machine-verification-report-")
+            or ("pair_results" in doc and isinstance(doc.get("pair_results"), list))
+        ):
             prs = doc.get("pair_results") or []
             if isinstance(prs, list):
                 saved_vr_docs.append((jf, doc, _hash_compact_pairs(prs)))
@@ -833,6 +851,7 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
     telemetry["saved_verification_report_file_count"] = len(saved_vr_docs)
     telemetry["unique_verification_report_hash_count"] = len(saved_by_sha)
     telemetry["duplicate_saved_report_files_deduplicated"] = duplicate_saved_files
+    telemetry["truncated_stdout_summary_files_ignored"] = truncated_stdout_ignored
 
     if dedup_summary:
         telemetry["proven_conflict_formal_count"] = dedup_summary["proven_conflict_formal_count"]
@@ -856,6 +875,7 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
         "saved_report_files": len(saved_vr_docs),
         "unique_report_hashes": len(saved_by_sha),
         "duplicate_saved_files_ignored": duplicate_saved_files,
+        "truncated_stdout_summaries_ignored": truncated_stdout_ignored,
         "unlogged_unique_saved_files": unlogged_unique_files,
         "reconciled": (unlogged_unique_files == 0),
     }
