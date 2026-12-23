@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -97,10 +98,13 @@ for _p in (str(BATCH_DIR), str(BENCH)):
 from public_v53.identity import resolve_test_identities  # type: ignore
 
 ROLLOUT_LIMIT_TOKENS_S2_V532 = 120_000
-REMINDER_TOKENS_S2_V532 = [25_000, 10_000]
-TIMEOUT_SECONDS_S2_V532 = 600
+REMINDER_TOKENS_S2_V532 = [20_000, 8_000]
+TIMEOUT_SECONDS_S2_V532 = 900
 V532_PRIVATE_SUBNET_OCTET = 246
 V532_UPLINK_SUBNET_OCTET = 247
+DEFAULT_HISTORICAL_F1_PLUS_MATERIALS = Path(
+    "/data2/wangzuohit/NLPU-experiments/v53-phase3-train197-ds-370k-20261223-v1/materials/arm_F1_plus/tasks"
+)
 
 V532ExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -121,6 +125,10 @@ test ! -e /workspace/test-intentions || {
 }
 test ! -e /run/sdd-public || {
   echo "/run/sdd-public must not be mounted in v5.3.2 arms" >&2
+  exit 66
+}
+test ! -e /run/fv-tools || {
+  echo "Legacy /run/fv-tools must not be mounted in v5.3.2 arms" >&2
   exit 66
 }
 test -d /scratch && test -w /scratch || {
@@ -169,6 +177,7 @@ case "$expect_mode" in
 esac
 
 python3 - <<'PY'
+import glob
 import os
 from pathlib import Path
 
@@ -180,6 +189,32 @@ assert any(ws.iterdir()), "/workspace is empty"
 for d in (".git", ".agents"):
     p = ws / d
     assert p.is_dir() and not any(p.iterdir()), f"/workspace/{d} must be an empty directory"
+sdd_bin = Path("/opt/sdd-tools")
+assert not sdd_bin.exists() or not any(sdd_bin.iterdir()), "/opt/sdd-tools must be masked"
+opt_scrapy = Path("/opt/scrapy-source")
+assert not opt_scrapy.exists() or not any(opt_scrapy.iterdir()), "/opt/scrapy-source must be masked"
+
+bench_prefixes = (
+    "scrapy", "requests", "requests_file", "pandas", "matplotlib",
+    "mpl_toolkits", "pylab", "ansible", "ansible_test", "django",
+    "sklearn", "scikit_learn", "click", "fastapi", "networkx",
+)
+scan_roots = ["/opt", "/tmp"] + sorted(glob.glob("/usr/local/lib/python*")) + sorted(glob.glob("/usr/lib/python*"))
+for scan_root in scan_roots:
+    if not os.path.isdir(scan_root):
+        continue
+    for r, dirs, files in os.walk(scan_root):
+        if r == "/opt/agent" or r.startswith("/opt/agent/"):
+            dirs[:] = []
+            continue
+        base = os.path.basename(r).lower()
+        if base == "scrapy-source" or any(
+            base == p or base.startswith(p + "-") or base.startswith(p + ".")
+            for p in bench_prefixes
+        ):
+            leaked = [fn for fn in files if fn.endswith((".py", ".pyc", ".pyo", ".so"))]
+            if leaked:
+                raise SystemExit(f"Container isolation violation at {r}: {leaked[:5]}")
 PY
 
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$CODEX_HOME"
@@ -326,6 +361,74 @@ def _physical_key_from_fp(fp: dict[str, Any]) -> str:
     return "phys_" + _sha256_canonical(fp)[:24]
 
 
+def _reclaim_dead_v532_slot_resources(slot: int) -> None:
+    """Reclaim non-running `v532-*` / `v53-*` containers and orphaned networks for `slot`."""
+    slot_tag = f"-s{slot}"
+    try:
+        ps_run = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if ps_run.returncode != 0:
+            return
+        if any(
+            nm.strip().startswith(("v532-", "v53-")) and (f"{slot_tag}-" in nm or nm.strip().endswith(slot_tag))
+            for nm in ps_run.stdout.splitlines()
+        ):
+            return
+        ps_all = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if ps_all.returncode == 0:
+            dead = [
+                nm.strip()
+                for nm in ps_all.stdout.splitlines()
+                if nm.strip().startswith(("v532-", "v53-")) and (f"{slot_tag}-" in nm or nm.strip().endswith(slot_tag))
+            ]
+            if dead:
+                subprocess.run(["docker", "rm", "-f", *dead], capture_output=True, check=False, timeout=30)
+        net_ls = subprocess.run(
+            ["docker", "network", "ls", "--format", "{{.Name}}"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if net_ls.returncode == 0:
+            orphans = [
+                nm.strip()
+                for nm in net_ls.stdout.splitlines()
+                if nm.strip().startswith(("v532-", "v53-"))
+                and (
+                    nm.strip().endswith(f"{slot_tag}_baseline-detect-private")
+                    or nm.strip().endswith(f"{slot_tag}_baseline-detect-uplink")
+                )
+            ]
+            if orphans:
+                subprocess.run(["docker", "network", "rm", *orphans], capture_output=True, check=False, timeout=30)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _acquire_v532_lock(output_dir: Path):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = output_dir / ".v532-stage2-runner.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another v532_stage2_runner instance holds lock {lock_path}") from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(json.dumps({"pid": os.getpid(), "locked_at": now_utc()}) + "\n")
+        fh.flush()
+        yield lock_path
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
 def prepare_v532_stage2_materials(
     *,
     stage1_model_root: Path,
@@ -333,6 +436,7 @@ def prepare_v532_stage2_materials(
     task_ids: list[str],
     model_profile: str = "deepseek-flash",
     include_v21_ctrl: bool = False,
+    historical_f1_plus_materials_dir: Path | None = None,
     seed: str = "nlpu-v532-pilot32-order-20261223",
     code_commit: str | None = None,
 ) -> dict[str, Any]:
@@ -342,6 +446,10 @@ def prepare_v532_stage2_materials(
     spec = resolve_model_profile(model_profile)
     commit = code_commit or _git_head_sha()
     arms = list(V532_STAGE2_ARMS) + ([V532_OPTIONAL_CTRL_ARM] if include_v21_ctrl else [])
+
+    hist_ctrl_dir = historical_f1_plus_materials_dir
+    if include_v21_ctrl and hist_ctrl_dir is None and DEFAULT_HISTORICAL_F1_PLUS_MATERIALS.is_dir():
+        hist_ctrl_dir = DEFAULT_HISTORICAL_F1_PLUS_MATERIALS
 
     arm_configs: dict[str, dict[str, Any]] = {}
     for a in arms:
@@ -393,17 +501,27 @@ def prepare_v532_stage2_materials(
         prompt_sha_by_arm: dict[str, str] = {}
         fp_by_arm: dict[str, dict[str, Any]] = {}
         pkey_by_arm: dict[str, str | None] = {}
+        ctrl_matches_hist: bool | None = None
 
         for a in arms:
             if a == V532_OPTIONAL_CTRL_ARM:
-                from .v53_factorial_prompts import render_v53_prompt
+                from .v53_factorial_prompts import render_v53_arm_prompt
 
-                p_txt = render_v53_prompt(
+                p_txt = render_v53_arm_prompt(
                     arm="F1_plus",
                     task_markdown=task_md,
                     canonical_p0=canon_p0,
-                    budget_regime="equal_370k",
                 )
+                if hist_ctrl_dir is not None:
+                    hist_p = hist_ctrl_dir / tid / "prompt.txt"
+                    if hist_p.is_file():
+                        hist_txt = hist_p.read_text(encoding="utf-8")
+                        if p_txt != hist_txt:
+                            raise RuntimeError(
+                                f"CTRL prompt byte-identity mismatch vs historical F1_plus on {tid}: "
+                                f"rendered={len(p_txt)}B != historical={len(hist_txt)}B ({hist_p})"
+                            )
+                        ctrl_matches_hist = True
             else:
                 p_txt = render_v532_stage2_prompt(arm=a, task_markdown=task_md, canonical_p0=canon_p0)
             p_file = output_dir / f"arm_{a}" / "tasks" / tid / "prompt.txt"
@@ -444,7 +562,15 @@ def prepare_v532_stage2_materials(
             "fingerprint_by_arm": fp_by_arm,
             "physical_key_by_arm": pkey_by_arm,
             "arm_execution_order": order,
-            "symmetry_audit": {"a_eq_c": sym["a_eq_c"], "b_eq_d": sym["b_eq_d"]},
+            "symmetry_audit": {
+                "a_eq_c": sym["a_eq_c"],
+                "b_eq_d": sym["b_eq_d"],
+                **(
+                    {"ctrl_matches_historical_f1_plus": ctrl_matches_hist}
+                    if ctrl_matches_hist is not None
+                    else {}
+                ),
+            },
         })
 
     plan_doc = {
@@ -766,7 +892,7 @@ def _build_v532_compose_doc(
 
 
 def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile: str = "deepseek-flash") -> dict[str, Any]:
-    """Boot real `--network none` Docker containers verifying `{A, B, C, D}` isolation & profile pinning."""
+    """Boot real `--network none` Docker containers verifying all 5 arms (`A, B, C, D, F1_plus_v21_ctrl`)."""
     masked = detect_masked_benchmark_paths()
     results: dict[str, Any] = {}
 
@@ -775,6 +901,7 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
         bundles = {
             "v2.1": prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile="v2.1"),
             "v2.2": prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile="v2.2"),
+            "v2.1_frozen": prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile="v2.1_frozen"),
         }
         ws = root / "ws"
         scratch = root / "scratch"
@@ -842,6 +969,52 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
                 "stdout": cp.stdout.strip(),
                 "stderr": cp.stderr.strip(),
             }
+
+        # 5th arm: contemporaneous frozen `F1_plus_v21_ctrl` (mounts frozen public_v53 + public_v53_verify ONLY)
+        rt_ctrl = bundles["v2.1_frozen"]
+        ctrl_cmd: list[str] = [
+            "docker", "run", "--rm", "--network", "none",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+            "--tmpfs", "/run/sdd-home:rw,noexec,nosuid,size=64m,mode=1777",
+            "-e", "HOME=/run/sdd-home",
+            "-e", "XDG_CACHE_HOME=/run/sdd-home/.cache",
+            "-e", "CODEX_HOME=/run/sdd-home/.codex",
+            "-e", "V532_EXPECT_MODE=spec_and_verify",
+            "-e", "PYTHONPATH=/run/sitecustomize-dir",
+            "-v", f"{ws}:/workspace:ro",
+            "-v", f"{scratch}/.git:/workspace/.git:ro",
+            "-v", f"{scratch}/.agents:/workspace/.agents:ro",
+            "-v", f"{inp_d}:/task-input:ro",
+            "-v", f"{scratch}:/scratch:rw",
+            "-v", f"{out_d}:/output:rw",
+            "-v", f"{rt_ctrl['entrypoint_path']}:/run/v532-entrypoint.sh:ro",
+            "-v", f"{rt_ctrl['sitecustomize_path']}:/run/sitecustomize-dir/sitecustomize.py:ro",
+            "-v", f"{rt_ctrl['spec_dir']}:/run/v53-spec:ro",
+            "-v", f"{rt_ctrl['verify_dir']}:/run/v53-verify:ro",
+            "--tmpfs", "/opt/sdd-tools:ro,size=1m",
+        ]
+        for mp in masked:
+            ctrl_cmd.extend(["--tmpfs", f"{mp}:ro,size=1m"])
+        if FV_RUNTIME_DIR.is_dir():
+            ctrl_cmd.extend(["-e", "FV_RUNTIME_DIR=/run/fv-runtime", "-v", f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro"])
+        ctrl_cmd.extend([
+            "--entrypoint", "/run/v532-entrypoint.sh", AGENT_IMAGE, "/bin/sh", "-c",
+            "test ! -e /run/v53-spec-v21 && test ! -e /run/v53-verify-v21 "
+            "&& python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest",
+        ])
+        c_cp = subprocess.run(ctrl_cmd, capture_output=True, text=True, check=False, timeout=60)
+        results[f"arm_{V532_OPTIONAL_CTRL_ARM}"] = {
+            "ok": (
+                c_cp.returncode == 0
+                and "public-v53-spec-v2.1" in c_cp.stdout
+                and "public-v53-verify-v2.1" in c_cp.stdout
+            ),
+            "expected_profile_tag": "public-v53-spec-v2.1+public-v53-verify-v2.1",
+            "returncode": c_cp.returncode,
+            "stdout": c_cp.stdout.strip(),
+            "stderr": c_cp.stderr.strip(),
+        }
 
         # Fault-injection: mounting `/run/v53-verify` inside `spec_only` MUST exit 68
         rt_a = bundles["v2.1"]
@@ -947,7 +1120,7 @@ def _default_v532_container_executor(job: dict[str, Any]) -> dict[str, Any]:
 
     try:
         with _DOCKER_LIFECYCLE_LOCK:
-            _reclaim_dead_v53_slot_resources(slot)
+            _reclaim_dead_v532_slot_resources(slot)
             active_subs = detect_active_docker_subnets()
             assert_subnet_available(f"10.{V532_PRIVATE_SUBNET_OCTET}.{slot}.0/24", active_subs)
             assert_subnet_available(f"10.{V532_UPLINK_SUBNET_OCTET}.{slot}.0/24", active_subs)
@@ -979,7 +1152,7 @@ def _default_v532_container_executor(job: dict[str, Any]) -> dict[str, Any]:
     finally:
         with _DOCKER_LIFECYCLE_LOCK:
             _hard_teardown_v53_compose_project(compose_f, proj)
-            _reclaim_dead_v53_slot_resources(slot)
+            _reclaim_dead_v532_slot_resources(slot)
 
     final_f = out_dir / "final-response.txt"
     agent_f = out_dir / "agent.jsonl"
@@ -1017,6 +1190,32 @@ def execute_v532_stage2(
 ) -> dict[str, Any]:
     """Run preflight, and ONLY if `authorize_live=True`, execute Stage-2 arms with per-arm physical ledgers."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    with _acquire_v532_lock(output_dir):
+        return _execute_v532_stage2_locked(
+            plan_path=plan_path,
+            task_ids_path=task_ids_path,
+            output_dir=output_dir,
+            model_profile=model_profile,
+            max_runs=max_runs,
+            max_parallel=max_parallel,
+            slot_base=slot_base,
+            authorize_live=authorize_live,
+            executor_fn=executor_fn,
+        )
+
+
+def _execute_v532_stage2_locked(
+    *,
+    plan_path: Path,
+    task_ids_path: Path,
+    output_dir: Path,
+    model_profile: str,
+    max_runs: int,
+    max_parallel: int,
+    slot_base: int,
+    authorize_live: bool,
+    executor_fn: V532ExecutorFn | None,
+) -> dict[str, Any]:
     pre = preflight_v532_stage2(
         plan_path=plan_path,
         task_ids_path=task_ids_path,
@@ -1163,8 +1362,38 @@ def execute_v532_stage2(
                 raw_text=raw_txt,
             )
 
-        has_fail = (not delta_res["ok"]) or bool(raw_exec.get("failure_reason"))
-        telemetry = extract_v53_scratch_telemetry(run_dir / "scratch", delta_res["p1"])
+        execution_failed = bool(raw_exec.get("failure_reason"))
+        parse_failed = not bool(delta_res["ok"])
+        has_fail = execution_failed or parse_failed
+
+        parsed_output_before_fallback = {
+            "parse_ok": bool(delta_res["ok"]),
+            "parse_error": delta_res.get("parse_error"),
+            "parsed_p1": list(delta_res["p1"]),
+            "parsed_p1_unfiltered_ids": list(delta_res["p1_unfiltered_ids"]),
+            "parsed_valid_add": list(delta_res["valid_add"]),
+            "parsed_valid_remove": list(delta_res["valid_remove"]),
+        }
+
+        if has_fail:
+            p0_clean = sorted(set(str(x) for x in it["canonical_p0"]))
+            effective_p1 = list(p0_clean)
+            effective_unfiltered = list(p0_clean)
+            effective_add: list[str] = []
+            effective_rem: list[str] = []
+            effective_add_recs: list[dict[str, Any]] = []
+            effective_rem_recs: list[dict[str, Any]] = []
+            fallback_to_p0 = True
+        else:
+            effective_p1 = list(delta_res["p1"])
+            effective_unfiltered = list(delta_res["p1_unfiltered_ids"])
+            effective_add = list(delta_res["valid_add"])
+            effective_rem = list(delta_res["valid_remove"])
+            effective_add_recs = list(delta_res["valid_add_records"])
+            effective_rem_recs = list(delta_res["valid_remove_records"])
+            fallback_to_p0 = False
+
+        telemetry = extract_v53_scratch_telemetry(run_dir / "scratch", effective_p1)
         # Preserve missing usage as `None` (never synthesize 0)!
         raw_usage = raw_exec.get("usage")
         usage_val = _normalize_usage(raw_usage) if isinstance(raw_usage, dict) else None
@@ -1176,16 +1405,19 @@ def execute_v532_stage2(
             "status": "FAILED_FALLBACK" if has_fail else "OK",
             "sealed": True,
             "has_failure": has_fail,
+            "execution_failed": execution_failed,
+            "parse_failed": parse_failed,
             "failure_reason": raw_exec.get("failure_reason") or delta_res.get("parse_error"),
-            "final_pred": delta_res["p1"],
-            "p1_unfiltered_ids": delta_res["p1_unfiltered_ids"],
-            "valid_add": delta_res["valid_add"],
-            "valid_remove": delta_res["valid_remove"],
-            "valid_add_records": delta_res["valid_add_records"],
-            "valid_remove_records": delta_res["valid_remove_records"],
+            "final_pred": effective_p1,
+            "p1_unfiltered_ids": effective_unfiltered,
+            "valid_add": effective_add,
+            "valid_remove": effective_rem,
+            "valid_add_records": effective_add_recs,
+            "valid_remove_records": effective_rem_recs,
             "quarantined_add": delta_res["quarantined_add"],
             "quarantined_remove": delta_res["quarantined_remove"],
-            "fallback_to_p0": not delta_res["ok"],
+            "fallback_to_p0": fallback_to_p0,
+            "parsed_output_before_fallback": parsed_output_before_fallback,
             "physical_key": pkey,
             "reused_from_physical_key": None,
             "fingerprint": fp,
@@ -1257,6 +1489,7 @@ def main() -> int:
     p_prep.add_argument("--output-dir", type=Path, required=True)
     p_prep.add_argument("--model-profile", default="deepseek-flash")
     p_prep.add_argument("--include-v21-ctrl", action="store_true")
+    p_prep.add_argument("--historical-f1-plus-materials", type=Path, default=None)
 
     p_pre = sub.add_parser("preflight")
     p_pre.add_argument("--plan", type=Path, required=True)
@@ -1290,6 +1523,7 @@ def main() -> int:
             task_ids=tids,
             model_profile=args.model_profile,
             include_v21_ctrl=args.include_v21_ctrl,
+            historical_f1_plus_materials_dir=args.historical_f1_plus_materials,
         )
         print(json.dumps({
             "status": "PREPARED",
