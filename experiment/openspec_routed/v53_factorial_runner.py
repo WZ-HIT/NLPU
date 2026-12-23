@@ -95,6 +95,9 @@ for _p in (str(BATCH_DIR), str(BENCH), str(PUBLIC_V5_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from public_v53 import SPEC_ENGINE_VERSION  # type: ignore
+from public_v53_verify import VERIFY_ENGINE_VERSION  # type: ignore
+
 import identity_resolver as id_res  # type: ignore
 
 V53_PRIVATE_SUBNET_OCTET = 248
@@ -935,6 +938,67 @@ def parse_and_canonicalize_v53_output(
     }
 
 
+def _validate_reusable_physical_record(
+    doc: dict[str, Any],
+    *,
+    source_path: Path,
+    expected_stage: str,
+    expected_mount_mode: str,
+    expected_prompt_sha256: str,
+    require_engine_version: bool = True,
+) -> None:
+    """Fail-closed validation preventing stale/cross-version physical ledger reuse (e.g. Phase 2 v1 into v2.1)."""
+    if doc.get("state") != "COMPLETED":
+        raise RuntimeError(f"Physical ledger record {source_path} is not COMPLETED (state={doc.get('state')!r})")
+    res = doc.get("result")
+    if not isinstance(res, dict):
+        raise RuntimeError(f"Physical ledger record {source_path} missing 'result' object")
+
+    if res.get("stage") != expected_stage or res.get("mount_mode") != expected_mount_mode:
+        raise RuntimeError(
+            f"Physical ledger stage/mount mismatch in {source_path}: "
+            f"got ({res.get('stage')!r}, {res.get('mount_mode')!r}), expected ({expected_stage!r}, {expected_mount_mode!r})"
+        )
+    if res.get("prompt_sha256") != expected_prompt_sha256:
+        raise RuntimeError(
+            f"Physical ledger prompt_sha256 mismatch in {source_path}: "
+            f"got {res.get('prompt_sha256')!r}, expected {expected_prompt_sha256!r}"
+        )
+
+    if not require_engine_version or expected_mount_mode == "bare_free_review":
+        return
+
+    telem = res.get("telemetry")
+    if not isinstance(telem, dict):
+        raise RuntimeError(f"Physical ledger record {source_path} missing telemetry dict; refusing unsafe reuse")
+    if not isinstance(telem.get("ledger_reconciliation"), dict):
+        raise RuntimeError(
+            f"Refusing to reuse pre-v2.1 physical ledger record {source_path} (missing v2.1 ledger_reconciliation)"
+        )
+    if int(telem.get("zero_callsite_disjoint_violation_count") or 0) != 0:
+        raise RuntimeError(
+            f"Refusing to reuse unsound physical ledger record {source_path} (zero_callsite_disjoint_violation_count > 0)"
+        )
+    if int(telem.get("zero_callsite_support_exclusion_count") or 0) != 0:
+        raise RuntimeError(
+            f"Refusing to reuse unsound physical ledger record {source_path} (zero_callsite_support_exclusion_count > 0)"
+        )
+    mvs = [str(x) for x in (telem.get("modeler_versions_seen") or []) if x]
+    if mvs:
+        if mvs != [SPEC_ENGINE_VERSION]:
+            raise RuntimeError(
+                f"Refusing to reuse physical ledger record {source_path}: "
+                f"modeler_versions_seen={mvs!r} != [{SPEC_ENGINE_VERSION!r}]"
+            )
+    else:
+        # Allowed ONLY when 0 candidate methods were modeled (e.g. clean empty task where model_tests wasn't called)
+        if int(telem.get("searched_candidate_method_count") or 0) != 0:
+            raise RuntimeError(
+                f"Refusing to reuse physical ledger record {source_path}: "
+                f"searched_candidate_method_count={telem.get('searched_candidate_method_count')} with missing modeler_version"
+            )
+
+
 def preflight_v53_factorial_run(
     *,
     plan_path: Path,
@@ -943,14 +1007,15 @@ def preflight_v53_factorial_run(
     max_runs: int,
     max_parallel: int = 1,
     slot_base: int = 10,
+    output_dir: Path | None = None,
     expected_plan_sha256: str | None = None,
     expected_task_ids_sha256: str | None = None,
     shared_physical_ledger_dir: Path | None = None,
     require_credentials: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed preflight checking plan, prompt symmetry, SHA-256s, physical dedup count, and budget."""
-    if not _is_strict_int(max_runs) or max_runs <= 0:
-        raise ValueError(f"max_runs must be a positive integer, got {max_runs!r}")
+    """Fail-closed preflight checking plan, prompt symmetry, SHA-256s, v2.1 physical dedup provenance, and budget."""
+    if not _is_strict_int(max_runs) or max_runs < 0:
+        raise ValueError(f"max_runs must be a non-negative integer, got {max_runs!r}")
     _validate_slot_range(slot_base, max_parallel)
 
     if not plan_path.is_file():
@@ -989,13 +1054,23 @@ def preflight_v53_factorial_run(
         if not secret.is_file() or secret.stat().st_size == 0:
             raise RuntimeError(f"Missing or empty credential file: {secret}")
 
-    existing_phys_keys: set[str] = set()
+    local_phys_dir = (output_dir / "physical-ledger") if output_dir is not None else None
+    local_phys_docs: dict[str, tuple[Path, dict[str, Any]]] = {}
+    if local_phys_dir and local_phys_dir.is_dir():
+        for pf in local_phys_dir.glob("phys_*.json"):
+            pdoc = read_json(pf)
+            if pdoc.get("state") == "DISPATCHED":
+                raise RuntimeError(f"Local physical key {pf.stem} is PENDING_RECONCILIATION in {pf}; refusing silent re-dispatch.")
+            if pdoc.get("state") == "COMPLETED" and pdoc.get("physical_key"):
+                local_phys_docs[str(pdoc["physical_key"])] = (pf, pdoc)
+
+    shared_phys_docs: dict[str, tuple[Path, dict[str, Any]]] = {}
     if shared_physical_ledger_dir and shared_physical_ledger_dir.is_dir():
         for pf in shared_physical_ledger_dir.glob("phys_*.json"):
             try:
                 pdoc = read_json(pf)
                 if pdoc.get("state") == "COMPLETED" and pdoc.get("physical_key"):
-                    existing_phys_keys.add(str(pdoc["physical_key"]))
+                    shared_phys_docs[str(pdoc["physical_key"])] = (pf, pdoc)
             except Exception:
                 pass
 
@@ -1006,6 +1081,7 @@ def preflight_v53_factorial_run(
     validated_items: list[dict[str, Any]] = []
     unique_new_phys_keys: set[str] = set()
     skipped_missing_p0 = 0
+    reused_from_local_ledger = 0
     reused_from_shared_ledger = 0
 
     for tid in selected_ids:
@@ -1021,7 +1097,8 @@ def preflight_v53_factorial_run(
         prompt_paths: dict[str, Path] = {}
         for arm in active_arms:
             pf = materials_dir / f"arm_{arm}" / "tasks" / tid / "prompt.txt"
-            if not pf.is_file() or sha256_file(pf) != (it.get("prompt_sha256_by_arm") or {}).get(arm):
+            expected_psha = str((it.get("prompt_sha256_by_arm") or {}).get(arm) or "")
+            if not pf.is_file() or sha256_file(pf) != expected_psha:
                 raise RuntimeError(f"Prompt missing or SHA-256 mismatch for ({tid}, {arm})")
             prompts_loaded[arm] = pf.read_text(encoding="utf-8")
             prompt_paths[arm] = pf
@@ -1035,7 +1112,25 @@ def preflight_v53_factorial_run(
             pkey = (it.get("physical_key_by_arm") or {}).get(arm)
             if not p0_ok or pkey is None:
                 skipped_missing_p0 += 1
-            elif pkey in existing_phys_keys:
+            elif str(pkey) in local_phys_docs:
+                fp_l, doc_l = local_phys_docs[str(pkey)]
+                _validate_reusable_physical_record(
+                    doc_l,
+                    source_path=fp_l,
+                    expected_stage=str(acfg["stage"]),
+                    expected_mount_mode=str(acfg["mount_mode"]),
+                    expected_prompt_sha256=expected_psha,
+                )
+                reused_from_local_ledger += 1
+            elif str(pkey) in shared_phys_docs:
+                fp_s, doc_s = shared_phys_docs[str(pkey)]
+                _validate_reusable_physical_record(
+                    doc_s,
+                    source_path=fp_s,
+                    expected_stage=str(acfg["stage"]),
+                    expected_mount_mode=str(acfg["mount_mode"]),
+                    expected_prompt_sha256=expected_psha,
+                )
                 reused_from_shared_ledger += 1
             else:
                 unique_new_phys_keys.add(str(pkey))
@@ -1057,6 +1152,8 @@ def preflight_v53_factorial_run(
         "plan_schema": schema,
         "budget_regime": plan.get("budget_regime"),
         "model_profile": spec.profile_name,
+        "spec_engine_version": SPEC_ENGINE_VERSION,
+        "verify_engine_version": VERIFY_ENGINE_VERSION,
         "plan_sha256": actual_plan_sha,
         "task_ids_sha256": actual_ids_sha,
         "arms": list(active_arms),
@@ -1064,6 +1161,7 @@ def preflight_v53_factorial_run(
         "task_count": len(validated_items),
         "logical_arm_total": len(validated_items) * len(active_arms),
         "new_unique_physical_runs": len(unique_new_phys_keys),
+        "reused_from_local_physical_ledger": reused_from_local_ledger,
         "reused_from_shared_physical_ledger": reused_from_shared_ledger,
         "skipped_missing_prerequisite_p0": skipped_missing_p0,
         "max_runs": max_runs,
@@ -1094,6 +1192,7 @@ def execute_v53_factorial_arms(
         max_runs=max_runs,
         max_parallel=max_parallel,
         slot_base=slot_base,
+        output_dir=output_dir,
         expected_plan_sha256=expected_plan_sha256,
         expected_task_ids_sha256=expected_task_ids_sha256,
         shared_physical_ledger_dir=shared_physical_ledger_dir,
@@ -1127,18 +1226,27 @@ def execute_v53_factorial_arms(
                     )
 
         phys_lock = threading.Lock()
-        dispatched_phys = sum(
-            1
-            for pf in phys_ledger_dir.glob("phys_*.json")
-            if read_json(pf).get("state") in {"COMPLETED", "DISPATCHED"}
-        )
+        dispatched_phys = 0
 
-        def _load_completed_phys(pkey: str) -> dict[str, Any] | None:
+        def _load_completed_phys(
+            pkey: str,
+            *,
+            expected_stage: str,
+            expected_mount_mode: str,
+            expected_prompt_sha256: str,
+        ) -> dict[str, Any] | None:
             for ldir in ([phys_ledger_dir] + ([shared_physical_ledger_dir] if shared_physical_ledger_dir else [])):
                 fp = ldir / f"{pkey}.json"
                 if fp.is_file():
                     doc = read_json(fp)
                     if doc.get("state") == "COMPLETED":
+                        _validate_reusable_physical_record(
+                            doc,
+                            source_path=fp,
+                            expected_stage=expected_stage,
+                            expected_mount_mode=expected_mount_mode,
+                            expected_prompt_sha256=expected_prompt_sha256,
+                        )
                         return doc
                     if ldir == phys_ledger_dir and doc.get("state") == "DISPATCHED":
                         raise RuntimeError(f"Physical key {pkey} is PENDING_RECONCILIATION in {fp}; refusing silent re-dispatch.")
@@ -1196,7 +1304,12 @@ def execute_v53_factorial_arms(
                 return tid, arm, rec
 
             with phys_lock:
-                cached_phys = _load_completed_phys(pkey)
+                cached_phys = _load_completed_phys(
+                    pkey,
+                    expected_stage=stage,
+                    expected_mount_mode=str(acfg["mount_mode"]),
+                    expected_prompt_sha256=str(it["prompt_sha256_by_arm"][arm]),
+                )
                 need_dispatch = (cached_phys is None)
                 if need_dispatch:
                     if dispatched_phys >= max_runs:

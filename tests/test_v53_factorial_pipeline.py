@@ -266,6 +266,87 @@ class TestV53FactorialPipeline(unittest.TestCase):
         self.assertLessEqual(adj["c3"], adj["c2"])
         self.assertLessEqual(adj["c2"], adj["c4"])
 
+    def test_physical_ledger_rejects_stale_v1_and_supports_wave_zero_api_assembly(self) -> None:
+        mat_dir = self.root / "mat_wave"
+        prepare_v53_factorial_materials(
+            stage1_model_root=self.s1_root,
+            output_dir=mat_dir,
+            task_ids=["org__repo__pr1", "org__repo__pr3_neg"],
+            model_profile="deepseek-flash",
+            budget_regime="equal_370k",
+        )
+        w1_ids = self.root / "w1.json"
+        w2_ids = self.root / "w2.json"
+        all_ids = self.root / "all2.json"
+        w1_ids.write_text(json.dumps(["org__repo__pr1"]), encoding="utf-8")
+        w2_ids.write_text(json.dumps(["org__repo__pr3_neg"]), encoding="utf-8")
+        all_ids.write_text(json.dumps(["org__repo__pr1", "org__repo__pr3_neg"]), encoding="utf-8")
+
+        def _fake_exec(job: dict) -> dict:
+            raw = json.dumps({"testcases": ["tests/test_a.py::test_x"]}) if job["stage"] == "stage1" else json.dumps({"add": [], "remove": []})
+            return {"raw_response": raw, "failure_reason": None, "started_at": "2026-12-23T00:00:00Z", "finished_at": "2026-12-23T00:00:01Z", "elapsed_seconds": 1.0, "usage": None}
+
+        out_dir = self.root / "exec_wave"
+        # Wave 1: 1 task = 4 runs
+        c1 = execute_v53_factorial_arms(
+            plan_path=mat_dir / "factorial-plan.json",
+            task_ids_path=w1_ids,
+            model_profile="deepseek-flash",
+            output_dir=out_dir,
+            max_runs=4,
+            max_parallel=2,
+            authorize_live=True,
+            executor_fn=_fake_exec,
+        )
+        self.assertEqual(c1["dispatched_physical_runs"], 4)
+
+        # Wave 2 into SAME `output_dir` with `max_runs=4`: must NOT count Wave 1's 4 runs against Wave 2's cap!
+        c2 = execute_v53_factorial_arms(
+            plan_path=mat_dir / "factorial-plan.json",
+            task_ids_path=w2_ids,
+            model_profile="deepseek-flash",
+            output_dir=out_dir,
+            max_runs=4,
+            max_parallel=2,
+            authorize_live=True,
+            executor_fn=_fake_exec,
+        )
+        self.assertEqual(c2["dispatched_physical_runs"], 4)
+
+        # Final 0-API assembly over both tasks (`max_runs=0`): must reuse all 8 runs with 0 dispatches!
+        c_all = execute_v53_factorial_arms(
+            plan_path=mat_dir / "factorial-plan.json",
+            task_ids_path=all_ids,
+            model_profile="deepseek-flash",
+            output_dir=out_dir,
+            max_runs=0,
+            max_parallel=2,
+            authorize_live=True,
+            executor_fn=_fake_exec,
+        )
+        self.assertEqual(c_all["dispatched_physical_runs"], 0)
+        self.assertEqual(c_all["task_count"], 2)
+
+        # Poison all shared ledger records to simulate pre-v2.1 (`Phase 2`) missing `ledger_reconciliation` -> MUST fail closed!
+        stale_dir = self.root / "stale_v1_ledger"
+        stale_dir.mkdir()
+        for pf in sorted((out_dir / "physical-ledger").glob("phys_*.json")):
+            stale_doc = json.loads(pf.read_text(encoding="utf-8"))
+            stale_doc["result"]["telemetry"].pop("ledger_reconciliation", None)
+            (stale_dir / pf.name).write_text(json.dumps(stale_doc), encoding="utf-8")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            execute_v53_factorial_arms(
+                plan_path=mat_dir / "factorial-plan.json",
+                task_ids_path=w1_ids,
+                model_profile="deepseek-flash",
+                output_dir=self.root / "exec_fresh_vs_stale",
+                max_runs=4,
+                authorize_live=False,
+                shared_physical_ledger_dir=stale_dir,
+            )
+        self.assertIn("pre-v2.1", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
