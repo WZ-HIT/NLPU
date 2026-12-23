@@ -24,6 +24,7 @@ Key Guarantees:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import fcntl
@@ -402,9 +403,104 @@ def build_v53_compose_doc(
     return doc
 
 
+def _compact_pair_record(p: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "clause_id": p.get("clause_id"),
+        "test_id": p.get("test_id"),
+        "scope_status": p.get("scope_status"),
+        "conflict_status": p.get("conflict_status"),
+        "weak_assertion_status": p.get("weak_assertion_status"),
+        "caller_preserved_status": p.get("caller_preserved_status"),
+        "impact_state": p.get("impact_state"),
+        "extension_state": p.get("extension_state"),
+        "joint_decision": p.get("joint_decision"),
+        "funnel_stage": p.get("funnel_stage"),
+    }
+
+
+def _hash_compact_pairs(pairs: list[dict[str, Any]]) -> str:
+    norm = [_compact_pair_record(p) for p in pairs]
+    raw = json.dumps(norm, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _summarize_compact_pairs(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    by_stage: Counter[str] = Counter()
+    proven_formal = 0
+    finite_conflict = 0
+    hyp_no_old = 0
+    weak_cnt = 0
+    preserved_cnt = 0
+    unknown_cnt = 0
+    disjoint_cnt = 0
+    in_scope_cnt = 0
+
+    for p in pairs:
+        fs = str(p.get("funnel_stage") or "unknown")
+        by_stage[fs] += 1
+        sc = str(p.get("scope_status") or "")
+        if sc == "IN_SCOPE":
+            in_scope_cnt += 1
+        elif sc == "DISJOINT_SCOPE":
+            disjoint_cnt += 1
+        cs = str(p.get("conflict_status") or "")
+        if cs == "PROVEN_CONFLICT":
+            proven_formal += 1
+        elif cs == "FINITE_SAMPLE_CONFLICT_WITNESS":
+            finite_conflict += 1
+        elif cs == "HYPOTHETICAL_CONFLICT_NO_OLD_MODEL":
+            hyp_no_old += 1
+        if p.get("weak_assertion_status") == "WEAK_ASSERTION":
+            weak_cnt += 1
+        if p.get("caller_preserved_status") == "PRESERVED_COUNTEREVIDENCE":
+            preserved_cnt += 1
+        if p.get("impact_state") == "UNKNOWN":
+            unknown_cnt += 1
+
+    total = len(pairs)
+    s2 = total - by_stage["1_drop_unformalizable_clause"] - by_stage["2_drop_p2_test_uncertainty"]
+    s3 = s2 - by_stage["2_drop_no_target_callsite"] - by_stage["2_drop_ambiguous_target_binding"]
+    s4 = s3 - by_stage["3_branch_disjoint_scope"] - by_stage["3_drop_dynamic_or_unknown_scope"]
+    s5 = s4 - by_stage["4_drop_no_origin_bound_assertion"]
+    s5b = s5 - by_stage["5_drop_assertion_semantics_unmodeled"]
+    s6 = s5b - by_stage["5b_drop_old_baseline_inconsistent"]
+    s7 = s6 - by_stage["6_drop_unmodeled_new_behavior"] - by_stage["6_drop_unsatisfiable_new_spec"]
+    s8 = s7 - (
+        by_stage["7_branch_proven_conflict"]
+        + by_stage["7_branch_finite_sample_conflict_witness"]
+        + by_stage["7_branch_hypothetical_conflict_no_old_model"]
+    )
+    return {
+        "pair_count": total,
+        "in_scope_pair_count": in_scope_cnt,
+        "disjoint_scope_pair_count": disjoint_cnt,
+        "proven_conflict_formal_count": proven_formal,
+        "finite_sample_conflict_witness_count": finite_conflict,
+        "hypothetical_conflict_no_old_model_count": hyp_no_old,
+        "valid_weak_witness_count": weak_cnt,
+        "preserved_counterevidence_count": preserved_cnt,
+        "unknown_verdict_count": unknown_cnt,
+        "funnel": {
+            "stage1_atomic_pairs": total,
+            "stage2_formalizable_pairs": s2,
+            "stage3_target_callsite_found_pairs": s3,
+            "stage4_in_change_scope_pairs": s4,
+            "stage5_assertion_origin_bound_pairs": s5,
+            "stage5b_assertion_semantics_modeled_pairs": s5b,
+            "stage6_old_behavior_consistent_pairs": s6,
+            "stage7_new_spec_satisfiable_pairs": s7,
+            "stage8_compatible_new_behavior_pairs": s8,
+            "stage9_valid_weak_assertion_witness_pairs": by_stage["9_valid_weak_assertion_witness"],
+            "stage_buckets": dict(sorted(by_stage.items())),
+        },
+    }
+
+
 def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> dict[str, Any]:
-    """Extract all 11 process telemetry fields & automatic spec/modeling quality rates from `/scratch`."""
+    """Extract multi-round, content-hash deduplicated process telemetry & 9-stage funnel from `/scratch` (Phase 2.1 Fix C)."""
     telemetry: dict[str, Any] = {
+        "modeler_version": None,
+        "modeler_versions_seen": [],
         "clause_total_count": 0,
         "clause_formalized_count": 0,
         "formalizability_rate": 0.0,
@@ -412,62 +508,127 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
         "unsupported_assumption_rate": 0.0,
         "searched_candidate_method_count": 0,
         "origin_bound_method_count": 0,
+        "origin_semantics_modeled_method_count": 0,
         "origin_resolution_rate": 0.0,
+        "origin_semantics_modeled_rate": 0.0,
         "verifier_invocation_count": 0,
+        "saved_verification_report_file_count": 0,
+        "unique_verification_report_hash_count": 0,
+        "duplicate_saved_report_files_deduplicated": 0,
         "satisfiability_rate": None,
         "proven_conflict_count": 0,
+        "proven_conflict_formal_count": 0,
+        "finite_sample_conflict_witness_count": 0,
+        "hypothetical_conflict_no_old_model_count": 0,
         "valid_weak_witness_count": 0,
         "preserved_counterevidence_count": 0,
+        "zero_callsite_disjoint_violation_count": 0,
+        "zero_callsite_support_exclusion_count": 0,
         "unknown_verdict_count": 0,
         "post_verify_research_rounds": 0,
         "post_verify_new_candidate_count": 0,
         "final_evidence_backed_method_count": 0,
         "valid_contract_produced": False,
+        "per_round_verification_results": [],
+        "deduplicated_pair_summary": {},
+        "final_effective_verification_summary": {},
+        "ledger_reconciliation": {
+            "telemetry_verify_events": 0,
+            "saved_report_files": 0,
+            "unique_report_hashes": 0,
+            "duplicate_saved_files_ignored": 0,
+            "unlogged_unique_saved_files": 0,
+            "reconciled": True,
+        },
     }
     if not scratch_dir.is_dir():
         return telemetry
 
-    vc_p = scratch_dir / "validated_contract.json"
-    c_p = scratch_dir / "contract.json"
-    if vc_p.is_file():
-        try:
-            vc = read_json(vc_p)
-            telemetry["valid_contract_produced"] = bool(vc.get("ok"))
-            qm = vc.get("quality_metrics") or {}
-            telemetry["clause_total_count"] = int(qm.get("clause_total_count") or 0)
-            telemetry["clause_formalized_count"] = int(qm.get("clause_formalized_p0_p1_count") or 0)
-            telemetry["formalizability_rate"] = float(qm.get("formalizability_rate") or 0.0)
-            telemetry["unsupported_assumption_count"] = int(qm.get("unsupported_assumption_count") or 0)
-            telemetry["unsupported_assumption_rate"] = float(qm.get("unsupported_assumption_rate") or 0.0)
-        except Exception:
-            pass
-    elif c_p.is_file():
-        try:
-            raw_c = read_json(c_p)
-            telemetry["clause_total_count"] = len(raw_c.get("clauses") or []) if isinstance(raw_c, dict) else 0
-        except Exception:
-            pass
+    # 1. Discover all JSON artifacts in `/scratch` by schema (sorted chronologically by mtime)
+    json_files = sorted(
+        (p for p in scratch_dir.glob("*.json") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    validated_contracts: list[tuple[Path, dict[str, Any]]] = []
+    raw_contracts: list[tuple[Path, dict[str, Any]]] = []
+    test_model_docs: list[tuple[Path, dict[str, Any]]] = []
+    saved_vr_docs: list[tuple[Path, dict[str, Any], str]] = []
+    matrix_docs: list[tuple[Path, dict[str, Any]]] = []
 
+    for jf in json_files:
+        try:
+            doc = read_json(jf)
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        sch = str(doc.get("schema") or "")
+        if sch.startswith("v53-local-contract-") or ("quality_metrics" in doc and "ok" in doc):
+            validated_contracts.append((jf, doc))
+        elif sch.startswith("v53-test-semantic-model-") or ("test_models" in doc and isinstance(doc.get("test_models"), list)):
+            test_model_docs.append((jf, doc))
+        elif sch.startswith("v53-machine-verification-report-") or ("pair_results" in doc and isinstance(doc.get("pair_results"), list)):
+            prs = doc.get("pair_results") or []
+            if isinstance(prs, list):
+                saved_vr_docs.append((jf, doc, _hash_compact_pairs(prs)))
+        elif sch.startswith("v53-obligation-matrix-") or ("discovered_candidates" in doc and "cells" in doc):
+            matrix_docs.append((jf, doc))
+        elif "clauses" in doc and isinstance(doc.get("clauses"), list):
+            raw_contracts.append((jf, doc))
+
+    # Contract telemetry (latest validated contract wins)
+    if validated_contracts:
+        _, vc = validated_contracts[-1]
+        telemetry["valid_contract_produced"] = bool(vc.get("ok"))
+        qm = vc.get("quality_metrics") or {}
+        telemetry["clause_total_count"] = int(qm.get("clause_total_count") or 0)
+        telemetry["clause_formalized_count"] = int(qm.get("clause_formalized_p0_p1_count") or 0)
+        telemetry["formalizability_rate"] = float(qm.get("formalizability_rate") or 0.0)
+        telemetry["unsupported_assumption_count"] = int(qm.get("unsupported_assumption_count") or 0)
+        telemetry["unsupported_assumption_rate"] = float(qm.get("unsupported_assumption_rate") or 0.0)
+    elif raw_contracts:
+        _, rc = raw_contracts[-1]
+        telemetry["clause_total_count"] = len(rc.get("clauses") or [])
+
+    # Test model telemetry across ALL saved test_models*.json files + telemetry events
     seen_modeled_ids: set[str] = set()
     seen_origin_ids: set[str] = set()
-    tm_p = scratch_dir / "test_models.json"
-    if tm_p.is_file():
-        try:
-            tmd = read_json(tm_p)
-            for m in tmd.get("test_models") or []:
-                seen_modeled_ids.add(str(m["test_id"]))
-                if m.get("has_verified_call_origin"):
-                    seen_origin_ids.add(str(m["test_id"]))
-        except Exception:
-            pass
+    seen_origin_sem_ids: set[str] = set()
+    modeler_versions: set[str] = set()
+    zero_callsite_test_ids: set[str] = set()
+    nonzero_callsite_test_ids: set[str] = set()
 
-    # Parse append-only `.v53_telemetry.jsonl` to capture multi-round searches & post-verify discoveries
+    for _, tmd in test_model_docs:
+        mv = tmd.get("modeler_version")
+        if isinstance(mv, str) and mv:
+            modeler_versions.add(mv)
+        for m in tmd.get("test_models") or []:
+            if not isinstance(m, dict) or not m.get("test_id"):
+                continue
+            tid_m = str(m["test_id"])
+            seen_modeled_ids.add(tid_m)
+            if m.get("has_verified_call_origin"):
+                seen_origin_ids.add(tid_m)
+            if m.get("has_modeled_origin_semantics"):
+                seen_origin_sem_ids.add(tid_m)
+            cs_all = [
+                cs for inst in (m.get("execution_instances") or [])
+                for cs in (inst.get("target_callsites") or [])
+                if cs.get("binding_status", "RESOLVED") == "RESOLVED"
+            ]
+            if cs_all:
+                nonzero_callsite_test_ids.add(tid_m)
+                zero_callsite_test_ids.discard(tid_m)
+            elif tid_m not in nonzero_callsite_test_ids:
+                zero_callsite_test_ids.add(tid_m)
+
+    # 2. Parse `.v53_telemetry.jsonl` for exact CLI invocation ledger & post-verify search tracking
     tlog_p = scratch_dir / ".v53_telemetry.jsonl"
     seen_verify_yet = False
     pre_verify_cands: set[str] = set()
     post_verify_cands: set[str] = set()
     post_verify_rounds = 0
-    verify_calls = 0
+    verify_events: list[dict[str, Any]] = []
 
     if tlog_p.is_file():
         try:
@@ -477,8 +638,13 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
                 ev = json.loads(ln)
                 ename = str(ev.get("event") or "")
                 if ename == "model_tests":
+                    mv = ev.get("modeler_version")
+                    if isinstance(mv, str) and mv:
+                        modeler_versions.add(mv)
                     ids = {str(x) for x in (ev.get("modeled_test_ids") or [])}
                     seen_modeled_ids.update(ids)
+                    seen_origin_ids.update(str(x) for x in (ev.get("origin_bound_test_ids") or []))
+                    seen_origin_sem_ids.update(str(x) for x in (ev.get("origin_semantics_modeled_test_ids") or []))
                     if seen_verify_yet:
                         new_after = ids - pre_verify_cands - post_verify_cands
                         if new_after:
@@ -487,62 +653,209 @@ def extract_v53_scratch_telemetry(scratch_dir: Path, final_pred: list[str]) -> d
                     else:
                         pre_verify_cands.update(ids)
                 elif ename == "machine_verify_check":
-                    verify_calls += 1
+                    verify_events.append(ev)
                     seen_verify_yet = True
                 elif ename == "update_obligations" and not seen_verify_yet:
-                    # For spec-only arms (F0/F1), track post-round-1 search iterations symmetrically
                     it_num = int(ev.get("iteration") or 0)
                     if it_num >= 2:
                         post_verify_rounds = max(post_verify_rounds, it_num - 1)
         except Exception:
             pass
 
-    evidence_backed_ids: set[str] = set()
-    vr_p = scratch_dir / "verification_report.json"
-    if vr_p.is_file():
-        try:
-            vrd = read_json(vr_p)
-            vm = vrd.get("verification_metrics") or {}
-            telemetry["satisfiability_rate"] = vm.get("satisfiability_rate")
-            telemetry["proven_conflict_count"] = int(vm.get("proven_conflict_count") or 0)
-            telemetry["valid_weak_witness_count"] = int(vm.get("valid_weak_witness_count") or 0)
-            telemetry["preserved_counterevidence_count"] = int(vm.get("preserved_counterevidence_count") or 0)
-            telemetry["unknown_verdict_count"] = int(vm.get("unknown_count") or 0)
-            for tid, tsum in (vrd.get("per_test_summary") or {}).items():
-                if tsum.get("has_conflict") or tsum.get("has_weak_assertion_witness") or tsum.get("is_extension_owner"):
-                    evidence_backed_ids.add(str(tid))
-        except Exception:
-            pass
+    # 3. Reconcile `verify_events` with `saved_vr_docs` using content SHA-256 deduplication
+    saved_by_sha: dict[str, tuple[Path, dict[str, Any]]] = {}
+    duplicate_saved_files = 0
+    for jf, doc, r_sha in saved_vr_docs:
+        if r_sha in saved_by_sha:
+            duplicate_saved_files += 1
+        else:
+            saved_by_sha[r_sha] = (jf, doc)
 
-    mat_p = scratch_dir / "obligation_matrix.json"
-    if mat_p.is_file():
-        try:
-            matd = read_json(mat_p)
-            seen_modeled_ids.update(str(x) for x in (matd.get("discovered_candidates") or []))
-            for tid, csum in (matd.get("candidate_joint_summary") or {}).items():
-                if csum.get("overall_recommendation") in {
-                    "HIGH_PRIORITY_LOCALIZE_AND_PROTECT",
-                    "RETAIN_AND_VERIFY_WEAK_ASSERTION_UPDATE",
-                    "RETAIN_AND_CHECK_IN_PLACE_EXTENSION",
-                }:
-                    evidence_backed_ids.add(str(tid))
-            hist = matd.get("history") or []
-            if not seen_verify_yet and len(hist) >= 2:
-                post_verify_cands.update(
-                    cid for h in hist[1:] for cid in (h.get("newly_discovered_ids") or [])
-                )
-        except Exception:
-            pass
+    rounds_out: list[dict[str, Any]] = []
+    logged_shas: set[str] = set()
+    dedup_pairs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    zero_cs_disjoint_violations = 0
+    zero_cs_support_exclusions = 0
+
+    # Match telemetry events first (authoritative invocation order)
+    legacy_unhashed_idx = 0
+    for r_idx, ev in enumerate(verify_events, start=1):
+        r_sha = ev.get("report_sha256")
+        cpairs = ev.get("compact_pairs")
+        matched_doc: dict[str, Any] | None = None
+        matched_file: str | None = None
+        if isinstance(r_sha, str) and r_sha in saved_by_sha:
+            fp_m, matched_doc = saved_by_sha[r_sha]
+            matched_file = fp_m.name
+        elif not isinstance(r_sha, str) and legacy_unhashed_idx < len(saved_vr_docs):
+            fp_m, matched_doc, r_sha = saved_vr_docs[legacy_unhashed_idx]
+            legacy_unhashed_idx += 1
+            matched_file = fp_m.name
+
+        if matched_doc is not None and not isinstance(cpairs, list):
+            cpairs = [_compact_pair_record(p) for p in (matched_doc.get("pair_results") or [])]
+
+        if isinstance(r_sha, str):
+            logged_shas.add(r_sha)
+
+        if isinstance(cpairs, list):
+            for cp in cpairs:
+                ck = (str(cp.get("clause_id") or ""), str(cp.get("test_id") or ""))
+                dedup_pairs_by_key[ck] = cp
+            r_sum = _summarize_compact_pairs(cpairs)
+        else:
+            r_sum = {
+                "pair_count": int(ev.get("total_pairs") or 0),
+                "proven_conflict_formal_count": int(ev.get("proven_conflict_count") or 0),
+                "finite_sample_conflict_witness_count": int(ev.get("finite_sample_conflict_witness_count") or 0),
+                "hypothetical_conflict_no_old_model_count": int(ev.get("hypothetical_conflict_no_old_model_count") or 0),
+                "valid_weak_witness_count": int(ev.get("valid_weak_witness_count") or 0),
+                "preserved_counterevidence_count": int(ev.get("preserved_counterevidence_count") or 0),
+                "unknown_verdict_count": int(ev.get("unknown_count") or 0),
+            }
+
+        if matched_doc is not None:
+            zero_cs_disjoint_violations += int(
+                (matched_doc.get("verification_metrics") or {}).get("zero_callsite_disjoint_violation_count") or 0
+            )
+            for p_raw in matched_doc.get("pair_results") or []:
+                if (
+                    p_raw.get("scope_status") == "DISJOINT_SCOPE"
+                    and (p_raw.get("four_step_trace") or {}).get("disjoint_reason") == "no_target_callsite_in_test"
+                ):
+                    zero_cs_disjoint_violations += 1
+            for tid_s, pts in (matched_doc.get("per_test_summary") or {}).items():
+                if pts.get("overall_recommendation") == "SUPPORT_EXCLUSION" and tid_s in zero_callsite_test_ids:
+                    zero_cs_support_exclusions += 1
+
+        rounds_out.append({
+            "round_index": r_idx,
+            "source": "cli_invocation",
+            "report_sha256": r_sha,
+            "saved_file": matched_file,
+            "satisfiability_rate": ev.get("satisfiability_rate"),
+            "summary": r_sum,
+        })
+
+    # Include any unique saved verification report file whose hash was not in telemetry events
+    unlogged_unique_files = 0
+    for r_sha, (jf, doc) in saved_by_sha.items():
+        if r_sha in logged_shas:
+            continue
+        unlogged_unique_files += 1
+        cpairs = [_compact_pair_record(p) for p in (doc.get("pair_results") or [])]
+        for cp in cpairs:
+            ck = (str(cp.get("clause_id") or ""), str(cp.get("test_id") or ""))
+            dedup_pairs_by_key[ck] = cp
+        zero_cs_disjoint_violations += int(
+            (doc.get("verification_metrics") or {}).get("zero_callsite_disjoint_violation_count") or 0
+        )
+        for p_raw in doc.get("pair_results") or []:
+            if (
+                p_raw.get("scope_status") == "DISJOINT_SCOPE"
+                and (p_raw.get("four_step_trace") or {}).get("disjoint_reason") == "no_target_callsite_in_test"
+            ):
+                zero_cs_disjoint_violations += 1
+        for tid_s, pts in (doc.get("per_test_summary") or {}).items():
+            if pts.get("overall_recommendation") == "SUPPORT_EXCLUSION" and tid_s in zero_callsite_test_ids:
+                zero_cs_support_exclusions += 1
+        rounds_out.append({
+            "round_index": len(rounds_out) + 1,
+            "source": "unlogged_saved_file",
+            "report_sha256": r_sha,
+            "saved_file": jf.name,
+            "satisfiability_rate": (doc.get("verification_metrics") or {}).get("satisfiability_rate"),
+            "summary": _summarize_compact_pairs(cpairs),
+        })
+
+    dedup_summary = _summarize_compact_pairs(list(dedup_pairs_by_key.values())) if dedup_pairs_by_key else {}
+
+    # 4. Final effective verification summary (from the latest verification round / latest saved report)
+    evidence_backed_ids: set[str] = set()
+    final_eff: dict[str, Any] = {}
+    latest_vr_doc: dict[str, Any] | None = saved_vr_docs[-1][1] if saved_vr_docs else None
+    if rounds_out:
+        last_r = rounds_out[-1]
+        telemetry["satisfiability_rate"] = last_r.get("satisfiability_rate")
+        final_eff = {
+            "active_round_index": last_r["round_index"],
+            "active_report_sha256": last_r["report_sha256"],
+            "active_saved_file": last_r["saved_file"],
+            "round_summary": last_r["summary"],
+        }
+    if latest_vr_doc is not None:
+        pts_map = latest_vr_doc.get("per_test_summary") or {}
+        rec_counts_all: Counter[str] = Counter()
+        rec_counts_selected: Counter[str] = Counter()
+        final_set = set(final_pred)
+        for tid_s, tsum in pts_map.items():
+            rec_name = str(tsum.get("overall_recommendation") or "UNKNOWN")
+            rec_counts_all[rec_name] += 1
+            if tid_s in final_set:
+                rec_counts_selected[rec_name] += 1
+            if tsum.get("has_conflict") or tsum.get("has_weak_assertion_witness") or tsum.get("is_extension_owner"):
+                evidence_backed_ids.add(str(tid_s))
+        final_eff["per_test_recommendations_all"] = dict(sorted(rec_counts_all.items()))
+        final_eff["per_test_recommendations_in_final_pred"] = dict(sorted(rec_counts_selected.items()))
+
+    if matrix_docs:
+        _, matd = matrix_docs[-1]
+        seen_modeled_ids.update(str(x) for x in (matd.get("discovered_candidates") or []))
+        for tid_s, csum in (matd.get("candidate_joint_summary") or {}).items():
+            if csum.get("overall_recommendation") in {
+                "HIGH_PRIORITY_LOCALIZE_AND_PROTECT",
+                "RETAIN_AND_VERIFY_WEAK_ASSERTION_UPDATE",
+                "RETAIN_AND_CHECK_IN_PLACE_EXTENSION",
+            }:
+                evidence_backed_ids.add(str(tid_s))
+        hist = matd.get("history") or []
+        if not seen_verify_yet and len(hist) >= 2:
+            post_verify_cands.update(
+                cid for h in hist[1:] for cid in (h.get("newly_discovered_ids") or [])
+            )
 
     n_searched = len(seen_modeled_ids)
     n_orig = len(seen_origin_ids)
+    n_orig_sem = len(seen_origin_sem_ids)
+    mv_sorted = sorted(modeler_versions)
+    telemetry["modeler_versions_seen"] = mv_sorted
+    telemetry["modeler_version"] = mv_sorted[-1] if len(mv_sorted) == 1 else (",".join(mv_sorted) if mv_sorted else None)
     telemetry["searched_candidate_method_count"] = n_searched
-    telemetry["origin_bound_method_count"] = max(telemetry["origin_bound_method_count"], n_orig)
+    telemetry["origin_bound_method_count"] = n_orig
+    telemetry["origin_semantics_modeled_method_count"] = n_orig_sem
     telemetry["origin_resolution_rate"] = round(n_orig / n_searched, 4) if n_searched else 0.0
-    telemetry["verifier_invocation_count"] = verify_calls
+    telemetry["origin_semantics_modeled_rate"] = round(n_orig_sem / n_searched, 4) if n_searched else 0.0
+
+    telemetry["verifier_invocation_count"] = len(verify_events)
+    telemetry["saved_verification_report_file_count"] = len(saved_vr_docs)
+    telemetry["unique_verification_report_hash_count"] = len(saved_by_sha)
+    telemetry["duplicate_saved_report_files_deduplicated"] = duplicate_saved_files
+
+    if dedup_summary:
+        telemetry["proven_conflict_formal_count"] = dedup_summary["proven_conflict_formal_count"]
+        telemetry["proven_conflict_count"] = dedup_summary["proven_conflict_formal_count"]
+        telemetry["finite_sample_conflict_witness_count"] = dedup_summary["finite_sample_conflict_witness_count"]
+        telemetry["hypothetical_conflict_no_old_model_count"] = dedup_summary["hypothetical_conflict_no_old_model_count"]
+        telemetry["valid_weak_witness_count"] = dedup_summary["valid_weak_witness_count"]
+        telemetry["preserved_counterevidence_count"] = dedup_summary["preserved_counterevidence_count"]
+        telemetry["unknown_verdict_count"] = dedup_summary["unknown_verdict_count"]
+
+    telemetry["zero_callsite_disjoint_violation_count"] = zero_cs_disjoint_violations
+    telemetry["zero_callsite_support_exclusion_count"] = zero_cs_support_exclusions
     telemetry["post_verify_research_rounds"] = post_verify_rounds
     telemetry["post_verify_new_candidate_count"] = len(post_verify_cands)
     telemetry["final_evidence_backed_method_count"] = len(set(final_pred) & evidence_backed_ids)
+    telemetry["per_round_verification_results"] = rounds_out
+    telemetry["deduplicated_pair_summary"] = dedup_summary
+    telemetry["final_effective_verification_summary"] = final_eff
+    telemetry["ledger_reconciliation"] = {
+        "telemetry_verify_events": len(verify_events),
+        "saved_report_files": len(saved_vr_docs),
+        "unique_report_hashes": len(saved_by_sha),
+        "duplicate_saved_files_ignored": duplicate_saved_files,
+        "unlogged_unique_saved_files": unlogged_unique_files,
+        "reconciled": (unlogged_unique_files == 0),
+    }
     return telemetry
 
 
