@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -166,16 +167,44 @@ def cmd_check(args: argparse.Namespace) -> int:
         _write_json(Path(args.matrix), upd_res["matrix"])
 
     vm = report["verification_metrics"]
+    compact_pairs = [
+        {
+            "clause_id": p["clause_id"],
+            "test_id": p["test_id"],
+            "scope_status": p["scope_status"],
+            "conflict_status": p["conflict_status"],
+            "weak_assertion_status": p["weak_assertion_status"],
+            "caller_preserved_status": p["caller_preserved_status"],
+            "impact_state": p["impact_state"],
+            "extension_state": p["extension_state"],
+            "joint_decision": p["joint_decision"],
+            "funnel_stage": p.get("funnel_stage"),
+        }
+        for p in report["pair_results"]
+    ]
+    report_sha = hashlib.sha256(
+        json.dumps(compact_pairs, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     _append_telemetry(
         args.telemetry,
         "machine_verify_check",
         {
+            "verifier_version": VERIFY_ENGINE_VERSION,
+            "modeler_version": report.get("modeler_version"),
+            "out_path": str(args.out) if args.out else None,
+            "contract_path": str(args.contract),
+            "models_path": str(args.models),
+            "report_sha256": report_sha,
             "total_pairs": vm["total_pairs"],
             "satisfiability_rate": vm["satisfiability_rate"],
             "proven_conflict_count": vm["proven_conflict_count"],
+            "finite_sample_conflict_witness_count": vm["finite_sample_conflict_witness_count"],
+            "hypothetical_conflict_no_old_model_count": vm["hypothetical_conflict_no_old_model_count"],
             "valid_weak_witness_count": vm["valid_weak_witness_count"],
             "preserved_counterevidence_count": vm["preserved_counterevidence_count"],
             "unknown_count": vm["unknown_count"],
+            "verification_funnel": report["verification_funnel"],
+            "compact_pairs": compact_pairs,
         },
     )
 
@@ -190,6 +219,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             "truncated_stdout": True,
             "full_report_saved_to": str(args.out) if args.out else None,
             "verification_metrics": report["verification_metrics"],
+            "verification_funnel": report["verification_funnel"],
             "clause_coverage": report["clause_coverage"],
             "per_test_summary": report["per_test_summary"],
         }

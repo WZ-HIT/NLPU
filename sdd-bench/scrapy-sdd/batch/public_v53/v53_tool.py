@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -110,6 +111,11 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def cmd_validate_contract(args: argparse.Namespace) -> int:
     doc = _read_json(Path(args.contract))
     repo = Path(args.repository) if args.repository else None
@@ -120,7 +126,10 @@ def cmd_validate_contract(args: argparse.Namespace) -> int:
         args.telemetry,
         "validate_contract",
         {
+            "version": SPEC_ENGINE_VERSION,
             "ok": res["ok"],
+            "out_path": str(args.out) if args.out else None,
+            "content_sha256": _canonical_sha256(res.get("normalized_clauses") or []),
             "quality_metrics": res["quality_metrics"],
         },
     )
@@ -148,9 +157,17 @@ def cmd_model_tests(args: argparse.Namespace) -> int:
         args.telemetry,
         "model_tests",
         {
+            "modeler_version": res.get("modeler_version", SPEC_ENGINE_VERSION),
+            "out_path": str(args.out) if args.out else None,
+            "content_sha256": _canonical_sha256(res.get("test_models") or []),
             "modeled_method_count": res["modeling_metrics"]["modeled_method_count"],
             "origin_bound_method_count": res["modeling_metrics"]["origin_bound_method_count"],
+            "origin_semantics_modeled_method_count": res["modeling_metrics"].get("origin_semantics_modeled_method_count", 0),
             "modeled_test_ids": [m["test_id"] for m in res["test_models"]],
+            "origin_bound_test_ids": [m["test_id"] for m in res["test_models"] if m.get("has_verified_call_origin")],
+            "origin_semantics_modeled_test_ids": [
+                m["test_id"] for m in res["test_models"] if m.get("has_modeled_origin_semantics")
+            ],
         },
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))

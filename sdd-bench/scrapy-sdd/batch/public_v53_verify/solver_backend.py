@@ -70,20 +70,47 @@ def _cmp_int(lhs: int, op: str, rhs: int) -> bool:
     return False
 
 
+_MODELED_LEAF_PREDICATE_KINDS: frozenset[str] = frozenset({
+    "str_eq",
+    "str_ne",
+    "str_contains",
+    "str_not_contains",
+    "str_startswith",
+    "str_not_startswith",
+    "str_endswith",
+    "str_not_endswith",
+    "str_in_set",
+    "int_cmp",
+    "int_in_set",
+    "bool_eq",
+    "none_check",
+    "enum_in",
+    "len_cmp",
+    "count_cmp",
+    "raises",
+    "no_exception",
+    "warns",
+    "no_warning",
+    "xfail_flip",
+})
+
+
 def is_predicate_modeled(pred: dict[str, Any] | None) -> bool:
     if not isinstance(pred, dict):
         return False
     kind = str(pred.get("kind") or "")
-    if not kind or kind in {"unmodeled", "p2_mock_protocol", "p2_callback_async"}:
+    if not kind or kind.startswith("unmodeled") or kind in {"p2_mock_protocol", "p2_callback_async"}:
         return False
     if kind == "not_pred":
         return is_predicate_modeled(pred.get("sub"))
     if kind in {"all_of", "any_of"}:
         subs = pred.get("predicates") or []
         return bool(subs) and all(is_predicate_modeled(s) for s in subs)
-    if kind in {"raises", "warns"} and pred.get("msg_pred") is not None:
-        return is_predicate_modeled(pred.get("msg_pred"))
-    return True
+    if kind in {"raises", "warns"}:
+        if pred.get("msg_pred") is not None:
+            return is_predicate_modeled(pred.get("msg_pred"))
+        return True
+    return kind in _MODELED_LEAF_PREDICATE_KINDS
 
 
 def eval_predicate_on_outcome(pred: dict[str, Any], out: Outcome) -> bool | None:
@@ -270,8 +297,17 @@ def _collect_constants_from_preds(preds: list[dict[str, Any]]) -> dict[str, Any]
         if 0 <= ln <= 12:
             expanded_strs.add("a" * ln)
 
+    msg_candidates: list[str] = []
+    for bs in base_strs:
+        if bs and bs not in msg_candidates:
+            msg_candidates.append(bs)
+        for mv in (bs + ".", bs.rstrip("."), f"PREFIX_{bs}", f"{bs}_SUFFIX"):
+            if mv and mv not in msg_candidates:
+                msg_candidates.append(mv)
+
     return {
         "strings": sorted(expanded_strs, key=lambda s: (len(s), s))[:120],
+        "msg_strings": msg_candidates[:40] or ["error"],
         "ints": sorted(ints),
         "enums": enums,
         "exc_types": sorted(exc_types),
@@ -305,7 +341,7 @@ def build_witness_universe(preds: list[dict[str, Any]], *, filterwarnings_error:
     for ev in consts["enums"]:
         universe.append(Outcome(kind="normal", value=ev))
 
-    sample_msgs = [s for s in consts["strings"] if s][:12] or ["error"]
+    sample_msgs = list(consts.get("msg_strings") or [s for s in consts["strings"] if s][:24] or ["error"])
     for et in consts["exc_types"]:
         for m in sample_msgs:
             universe.append(Outcome(kind="exception", exc_type=et, exc_msg=m))

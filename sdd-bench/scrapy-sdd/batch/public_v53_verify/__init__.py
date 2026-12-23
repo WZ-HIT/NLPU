@@ -5,7 +5,7 @@ Physically unmounted (and asserted absent by container entrypoint) in `F0` and `
 """
 from __future__ import annotations
 
-VERIFY_ENGINE_VERSION = "public-v53-verify-v1"
+VERIFY_ENGINE_VERSION = "public-v53-verify-v2.1"
 
 from .verifier import (
     VERIFICATION_REPORT_SCHEMA,

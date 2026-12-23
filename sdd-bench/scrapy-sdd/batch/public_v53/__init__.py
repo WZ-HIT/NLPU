@@ -6,7 +6,7 @@ and is physically unmounted in `F0` and `F1`).
 """
 from __future__ import annotations
 
-SPEC_ENGINE_VERSION = "public-v53-spec-v1"
+SPEC_ENGINE_VERSION = "public-v53-spec-v2.1"
 
 from .contracts import (
     ALLOWED_FORMALIZABILITY_TIERS,
