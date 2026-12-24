@@ -344,6 +344,149 @@ class TestV532Stage2Pipeline(unittest.TestCase):
             # `max_parallel=1` -> cb_threshold=4, MUST abort before running all 15
             self.assertEqual(calls["n"], 4)
 
+    def test_three_arm_selection_zero_gold_pos_separation_and_3rq_holm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s1, _, _, hist_dir = self._build_fixture(root)
+            # Add positive-partition zero-target task `scrapy__scrapy__pr8067` with non-empty P0
+            t4 = s1 / "train157__A_stage1/tasks/scrapy__scrapy__pr8067"
+            _write(t4 / "workspace/tests/test_z.py", "def test_z():\n    assert 1 == 1\n")
+            _write(t4 / "experiment-inputs/task.md", "## Title\nZeroTargetPos\n\n## Body\nUpdate test_z.\n")
+            seals_p = s1 / "native-train-seals.jsonl"
+            seals_p.write_text(
+                seals_p.read_text(encoding="utf-8")
+                + json.dumps({
+                    "task_id": "scrapy__scrapy__pr8067",
+                    "dataset": "train_pos157",
+                    "sealed": True,
+                    "canonical_p0": ["tests/test_z.py::test_z"],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            _write(
+                hist_dir / "scrapy__scrapy__pr8067/prompt.txt",
+                render_v53_arm_prompt(
+                    arm="F1_plus",
+                    task_markdown="## Title\nZeroTargetPos\n\n## Body\nUpdate test_z.\n",
+                    canonical_p0=["tests/test_z.py::test_z"],
+                ),
+            )
+            tids4 = ["repo__pkg__pr1", "repo__pkg__pr2", "repo__pkg__pr3", "scrapy__scrapy__pr8067"]
+            tids4_p = root / "tids4.json"
+            _write(tids4_p, json.dumps(tids4))
+            # Mirror Ten-Repo labels schema: formal negative `repo__pkg__pr2` ABSENT from labels JSON,
+            # while positive-partition zero-target `scrapy__scrapy__pr8067` IS present with `gold_testcases: []`.
+            labels4_p = root / "labels4.json"
+            _write(
+                labels4_p,
+                json.dumps({
+                    "repo__pkg__pr1": {"gold_testcases": ["tests/test_m.py::test_a", "tests/test_m.py::test_b"]},
+                    "repo__pkg__pr3": {"gold_testcases": ["tests/test_e.py::test_e"]},
+                    "scrapy__scrapy__pr8067": {"gold_testcases": []},
+                }),
+            )
+
+            mat_dir = root / "mat_3arm"
+            plan_doc = prepare_v532_stage2_materials(
+                stage1_model_root=s1,
+                output_dir=mat_dir,
+                task_ids=tids4,
+                model_profile="deepseek-flash",
+                selected_arms=["A", "B", "F1_plus_v21_ctrl"],
+                historical_f1_plus_materials_dir=hist_dir,
+                code_commit="cafebabe",
+            )
+            self.assertEqual(plan_doc["arms"], ["A", "B", "F1_plus_v21_ctrl"])
+            self.assertEqual(plan_doc["task_count"], 4)
+            for it in plan_doc["items"]:
+                self.assertEqual(it["symmetry_audit"]["missing_edit_locations"], [])
+                self.assertTrue(it["symmetry_audit"]["ctrl_matches_historical_f1_plus"])
+
+            out_dir = root / "exec_3arm"
+            pre = preflight_v532_stage2(
+                plan_path=mat_dir / "stage2-plan.json",
+                task_ids_path=tids4_p,
+                model_profile="deepseek-flash",
+                max_runs=12,
+                max_parallel=2,
+                slot_base=30,
+                output_dir=out_dir,
+            )
+            self.assertEqual(pre["status"], "PREFLIGHT_PASS")
+            self.assertEqual(pre["new_unique_physical_runs"], 12)
+            self.assertEqual(pre["live_model_calls_made"], 0)
+
+            def fake_exec(job: dict) -> dict:
+                tid = job["task_id"]
+                arm = job["arm"]
+                if tid == "repo__pkg__pr3" and arm == "A":
+                    return {
+                        "raw_response": json.dumps({
+                            "add": [{
+                                "test_id": "tests/test_e.py::test_e",
+                                "clause_id": "C1",
+                                "reason_type": "direct_behavior_or_contract_conflict",
+                                "source_ref": "tests/test_e.py:L1-L2",
+                                "verification_status": "MANUAL_SPEC_ANALYSIS",
+                                "edit_location": "custom_non_enum_tag",
+                                "evidence": "Directly asserts old output 3.",
+                            }],
+                            "remove": [],
+                        }),
+                        "failure_reason": None,
+                        "elapsed_seconds": 0.3,
+                        "usage": {"input_tokens": 200, "cached_input_tokens": 0, "output_tokens": 40},
+                    }
+                return {
+                    "raw_response": '{"add": [], "remove": [], "notes": "keep"}',
+                    "failure_reason": None,
+                    "elapsed_seconds": 0.2,
+                    "usage": {"input_tokens": 150, "cached_input_tokens": 0, "output_tokens": 20},
+                }
+
+            comp = execute_v532_stage2(
+                plan_path=mat_dir / "stage2-plan.json",
+                task_ids_path=tids4_p,
+                output_dir=out_dir,
+                model_profile="deepseek-flash",
+                max_runs=12,
+                max_parallel=2,
+                slot_base=30,
+                authorize_live=True,
+                executor_fn=fake_exec,
+            )
+            self.assertEqual(comp["dispatched_physical_runs"], 12)
+            self.assertEqual(comp["arms"], ["A", "B", "F1_plus_v21_ctrl"])
+
+            score = score_v532_stage2_runs(
+                runs_jsonl=Path(comp["runs_jsonl"]),
+                host_labels_path=labels4_p,
+                seals_jsonl=seals_p,
+                n_iter=200,
+            )
+            self.assertEqual(score["n_pos"], 2)
+            self.assertEqual(score["n_neg"], 1)
+            self.assertEqual(score["n_pos_zero_gold"], 1)
+            self.assertEqual(score["contrast_family"], "3arm_selective_vs_ctrl")
+            self.assertEqual(
+                score["positive_partition_zero_gold_audit"]["task_ids"],
+                ["scrapy__scrapy__pr8067"],
+            )
+            self.assertEqual(score["arms"]["A"]["non_canonical_edit_location_count"], 1)
+            self.assertEqual(score["arms"]["A"]["add_tp"], 1)
+            for rq in (
+                "RQ1_protocol_B_minus_CTRL",
+                "RQ2_fv_B_minus_A",
+                "RQ3_overall_A_minus_CTRL",
+            ):
+                self.assertIn(rq, score["contrasts"])
+                self.assertIn("p_holm", score["contrasts"][rq]["macro_f1"])
+                self.assertIsNotNone(score["contrasts"][rq]["macro_f1"]["most_influential_pr"])
+            self.assertEqual(
+                score["contrasts"]["RQ3_overall_A_minus_CTRL"]["note"],
+                "overall_system_comparison_jointly_varying_selective_protocol_and_machine_verification",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

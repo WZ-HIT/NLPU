@@ -102,9 +102,30 @@ REMINDER_TOKENS_S2_V532 = [20_000, 8_000]
 TIMEOUT_SECONDS_S2_V532 = 900
 V532_PRIVATE_SUBNET_OCTET = 246
 V532_UPLINK_SUBNET_OCTET = 247
+ALL_SUPPORTED_V532_ARMS: tuple[str, ...] = (*V532_STAGE2_ARMS, V532_OPTIONAL_CTRL_ARM)
+PHASE37_THREE_ARMS: tuple[str, ...] = ("A", "B", V532_OPTIONAL_CTRL_ARM)
 DEFAULT_HISTORICAL_F1_PLUS_MATERIALS = Path(
     "/data2/wangzuohit/NLPU-experiments/v53-phase3-train197-ds-370k-20261223-v1/materials/arm_F1_plus/tasks"
 )
+
+
+def _normalize_selected_arms(
+    selected_arms: list[str] | tuple[str, ...] | None,
+    include_v21_ctrl: bool,
+) -> list[str]:
+    if selected_arms is None:
+        return list(V532_STAGE2_ARMS) + ([V532_OPTIONAL_CTRL_ARM] if include_v21_ctrl else [])
+    cleaned = [str(a).strip() for a in selected_arms if str(a).strip()]
+    if not cleaned:
+        raise ValueError("selected_arms must not be empty")
+    if len(cleaned) != len(set(cleaned)):
+        raise ValueError(f"Duplicate arm names in selected_arms: {cleaned!r}")
+    unknown = [a for a in cleaned if a not in ALL_SUPPORTED_V532_ARMS]
+    if unknown:
+        raise ValueError(f"Unsupported arm names {unknown!r}; expected subset of {ALL_SUPPORTED_V532_ARMS}")
+    if include_v21_ctrl and V532_OPTIONAL_CTRL_ARM not in cleaned:
+        cleaned.append(V532_OPTIONAL_CTRL_ARM)
+    return cleaned
 
 V532ExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -436,6 +457,7 @@ def prepare_v532_stage2_materials(
     task_ids: list[str],
     model_profile: str = "deepseek-flash",
     include_v21_ctrl: bool = False,
+    selected_arms: list[str] | tuple[str, ...] | None = None,
     historical_f1_plus_materials_dir: Path | None = None,
     seed: str = "nlpu-v532-pilot32-order-20261223",
     code_commit: str | None = None,
@@ -445,10 +467,10 @@ def prepare_v532_stage2_materials(
         raise ValueError("task_ids must be a non-empty list of unique strings")
     spec = resolve_model_profile(model_profile)
     commit = code_commit or _git_head_sha()
-    arms = list(V532_STAGE2_ARMS) + ([V532_OPTIONAL_CTRL_ARM] if include_v21_ctrl else [])
+    arms = _normalize_selected_arms(selected_arms, include_v21_ctrl)
 
     hist_ctrl_dir = historical_f1_plus_materials_dir
-    if include_v21_ctrl and hist_ctrl_dir is None and DEFAULT_HISTORICAL_F1_PLUS_MATERIALS.is_dir():
+    if (V532_OPTIONAL_CTRL_ARM in arms) and hist_ctrl_dir is None and DEFAULT_HISTORICAL_F1_PLUS_MATERIALS.is_dir():
         hist_ctrl_dir = DEFAULT_HISTORICAL_F1_PLUS_MATERIALS
 
     arm_configs: dict[str, dict[str, Any]] = {}
@@ -565,6 +587,7 @@ def prepare_v532_stage2_materials(
             "symmetry_audit": {
                 "a_eq_c": sym["a_eq_c"],
                 "b_eq_d": sym["b_eq_d"],
+                "missing_edit_locations": sym.get("missing_edit_locations", []),
                 **(
                     {"ctrl_matches_historical_f1_plus": ctrl_matches_hist}
                     if ctrl_matches_hist is not None
@@ -897,8 +920,14 @@ def _build_v532_compose_doc(
     return doc
 
 
-def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile: str = "deepseek-flash") -> dict[str, Any]:
-    """Boot real `--network none` Docker containers verifying all 5 arms (`A, B, C, D, F1_plus_v21_ctrl`)."""
+def run_v532_container_isolation_probe(
+    *,
+    sample_workspace: Path,
+    model_profile: str = "deepseek-flash",
+    selected_arms: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Boot real `--network none` Docker containers verifying selected arms (default all 5) + exit-68 fault guard."""
+    probe_arms = _normalize_selected_arms(selected_arms, include_v21_ctrl=(selected_arms is None))
     spec = resolve_model_profile(model_profile)
     catalog_parent = str(Path(spec.catalog_relpath).parent)
     codex_probe_snippet = (
@@ -912,12 +941,18 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
     masked = detect_masked_benchmark_paths()
     results: dict[str, Any] = {}
 
+    needed_profiles: set[str] = {"v2.1"}  # needed for exit-68 fault-injection check
+    for arm in probe_arms:
+        if arm == V532_OPTIONAL_CTRL_ARM:
+            needed_profiles.add("v2.1_frozen")
+        else:
+            needed_profiles.add(V532_ARM_SPECS[arm]["parser_profile"])
+
     with tempfile.TemporaryDirectory(prefix="v532-iso-probe-") as td:
         root = Path(td)
         bundles = {
-            "v2.1": prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile="v2.1"),
-            "v2.2": prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile="v2.2"),
-            "v2.1_frozen": prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile="v2.1_frozen"),
+            prof: prepare_v532_runtime_bundle(runtime_root=root / "rt", model_profile=model_profile, parser_profile=prof)
+            for prof in sorted(needed_profiles)
         }
         ws = root / "ws"
         scratch = root / "scratch"
@@ -932,7 +967,7 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
         (inp_d / "task.md").write_text("## Title\nProbe\n\n## Body\nOffline isolation probe.\n", encoding="utf-8")
         _make_read_only_files(inp_d)
 
-        for arm in V532_STAGE2_ARMS:
+        for arm in [a for a in V532_STAGE2_ARMS if a in probe_arms]:
             sp = V532_ARM_SPECS[arm]
             prof = sp["parser_profile"]
             mode = sp["mount_mode"]
@@ -992,55 +1027,56 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
             }
 
         # 5th arm: contemporaneous frozen `F1_plus_v21_ctrl` (mounts frozen public_v53 + public_v53_verify ONLY)
-        rt_ctrl = bundles["v2.1_frozen"]
-        ctrl_cfg_dir = rt_ctrl["runtime_dir"]
-        ctrl_cmd: list[str] = [
-            "docker", "run", "--rm", "--network", "none",
-            "--read-only",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
-            "--tmpfs", "/run/sdd-home:rw,noexec,nosuid,size=64m,mode=1777",
-            "-e", "HOME=/run/sdd-home",
-            "-e", "XDG_CACHE_HOME=/run/sdd-home/.cache",
-            "-e", "CODEX_HOME=/run/sdd-home/.codex",
-            "-e", "V532_EXPECT_MODE=spec_and_verify",
-            "-e", "PYTHONPATH=/run/sitecustomize-dir",
-            "-v", f"{ctrl_cfg_dir}/config.toml:/run/sdd-home/.codex/config.toml:ro",
-            "-v", f"{ctrl_cfg_dir}/{spec.config_filename}:/run/sdd-home/.codex/{spec.config_filename}:ro",
-            "-v", f"{ctrl_cfg_dir}/{spec.catalog_relpath}:/run/sdd-home/.codex/{spec.catalog_relpath}:ro",
-            "-v", f"{ws}:/workspace:ro",
-            "-v", f"{scratch}/.git:/workspace/.git:ro",
-            "-v", f"{scratch}/.agents:/workspace/.agents:ro",
-            "-v", f"{inp_d}:/task-input:ro",
-            "-v", f"{scratch}:/scratch:rw",
-            "-v", f"{out_d}:/output:rw",
-            "-v", f"{rt_ctrl['entrypoint_path']}:/run/v532-entrypoint.sh:ro",
-            "-v", f"{rt_ctrl['sitecustomize_path']}:/run/sitecustomize-dir/sitecustomize.py:ro",
-            "-v", f"{rt_ctrl['spec_dir']}:/run/v53-spec:ro",
-            "-v", f"{rt_ctrl['verify_dir']}:/run/v53-verify:ro",
-            "--tmpfs", "/opt/sdd-tools:ro,size=1m",
-        ]
-        for mp in masked:
-            ctrl_cmd.extend(["--tmpfs", f"{mp}:ro,size=1m"])
-        if FV_RUNTIME_DIR.is_dir():
-            ctrl_cmd.extend(["-e", "FV_RUNTIME_DIR=/run/fv-runtime", "-v", f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro"])
-        ctrl_cmd.extend([
-            "--entrypoint", "/run/v532-entrypoint.sh", AGENT_IMAGE, "/bin/sh", "-c",
-            f"{codex_probe_snippet} "
-            "&& test ! -e /run/v53-spec-v21 && test ! -e /run/v53-verify-v21 "
-            "&& python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest",
-        ])
-        c_cp = subprocess.run(ctrl_cmd, capture_output=True, text=True, check=False, timeout=60)
-        results[f"arm_{V532_OPTIONAL_CTRL_ARM}"] = {
-            "ok": (
-                c_cp.returncode == 0
-                and "public-v53-spec-v2.1" in c_cp.stdout
-                and "public-v53-verify-v2.1" in c_cp.stdout
-            ),
-            "expected_profile_tag": "public-v53-spec-v2.1+public-v53-verify-v2.1",
-            "returncode": c_cp.returncode,
-            "stdout": c_cp.stdout.strip(),
-            "stderr": c_cp.stderr.strip(),
-        }
+        if V532_OPTIONAL_CTRL_ARM in probe_arms:
+            rt_ctrl = bundles["v2.1_frozen"]
+            ctrl_cfg_dir = rt_ctrl["runtime_dir"]
+            ctrl_cmd: list[str] = [
+                "docker", "run", "--rm", "--network", "none",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+                "--tmpfs", "/run/sdd-home:rw,noexec,nosuid,size=64m,mode=1777",
+                "-e", "HOME=/run/sdd-home",
+                "-e", "XDG_CACHE_HOME=/run/sdd-home/.cache",
+                "-e", "CODEX_HOME=/run/sdd-home/.codex",
+                "-e", "V532_EXPECT_MODE=spec_and_verify",
+                "-e", "PYTHONPATH=/run/sitecustomize-dir",
+                "-v", f"{ctrl_cfg_dir}/config.toml:/run/sdd-home/.codex/config.toml:ro",
+                "-v", f"{ctrl_cfg_dir}/{spec.config_filename}:/run/sdd-home/.codex/{spec.config_filename}:ro",
+                "-v", f"{ctrl_cfg_dir}/{spec.catalog_relpath}:/run/sdd-home/.codex/{spec.catalog_relpath}:ro",
+                "-v", f"{ws}:/workspace:ro",
+                "-v", f"{scratch}/.git:/workspace/.git:ro",
+                "-v", f"{scratch}/.agents:/workspace/.agents:ro",
+                "-v", f"{inp_d}:/task-input:ro",
+                "-v", f"{scratch}:/scratch:rw",
+                "-v", f"{out_d}:/output:rw",
+                "-v", f"{rt_ctrl['entrypoint_path']}:/run/v532-entrypoint.sh:ro",
+                "-v", f"{rt_ctrl['sitecustomize_path']}:/run/sitecustomize-dir/sitecustomize.py:ro",
+                "-v", f"{rt_ctrl['spec_dir']}:/run/v53-spec:ro",
+                "-v", f"{rt_ctrl['verify_dir']}:/run/v53-verify:ro",
+                "--tmpfs", "/opt/sdd-tools:ro,size=1m",
+            ]
+            for mp in masked:
+                ctrl_cmd.extend(["--tmpfs", f"{mp}:ro,size=1m"])
+            if FV_RUNTIME_DIR.is_dir():
+                ctrl_cmd.extend(["-e", "FV_RUNTIME_DIR=/run/fv-runtime", "-v", f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro"])
+            ctrl_cmd.extend([
+                "--entrypoint", "/run/v532-entrypoint.sh", AGENT_IMAGE, "/bin/sh", "-c",
+                f"{codex_probe_snippet} "
+                "&& test ! -e /run/v53-spec-v21 && test ! -e /run/v53-verify-v21 "
+                "&& python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest",
+            ])
+            c_cp = subprocess.run(ctrl_cmd, capture_output=True, text=True, check=False, timeout=60)
+            results[f"arm_{V532_OPTIONAL_CTRL_ARM}"] = {
+                "ok": (
+                    c_cp.returncode == 0
+                    and "public-v53-spec-v2.1" in c_cp.stdout
+                    and "public-v53-verify-v2.1" in c_cp.stdout
+                ),
+                "expected_profile_tag": "public-v53-spec-v2.1+public-v53-verify-v2.1",
+                "returncode": c_cp.returncode,
+                "stdout": c_cp.stdout.strip(),
+                "stderr": c_cp.stderr.strip(),
+            }
 
         # Fault-injection: mounting `/run/v53-verify` inside `spec_only` MUST exit 68
         rt_a = bundles["v2.1"]
@@ -1443,6 +1479,7 @@ def _execute_v532_stage2_locked(
                 repo_root=Path(it["_workspace"]),
                 canonical_p0=list(it["canonical_p0"]),
                 raw_text=raw_txt,
+                gate_policy="G1",
             )
 
         execution_failed = bool(raw_exec.get("failure_reason"))
@@ -1485,6 +1522,8 @@ def _execute_v532_stage2_locked(
             "arm": arm,
             "parser_profile": cfg["parser_profile"],
             "mount_mode": cfg["mount_mode"],
+            "rules_version": cfg["rules_version"],
+            "gate_policy": "v21_list" if arm == V532_OPTIONAL_CTRL_ARM else "G1",
             "status": "FAILED_FALLBACK" if has_fail else "OK",
             "sealed": True,
             "has_failure": has_fail,
@@ -1499,6 +1538,7 @@ def _execute_v532_stage2_locked(
             "valid_remove_records": effective_rem_recs,
             "quarantined_add": delta_res["quarantined_add"],
             "quarantined_remove": delta_res["quarantined_remove"],
+            "non_canonical_edit_locations": list(delta_res.get("non_canonical_edit_locations") or []),
             "fallback_to_p0": fallback_to_p0,
             "parsed_output_before_fallback": parsed_output_before_fallback,
             "physical_key": pkey,
@@ -1581,6 +1621,7 @@ def main() -> int:
     p_prep.add_argument("--output-dir", type=Path, required=True)
     p_prep.add_argument("--model-profile", default="deepseek-flash")
     p_prep.add_argument("--include-v21-ctrl", action="store_true")
+    p_prep.add_argument("--arms", type=str, default=None, help="Comma-separated arms, e.g. A,B,F1_plus_v21_ctrl")
     p_prep.add_argument("--historical-f1-plus-materials", type=Path, default=None)
 
     p_pre = sub.add_parser("preflight")
@@ -1605,8 +1646,10 @@ def main() -> int:
     p_probe = sub.add_parser("probe-isolation")
     p_probe.add_argument("--sample-workspace", type=Path, required=True)
     p_probe.add_argument("--model-profile", default="deepseek-flash")
+    p_probe.add_argument("--arms", type=str, default=None, help="Comma-separated arms, e.g. A,B,F1_plus_v21_ctrl")
 
     args = parser.parse_args()
+    sel_arms = [x.strip() for x in args.arms.split(",") if x.strip()] if getattr(args, "arms", None) else None
     if args.command == "prepare":
         tids = read_json(args.task_ids)
         doc = prepare_v532_stage2_materials(
@@ -1615,6 +1658,7 @@ def main() -> int:
             task_ids=tids,
             model_profile=args.model_profile,
             include_v21_ctrl=args.include_v21_ctrl,
+            selected_arms=sel_arms,
             historical_f1_plus_materials_dir=args.historical_f1_plus_materials,
         )
         print(json.dumps({
@@ -1625,7 +1669,11 @@ def main() -> int:
         }, indent=2))
         return 0
     if args.command == "probe-isolation":
-        res = run_v532_container_isolation_probe(sample_workspace=args.sample_workspace, model_profile=args.model_profile)
+        res = run_v532_container_isolation_probe(
+            sample_workspace=args.sample_workspace,
+            model_profile=args.model_profile,
+            selected_arms=sel_arms,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res["passed"] else 1
     if args.command == "preflight":

@@ -36,6 +36,31 @@ from .v53_factorial_scoring import (
 from .v532_selective_contract import V532_OPTIONAL_CTRL_ARM, V532_STAGE2_ARMS
 
 DS_RATES_PER_1M = (0.28, 0.028, 0.42)
+ZERO_TARGET_POSITIVE_TASK_IDS: frozenset[str] = frozenset({"scrapy__scrapy__pr8067"})
+
+
+def _most_influential_single_pr(diffs: list[float], task_ids: list[str]) -> dict[str, Any] | None:
+    """Return the single PR whose leave-one-out removal shifts the macro mean delta the most."""
+    n = len(diffs)
+    if n <= 1 or len(task_ids) != n:
+        return None
+    tot = sum(diffs)
+    obs_mean = tot / n
+    best: dict[str, Any] | None = None
+    best_abs = -1.0
+    for tid, d in zip(task_ids, diffs):
+        without_mean = (tot - d) / (n - 1)
+        shift = obs_mean - without_mean
+        if abs(shift) > best_abs:
+            best_abs = abs(shift)
+            best = {
+                "task_id": tid,
+                "pr_delta_f1": round(d, 6),
+                "macro_delta_with_all": round(obs_mean, 6),
+                "macro_delta_without_pr": round(without_mean, 6),
+                "influence_pp": round(100.0 * shift, 4),
+            }
+    return best
 
 
 def _micro_f1(tp: int, fp: int, fn: int) -> float:
@@ -152,17 +177,29 @@ def score_v532_stage2_runs(
     *,
     runs_jsonl: Path,
     host_labels_path: Path,
+    seals_jsonl: Path | None = None,
     historical_phase3_jsonl: Path | None = None,
     output_json: Path | None = None,
     n_iter: int = 10_000,
 ) -> dict[str, Any]:
     rows = [json.loads(ln) for ln in runs_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
     labels_doc = read_json(host_labels_path)
+    raw_labels_map = labels_doc.get("tasks") if isinstance(labels_doc.get("tasks"), dict) else labels_doc
     gold_by_tid = {
         str(k): set(v.get("gold_testcases") or [])
-        for k, v in (labels_doc.get("tasks") or labels_doc).items()
+        for k, v in raw_labels_map.items()
         if isinstance(v, dict)
     }
+
+    seals_dataset_by_tid: dict[str, str] = {}
+    if seals_jsonl and seals_jsonl.is_file():
+        for ln in seals_jsonl.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            sobj = json.loads(ln)
+            seals_dataset_by_tid[str(sobj["task_id"])] = str(sobj.get("dataset") or "")
+
+    has_unlisted_tasks = any(str(r["task_id"]) not in raw_labels_map for r in rows)
 
     hist_f1p_by_tid: dict[str, dict[str, Any]] = {}
     if historical_phase3_jsonl and historical_phase3_jsonl.is_file():
@@ -177,10 +214,35 @@ def score_v532_stage2_runs(
     present_arms = [
         a for a in (*V532_STAGE2_ARMS, V532_OPTIONAL_CTRL_ARM) if rows and a in (rows[0].get("arms") or {})
     ]
-    pos_rows = [r for r in rows if len(gold_by_tid.get(str(r["task_id"]), set())) > 0]
-    neg_rows = [r for r in rows if len(gold_by_tid.get(str(r["task_id"]), set())) == 0]
+    pos_rows: list[dict[str, Any]] = []
+    pos_zero_gold_rows: list[dict[str, Any]] = []
+    neg_rows: list[dict[str, Any]] = []
+    for r in rows:
+        tid = str(r["task_id"])
+        gold = gold_by_tid.get(tid, set())
+        if len(gold) > 0:
+            pos_rows.append(r)
+            continue
+        if tid in seals_dataset_by_tid:
+            is_pos_part = seals_dataset_by_tid[tid].startswith(("train_pos", "dev_pos", "test_pos", "pos"))
+        else:
+            lrec = raw_labels_map.get(tid) if isinstance(raw_labels_map.get(tid), dict) else {}
+            ds_tag = str(lrec.get("dataset") or lrec.get("partition") or "")
+            is_pos_part = (
+                (tid in ZERO_TARGET_POSITIVE_TASK_IDS)
+                or ds_tag.startswith(("train_pos", "dev_pos", "test_pos", "positive"))
+                or (has_unlisted_tasks and tid in raw_labels_map)
+            )
+        if is_pos_part:
+            pos_zero_gold_rows.append(r)
+        else:
+            neg_rows.append(r)
     pos_tids = [str(r["task_id"]) for r in pos_rows]
     exec_runs_root = runs_jsonl.parent / "runs"
+
+    pzg_native_clean = sum(1 for r in pos_zero_gold_rows if not (r.get("canonical_p0") or []))
+    pzg_native_fp = sum(len(set(r.get("canonical_p0") or [])) for r in pos_zero_gold_rows)
+    pzg_audit_by_arm: dict[str, dict[str, Any]] = {}
 
     # Native baseline (canonical_p0)
     native_pos_metrics: dict[str, dict[str, Any]] = {}
@@ -382,8 +444,11 @@ def score_v532_stage2_runs(
 
         neg_clean = 0
         neg_fp_methods = 0
+        neg_max_fp_single = 0
+        neg_fp_breakdown: list[dict[str, Any]] = []
         unf_neg_clean = 0
         for r in neg_rows:
+            tid_n = str(r["task_id"])
             p0 = set(r.get("canonical_p0") or [])
             ar = (r.get("arms") or {}).get(a) or {}
             pred = set(ar.get("final_pred") or [])
@@ -392,12 +457,55 @@ def score_v532_stage2_runs(
                 neg_clean += 1
             else:
                 neg_fp_methods += len(pred)
-                neg_added_fp_methods += len(pred - p0)
+                added_n = len(pred - p0)
+                neg_added_fp_methods += added_n
+                neg_max_fp_single = max(neg_max_fp_single, len(pred))
+                neg_fp_breakdown.append({
+                    "task_id": tid_n,
+                    "fp_methods": len(pred),
+                    "added_fp_methods": added_n,
+                })
             if not unf:
                 unf_neg_clean += 1
             if not ar.get("has_failure"):
                 q_adds_neg = (unf - p0) - (pred - p0)
                 blocked_fp_adds_neg += len(q_adds_neg)
+        neg_fp_breakdown.sort(key=lambda x: (-x["fp_methods"], x["task_id"]))
+
+        pzg_clean = 0
+        pzg_fp_methods = 0
+        pzg_added_fp_methods = 0
+        pzg_removed_p0_fp = 0
+        pzg_tasks_detail: list[dict[str, Any]] = []
+        for r in pos_zero_gold_rows:
+            tid_z = str(r["task_id"])
+            p0_z = set(r.get("canonical_p0") or [])
+            ar_z = (r.get("arms") or {}).get(a) or {}
+            pred_z = set(ar_z.get("final_pred") or [])
+            unf_z = set(ar_z.get("p1_unfiltered_ids") if ar_z.get("p1_unfiltered_ids") is not None else pred_z)
+            if not pred_z:
+                pzg_clean += 1
+            pzg_fp_methods += len(pred_z)
+            pzg_added_fp_methods += len(pred_z - p0_z)
+            pzg_removed_p0_fp += len(p0_z - pred_z)
+            pzg_tasks_detail.append({
+                "task_id": tid_z,
+                "canonical_p0": sorted(p0_z),
+                "final_pred": sorted(pred_z),
+                "p1_unfiltered_ids": sorted(unf_z),
+                "v_tier": tier_map.get(tid_z, "V0"),
+            })
+        pzg_audit_by_arm[a] = {
+            "clean_empty": pzg_clean,
+            "fp_methods": pzg_fp_methods,
+            "added_fp_methods": pzg_added_fp_methods,
+            "removed_p0_fp_methods": pzg_removed_p0_fp,
+            "tasks": pzg_tasks_detail,
+        }
+        non_canon_el_count = sum(
+            len(((r.get("arms") or {}).get(a) or {}).get("non_canonical_edit_locations") or [])
+            for r in rows
+        )
 
         n_pos = len(pos_rows)
         n_neg = len(neg_rows)
@@ -420,9 +528,15 @@ def score_v532_stage2_runs(
                 k: round(sum(v) / len(v), 6) if v else None for k, v in stratum_f1s.items()
             },
             "neg_clean_empty": neg_clean,
+            "neg_false_positive_tasks": n_neg - neg_clean,
             "neg_specificity": neg_spec,
             "neg_fp_methods": neg_fp_methods,
             "neg_added_fp_methods": neg_added_fp_methods,
+            "neg_max_fp_methods_single_task": neg_max_fp_single,
+            "neg_fp_tasks_breakdown": neg_fp_breakdown,
+            "pos_zero_gold_clean_empty": pzg_clean,
+            "pos_zero_gold_fp_methods": pzg_fp_methods,
+            "pos_zero_gold_added_fp_methods": pzg_added_fp_methods,
             # Key Mechanism Metric 1: Protection
             "exact_match_p0_total": exact_p0_total,
             "exact_match_p0_protected": exact_p0_protected,
@@ -435,6 +549,9 @@ def score_v532_stage2_runs(
             "add_fp": add_fp,
             "pos_add_precision": _safe_ratio(add_tp, add_tp + add_fp),
             "all_tasks_add_precision": _safe_ratio(add_tp, add_tp + add_fp + neg_added_fp_methods),
+            "all_rows_incl_pos_zero_gold_add_precision": _safe_ratio(
+                add_tp, add_tp + add_fp + neg_added_fp_methods + pzg_added_fp_methods
+            ),
             "remove_good_fp": rem_good_fp,
             "remove_bad_tp": rem_bad_tp,
             # Key Mechanism Metric 3: EmptyRescue
@@ -442,7 +559,8 @@ def score_v532_stage2_runs(
             "pos_empty_p0_hits": pos_empty_p0_hits,
             "pos_empty_p0_exact_matches": pos_empty_p0_exact,
             "empty_p0_rescue_rate": _safe_ratio(pos_empty_p0_hits, pos_empty_p0_total),
-            # V0 & Reliability / Cost
+            # Contract conformance & V0 / Reliability / Cost
+            "non_canonical_edit_location_count": non_canon_el_count,
             "v0_pos_count": tiers_pos.get("V0", 0),
             "v0_pos_rate": _safe_ratio(tiers_pos.get("V0", 0), n_pos),
             "failures": failures,
@@ -535,49 +653,80 @@ def score_v532_stage2_runs(
         cross_arm_evidence["D_vs_C_decision_impact"] = _paired_impact("D", "C")
     if "B" in per_pos_metrics and "A" in per_pos_metrics:
         cross_arm_evidence["B_vs_A_decision_impact"] = _paired_impact("B", "A")
+    if "B" in decidable_gold_sets and V532_OPTIONAL_CTRL_ARM in decidable_gold_sets:
+        cross_arm_evidence["decidable_gold_B_minus_CTRL"] = len(
+            decidable_gold_sets["B"] - decidable_gold_sets[V532_OPTIONAL_CTRL_ARM]
+        )
+        cross_arm_evidence["decidable_gold_CTRL_minus_B"] = len(
+            decidable_gold_sets[V532_OPTIONAL_CTRL_ARM] - decidable_gold_sets["B"]
+        )
+    if "B" in per_pos_metrics and V532_OPTIONAL_CTRL_ARM in per_pos_metrics:
+        cross_arm_evidence["B_vs_CTRL_decision_impact"] = _paired_impact("B", V532_OPTIONAL_CTRL_ARM)
 
-    # Primary RQs (RQ1-RQ5) & Holm-adjusted p-values
+    # Primary RQs & Holm-adjusted p-values (5-arm 2x2+CTRL or 3-arm selective vs CTRL)
     contrasts: dict[str, dict[str, Any]] = {}
     aux_contrasts: dict[str, dict[str, Any]] = {}
+    contrast_family: str | None = None
+    micro_rows = [
+        {
+            a: {
+                "tp": per_pos_metrics[a][t]["tp"],
+                "fp": per_pos_metrics[a][t]["fp"],
+                "fn": per_pos_metrics[a][t]["fn"],
+            }
+            for a in present_arms
+        }
+        for t in pos_tids
+    ]
+    primary_specs: list[tuple[str, dict[str, float], str | None]] = []
     if all(a in per_pos_metrics for a in V532_STAGE2_ARMS):
-        primary_specs: list[tuple[str, dict[str, float]]] = [
-            ("RQ1_model_C_minus_A", {"C": 1.0, "A": -1.0}),
-            ("RQ2_fv_D_minus_C", {"D": 1.0, "C": -1.0}),
-            ("RQ3_interaction_DC_minus_BA", {"D": 1.0, "C": -1.0, "B": -1.0, "A": 1.0}),
+        contrast_family = "5arm_2x2_plus_ctrl"
+        primary_specs = [
+            ("RQ1_model_C_minus_A", {"C": 1.0, "A": -1.0}, None),
+            ("RQ2_fv_D_minus_C", {"D": 1.0, "C": -1.0}, None),
+            ("RQ3_interaction_DC_minus_BA", {"D": 1.0, "C": -1.0, "B": -1.0, "A": 1.0}, None),
         ]
         if V532_OPTIONAL_CTRL_ARM in per_pos_metrics:
-            primary_specs.append(("RQ4_rules_B_minus_CTRL", {"B": 1.0, V532_OPTIONAL_CTRL_ARM: -1.0}))
-            primary_specs.append(("RQ5_full_D_minus_CTRL", {"D": 1.0, V532_OPTIONAL_CTRL_ARM: -1.0}))
-
-        micro_rows = [
-            {
-                a: {
-                    "tp": per_pos_metrics[a][t]["tp"],
-                    "fp": per_pos_metrics[a][t]["fp"],
-                    "fn": per_pos_metrics[a][t]["fn"],
-                }
-                for a in present_arms
-            }
-            for t in pos_tids
+            primary_specs.append(("RQ4_rules_B_minus_CTRL", {"B": 1.0, V532_OPTIONAL_CTRL_ARM: -1.0}, None))
+            primary_specs.append(("RQ5_full_D_minus_CTRL", {"D": 1.0, V532_OPTIONAL_CTRL_ARM: -1.0}, None))
+    elif all(a in per_pos_metrics for a in ("A", "B", V532_OPTIONAL_CTRL_ARM)):
+        contrast_family = "3arm_selective_vs_ctrl"
+        primary_specs = [
+            ("RQ1_protocol_B_minus_CTRL", {"B": 1.0, V532_OPTIONAL_CTRL_ARM: -1.0}, None),
+            ("RQ2_fv_B_minus_A", {"B": 1.0, "A": -1.0}, None),
+            (
+                "RQ3_overall_A_minus_CTRL",
+                {"A": 1.0, V532_OPTIONAL_CTRL_ARM: -1.0},
+                "overall_system_comparison_jointly_varying_selective_protocol_and_machine_verification",
+            ),
         ]
+
+    if primary_specs:
         p_map: dict[str, float] = {}
-        for cname, wts in primary_specs:
+        for cname, wts, note in primary_specs:
             diffs = [sum(w * per_pos_metrics[a][t]["f1"] for a, w in wts.items()) for t in pos_tids]
             mc = macro_contrast_significance(diffs, task_ids=pos_tids, n_iter=n_iter)
+            mc["most_influential_pr"] = _most_influential_single_pr(diffs, pos_tids)
             mic = _micro_bootstrap_contrast(micro_rows, weights=wts, n_iter=min(n_iter, 5000))
-            contrasts[cname] = {"macro_f1": mc, "micro_f1_reaggregated": mic}
+            entry: dict[str, Any] = {"macro_f1": mc, "micro_f1_reaggregated": mic}
+            if note:
+                entry["note"] = note
+            contrasts[cname] = entry
             p_map[cname] = mc["paired_sign_flip_p_two_sided"]
         adj = holm_bonferroni_adjust(p_map)
         for cname, ap in adj.items():
             contrasts[cname]["macro_f1"]["p_holm"] = ap
 
+    if contrast_family == "5arm_2x2_plus_ctrl":
         for cname, wts in (
             ("D_minus_B", {"D": 1.0, "B": -1.0}),
             ("B_minus_A", {"B": 1.0, "A": -1.0}),
         ):
             diffs = [sum(w * per_pos_metrics[a][t]["f1"] for a, w in wts.items()) for t in pos_tids]
+            mc_aux = macro_contrast_significance(diffs, task_ids=pos_tids, n_iter=n_iter)
+            mc_aux["most_influential_pr"] = _most_influential_single_pr(diffs, pos_tids)
             aux_contrasts[cname] = {
-                "macro_f1": macro_contrast_significance(diffs, task_ids=pos_tids, n_iter=n_iter),
+                "macro_f1": mc_aux,
                 "micro_f1_reaggregated": _micro_bootstrap_contrast(micro_rows, weights=wts, n_iter=min(n_iter, 5000)),
             }
 
@@ -602,6 +751,12 @@ def score_v532_stage2_runs(
                 diffs_h = [per_pos_metrics[arm_cmp][t]["f1"] - hist_f1_map[t] for t in common_pos]
                 hist_parity[key_nm] = macro_contrast_significance(diffs_h, task_ids=common_pos, n_iter=n_iter)
 
+    pzg_audit = {
+        "n_pos_zero_gold": len(pos_zero_gold_rows),
+        "task_ids": [str(r["task_id"]) for r in pos_zero_gold_rows],
+        "native": {"clean_empty": pzg_native_clean, "fp_methods": pzg_native_fp},
+        "by_arm": pzg_audit_by_arm,
+    }
     total_recorded_cost = round(sum(s["recorded_cost_subtotal_usd"] for s in arm_summaries.values()), 6)
     total_missing_usage = sum(s["missing_usage_count"] for s in arm_summaries.values())
     report = {
@@ -610,8 +765,10 @@ def score_v532_stage2_runs(
         "runs_jsonl": str(runs_jsonl),
         "n_tasks_total": len(rows),
         "n_pos": len(pos_rows),
+        "n_pos_zero_gold": len(pos_zero_gold_rows),
         "n_neg": len(neg_rows),
         "arms_present": present_arms,
+        "contrast_family": contrast_family,
         "total_missing_usage_count": total_missing_usage,
         "recorded_cost_subtotal_usd": total_recorded_cost,
         "native_baseline": native_summary,
@@ -621,6 +778,7 @@ def score_v532_stage2_runs(
         "gate_net_effect": gate_net_effect,
         "verification_evidence_audit": ver_evidence_audit,
         "cross_arm_evidence_audit": cross_arm_evidence,
+        "positive_partition_zero_gold_audit": pzg_audit,
         "historical_phase3_parity": hist_parity,
     }
     if output_json is not None:
@@ -632,12 +790,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-jsonl", type=Path, required=True)
     parser.add_argument("--host-labels", type=Path, required=True)
+    parser.add_argument("--seals-jsonl", type=Path, default=None)
     parser.add_argument("--historical-phase3-jsonl", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
     rep = score_v532_stage2_runs(
         runs_jsonl=args.runs_jsonl,
         host_labels_path=args.host_labels,
+        seals_jsonl=args.seals_jsonl,
         historical_phase3_jsonl=args.historical_phase3_jsonl,
         output_json=args.output_json,
     )
