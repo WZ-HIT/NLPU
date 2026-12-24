@@ -304,6 +304,46 @@ class TestV532Stage2Pipeline(unittest.TestCase):
                     output_dir=out_dir,
                 )
 
+    def test_zero_token_startup_circuit_breaker_aborts_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s1, tids_p, _, hist_dir = self._build_fixture(root)
+            mat_dir = root / "materials"
+            prepare_v532_stage2_materials(
+                stage1_model_root=s1,
+                output_dir=mat_dir,
+                task_ids=["repo__pkg__pr1", "repo__pkg__pr2", "repo__pkg__pr3"],
+                model_profile="deepseek-flash",
+                include_v21_ctrl=True,
+                historical_f1_plus_materials_dir=hist_dir,
+                code_commit="deadbeef",
+            )
+            calls = {"n": 0}
+
+            def failing_exec(_job: dict) -> dict:
+                calls["n"] += 1
+                return {
+                    "raw_response": "",
+                    "failure_reason": "container_exit_1",
+                    "elapsed_seconds": 0.1,
+                    "usage": None,
+                }
+
+            with self.assertRaisesRegex(RuntimeError, "Systemic zero-token container startup fault"):
+                execute_v532_stage2(
+                    plan_path=mat_dir / "stage2-plan.json",
+                    task_ids_path=tids_p,
+                    output_dir=root / "exec_cb",
+                    model_profile="deepseek-flash",
+                    max_runs=15,
+                    max_parallel=1,
+                    slot_base=30,
+                    authorize_live=True,
+                    executor_fn=failing_exec,
+                )
+            # `max_parallel=1` -> cb_threshold=4, MUST abort before running all 15
+            self.assertEqual(calls["n"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

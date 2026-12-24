@@ -848,6 +848,12 @@ def _build_v532_compose_doc(
             env["V532_PARSER_PROFILE"] = parser_profile
         if mount_mode == "spec_and_verify" and FV_RUNTIME_DIR.is_dir():
             env["FV_RUNTIME_DIR"] = "/run/fv-runtime"
+    elif isinstance(env, list):
+        env.append(f"V532_EXPECT_MODE={mount_mode}")
+        if parser_profile != "v2.1_frozen":
+            env.append(f"V532_PARSER_PROFILE={parser_profile}")
+        if mount_mode == "spec_and_verify" and FV_RUNTIME_DIR.is_dir():
+            env.append("FV_RUNTIME_DIR=/run/fv-runtime")
     vols: list[Any] = agent_svc.setdefault("volumes", [])
     vols.append({
         "type": "bind",
@@ -893,6 +899,16 @@ def _build_v532_compose_doc(
 
 def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile: str = "deepseek-flash") -> dict[str, Any]:
     """Boot real `--network none` Docker containers verifying all 5 arms (`A, B, C, D, F1_plus_v21_ctrl`)."""
+    spec = resolve_model_profile(model_profile)
+    catalog_parent = str(Path(spec.catalog_relpath).parent)
+    codex_probe_snippet = (
+        "export CODEX_HOME=/run/sdd-home/.codex-run && "
+        f"mkdir -p \"$CODEX_HOME/{catalog_parent}\" && "
+        "cp /run/sdd-home/.codex/config.toml \"$CODEX_HOME/config.toml\" && "
+        f"cp /run/sdd-home/.codex/{spec.config_filename} \"$CODEX_HOME/{spec.config_filename}\" && "
+        f"cp /run/sdd-home/.codex/{spec.catalog_relpath} \"$CODEX_HOME/{spec.catalog_relpath}\" && "
+        "codex --version"
+    )
     masked = detect_masked_benchmark_paths()
     results: dict[str, Any] = {}
 
@@ -922,11 +938,13 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
             mode = sp["mount_mode"]
             rt = bundles[prof]
             inner = (
-                f"test ! -e /run/v53-verify && test ! -e /run/v53-verify-v21 && test ! -e /run/fv-runtime "
+                f"{codex_probe_snippet} "
+                f"&& test ! -e /run/v53-verify && test ! -e /run/v53-verify-v21 && test ! -e /run/fv-runtime "
                 f"&& python3 /run/v53-spec/v53_tool.py selftest"
                 if mode == "spec_only"
-                else "python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest"
+                else f"{codex_probe_snippet} && python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest"
             )
+            rt_cfg_dir = rt["runtime_dir"]
             cmd: list[str] = [
                 "docker", "run", "--rm", "--network", "none",
                 "--read-only",
@@ -937,6 +955,9 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
                 "-e", "CODEX_HOME=/run/sdd-home/.codex",
                 "-e", f"V532_EXPECT_MODE={mode}",
                 "-e", "PYTHONPATH=/run/sitecustomize-dir",
+                "-v", f"{rt_cfg_dir}/config.toml:/run/sdd-home/.codex/config.toml:ro",
+                "-v", f"{rt_cfg_dir}/{spec.config_filename}:/run/sdd-home/.codex/{spec.config_filename}:ro",
+                "-v", f"{rt_cfg_dir}/{spec.catalog_relpath}:/run/sdd-home/.codex/{spec.catalog_relpath}:ro",
                 "-v", f"{ws}:/workspace:ro",
                 "-v", f"{scratch}/.git:/workspace/.git:ro",
                 "-v", f"{scratch}/.agents:/workspace/.agents:ro",
@@ -972,6 +993,7 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
 
         # 5th arm: contemporaneous frozen `F1_plus_v21_ctrl` (mounts frozen public_v53 + public_v53_verify ONLY)
         rt_ctrl = bundles["v2.1_frozen"]
+        ctrl_cfg_dir = rt_ctrl["runtime_dir"]
         ctrl_cmd: list[str] = [
             "docker", "run", "--rm", "--network", "none",
             "--read-only",
@@ -982,6 +1004,9 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
             "-e", "CODEX_HOME=/run/sdd-home/.codex",
             "-e", "V532_EXPECT_MODE=spec_and_verify",
             "-e", "PYTHONPATH=/run/sitecustomize-dir",
+            "-v", f"{ctrl_cfg_dir}/config.toml:/run/sdd-home/.codex/config.toml:ro",
+            "-v", f"{ctrl_cfg_dir}/{spec.config_filename}:/run/sdd-home/.codex/{spec.config_filename}:ro",
+            "-v", f"{ctrl_cfg_dir}/{spec.catalog_relpath}:/run/sdd-home/.codex/{spec.catalog_relpath}:ro",
             "-v", f"{ws}:/workspace:ro",
             "-v", f"{scratch}/.git:/workspace/.git:ro",
             "-v", f"{scratch}/.agents:/workspace/.agents:ro",
@@ -1000,7 +1025,8 @@ def run_v532_container_isolation_probe(*, sample_workspace: Path, model_profile:
             ctrl_cmd.extend(["-e", "FV_RUNTIME_DIR=/run/fv-runtime", "-v", f"{FV_RUNTIME_DIR}:/run/fv-runtime:ro"])
         ctrl_cmd.extend([
             "--entrypoint", "/run/v532-entrypoint.sh", AGENT_IMAGE, "/bin/sh", "-c",
-            "test ! -e /run/v53-spec-v21 && test ! -e /run/v53-verify-v21 "
+            f"{codex_probe_snippet} "
+            "&& test ! -e /run/v53-spec-v21 && test ! -e /run/v53-verify-v21 "
             "&& python3 /run/v53-spec/v53_tool.py selftest && python3 /run/v53-verify/v53_verify.py selftest",
         ])
         c_cp = subprocess.run(ctrl_cmd, capture_output=True, text=True, check=False, timeout=60)
@@ -1106,11 +1132,49 @@ def _default_v532_container_executor(job: dict[str, Any]) -> dict[str, Any]:
         slot=slot,
         include_secret=True,
     )
+    priv_cidr = compose_doc["networks"]["baseline-detect-private"]["ipam"]["config"][0]["subnet"]
+    up_cidr = compose_doc["networks"]["baseline-detect-uplink"]["ipam"]["config"][0]["subnet"]
+    with _DOCKER_LIFECYCLE_LOCK:
+        active = detect_active_docker_subnets()
+        if priv_cidr in active or up_cidr in active:
+            _reclaim_dead_v532_slot_resources(slot)
+            active = detect_active_docker_subnets()
+        try:
+            assert_subnet_available(priv_cidr, active_subnets=active)
+            assert_subnet_available(up_cidr, active_subnets=active)
+        except Exception as exc:
+            return {
+                "raw_response": "",
+                "failure_reason": f"pre_dispatch_subnet_collision:{type(exc).__name__}:{exc}",
+                "agent_dispatched": False,
+                "pre_dispatch_error": True,
+                "started_at": now_utc(),
+                "finished_at": now_utc(),
+                "elapsed_seconds": 0.0,
+                "usage": _empty_usage("none"),
+            }
+
     import yaml
 
-    compose_f = run_dir / "docker-compose.yml"
+    compose_f = run_dir / "compose.v532.yaml"
     compose_f.write_text(yaml.safe_dump(compose_doc, sort_keys=False), encoding="utf-8")
-    prompt_txt = Path(job["prompt_path"]).read_text(encoding="utf-8")
+
+    # Copy read-only bind-mounted Codex configs into a bench-writable CODEX_HOME (mirrors v53_factorial_runner.py)
+    catalog_parent = str(Path(spec.catalog_relpath).parent)
+    cmd_str = (
+        "set -eu; "
+        "export CODEX_HOME=/run/sdd-home/.codex-run; "
+        f"mkdir -p \"$CODEX_HOME/{catalog_parent}\"; "
+        "cp /run/sdd-home/.codex/config.toml \"$CODEX_HOME/config.toml\"; "
+        f"cp /run/sdd-home/.codex/{spec.config_filename} \"$CODEX_HOME/{spec.config_filename}\"; "
+        f"cp /run/sdd-home/.codex/{spec.catalog_relpath} \"$CODEX_HOME/{spec.catalog_relpath}\"; "
+        f"exec timeout --foreground --signal=TERM --kill-after=30s {timeout_s}s "
+        f"codex exec --skip-git-repo-check --strict-config --profile {spec.profile_name} "
+        "--ephemeral --json --add-dir /scratch --output-last-message /output/final-response.txt "
+        "-c 'shell_environment_policy.set.BASH_ENV=\"/run/native-shell-env.sh\"' "
+        "--color never -C /workspace -"
+    )
+    prompt_bytes = Path(job["prompt_path"]).read_bytes()
 
     started = now_utc()
     t0 = time.monotonic()
@@ -1119,36 +1183,50 @@ def _default_v532_container_executor(job: dict[str, Any]) -> dict[str, Any]:
     pre_dispatch_error = False
 
     try:
-        with _DOCKER_LIFECYCLE_LOCK:
-            _reclaim_dead_v532_slot_resources(slot)
-            active_subs = detect_active_docker_subnets()
-            assert_subnet_available(f"10.{V532_PRIVATE_SUBNET_OCTET}.{slot}.0/24", active_subs)
-            assert_subnet_available(f"10.{V532_UPLINK_SUBNET_OCTET}.{slot}.0/24", active_subs)
-            up = subprocess.run(
-                ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "--no-build"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
-            if up.returncode != 0:
-                pre_dispatch_error = True
-                err_reason = f"compose_up_failed:{up.stderr[-400:]}"
-
-        if not pre_dispatch_error:
-            agent_dispatched = True
-            cmd = [
-                "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
-                "exec", "-T", "baseline-detect-agent",
-                "/bin/sh", "-c",
-                "codex exec --skip-git-repo-check --json --color never -o /output/final-response.txt - > /output/agent.jsonl 2> /output/agent.stderr",
-            ]
+        proxy_err: Exception | None = None
+        for attempt in range(2):
             try:
-                cp = subprocess.run(cmd, input=prompt_txt, text=True, capture_output=True, check=False, timeout=timeout_s)
-                if cp.returncode != 0:
-                    err_reason = f"codex_exit_{cp.returncode}"
-            except subprocess.TimeoutExpired:
+                with _DOCKER_LIFECYCLE_LOCK:
+                    subprocess.run(
+                        ["docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect", "up", "-d", "baseline-detect-proxy"],
+                        check=True,
+                        capture_output=True,
+                        timeout=180,
+                    )
+                proxy_err = None
+                break
+            except Exception as exc:
+                proxy_err = exc
+                if attempt == 0:
+                    with _DOCKER_LIFECYCLE_LOCK:
+                        _hard_teardown_v53_compose_project(compose_f, proj)
+                        _reclaim_dead_v532_slot_resources(slot)
+                    time.sleep(2.0)
+
+        if proxy_err is not None:
+            pre_dispatch_error = True
+            err_reason = f"pre_dispatch_proxy_up_error:{type(proxy_err).__name__}:{proxy_err}"
+        else:
+            agent_dispatched = True
+            cp = subprocess.run(
+                [
+                    "docker", "compose", "-f", str(compose_f), "--profile", "baseline-detect",
+                    "run", "--rm", "--name", f"{proj}-agent-1", "-T", "baseline-detect-agent", "/bin/sh", "-c", cmd_str,
+                ],
+                input=prompt_bytes,
+                capture_output=True,
+                timeout=timeout_s + 90,
+            )
+            (out_dir / "agent.jsonl").write_bytes(cp.stdout)
+            (out_dir / "agent.stderr.log").write_bytes(cp.stderr)
+            if cp.returncode == 124:
                 err_reason = f"timeout_{timeout_s}s"
+            elif cp.returncode != 0:
+                err_reason = f"container_exit_{cp.returncode}"
+    except subprocess.TimeoutExpired:
+        err_reason = f"host_timeout_{timeout_s + 90}s"
+    except Exception as exc:
+        err_reason = f"runtime_exception:{type(exc).__name__}:{exc}"
     finally:
         with _DOCKER_LIFECYCLE_LOCK:
             _hard_teardown_v53_compose_project(compose_f, proj)
@@ -1245,6 +1323,9 @@ def _execute_v532_stage2_locked(
                 )
 
     phys_lock = threading.Lock()
+    abort_event = threading.Event()
+    consecutive_zero_token_startup_failures = 0
+    cb_threshold = max(4, max_parallel)
     dispatched = 0
     done = 0
     total_jobs = sum(len(it["arm_execution_order"]) for it in pre["items"])
@@ -1255,7 +1336,9 @@ def _execute_v532_stage2_locked(
         slot_q.put(s)
 
     def _run_one(it: dict[str, Any], arm: str) -> tuple[str, str, dict[str, Any]]:
-        nonlocal dispatched, done
+        nonlocal dispatched, done, consecutive_zero_token_startup_failures
+        if abort_event.is_set():
+            raise RuntimeError("Systemic zero-token container startup fault detected; aborting batch")
         tid = str(it["task_id"])
         cfg = pre["arm_configs"][arm]
         fp = it["fingerprint_by_arm"][arm]
@@ -1433,6 +1516,13 @@ def _execute_v532_stage2_locked(
         with phys_lock:
             done += 1
             cur = done
+            no_tokens = (usage_val is None or usage_val.get("input_tokens") is None)
+            if has_fail and no_tokens and parsed_output_before_fallback["parse_error"] == "empty_response":
+                consecutive_zero_token_startup_failures += 1
+                if consecutive_zero_token_startup_failures >= cb_threshold:
+                    abort_event.set()
+            elif not no_tokens or raw_txt.strip():
+                consecutive_zero_token_startup_failures = 0
         print(
             f"[v5.3.2] ({cur}/{total_jobs}) {tid} {arm} status={res_rec['status']} "
             f"+{len(res_rec['valid_add'])}/-{len(res_rec['valid_remove'])}",
@@ -1453,6 +1543,8 @@ def _execute_v532_stage2_locked(
         for fut in as_completed(futs):
             t_r, a_r, r_rec = fut.result()
             arms_by_tid[t_r][a_r] = r_rec
+    if abort_event.is_set():
+        raise RuntimeError("Systemic zero-token container startup fault detected; aborting batch")
 
     runs_jsonl = output_dir / "stage2-runs.jsonl"
     with runs_jsonl.open("w", encoding="utf-8") as fh:
