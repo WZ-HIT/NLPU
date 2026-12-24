@@ -33,10 +33,24 @@ if str(BATCH_DIR) not in sys.path:
 from public_v53.identity import resolve_test_identities  # type: ignore
 from public_v532.unknown_taxonomy import UNKNOWN_NEXT_ACTIONS  # type: ignore
 
-V532_RULES_VERSION = "v532-selective-rules-v1"
+V532_RULES_V1 = "v532-selective-rules-v1"
+V532_RULES_V2 = "v532-selective-rules-v2"
+SUPPORTED_V532_RULES_VERSIONS: tuple[str, ...] = (V532_RULES_V1, V532_RULES_V2)
+V532_RULES_VERSION = V532_RULES_V2
 V532_STAGE2_PLAN_SCHEMA = "v532-stage2-factorial-plan-v1"
 V532_STAGE2_ARMS: tuple[str, ...] = ("A", "B", "C", "D")
 V532_OPTIONAL_CTRL_ARM = "F1_plus_v21_ctrl"
+ALLOWED_GATE_POLICIES: tuple[str, ...] = ("G0", "G1", "G2")
+
+ALLOWED_EDIT_LOCATIONS: tuple[str, ...] = (
+    "local_assertion",
+    "parametrize_table",
+    "callsite_or_mock",
+    "fixture_or_setup",
+    "decorator_or_env",
+    "shared_helper",
+)
+_ALLOWED_EDIT_LOCATIONS: frozenset[str] = frozenset(ALLOWED_EDIT_LOCATIONS)
 
 V532_ARM_SPECS: dict[str, dict[str, str]] = {
     "A": {"parser_profile": "v2.1", "mount_mode": "spec_only", "rules_version": V532_RULES_VERSION},
@@ -60,15 +74,6 @@ _SOURCE_REF_PARSE_RE = re.compile(
     r"^\s*(?P<path>[A-Za-z0-9_./\-]+\.py)(?::L?(?P<start>\d+)(?:\s*-\s*L?(?P<end>\d+))?)?\s*$"
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
-
-_ALLOWED_EDIT_LOCATIONS: frozenset[str] = frozenset({
-    "local_assertion",
-    "parametrize_table",
-    "callsite_or_mock",
-    "fixture_or_setup",
-    "decorator_or_env",
-    "shared_helper",
-})
 
 
 def _sha256_text(txt: str) -> str:
@@ -144,7 +149,7 @@ def render_v532_stage2_prompt(
     """
     if arm not in V532_ARM_SPECS:
         raise ValueError(f"Unsupported v5.3.2 arm: {arm!r}")
-    if rules_version != V532_RULES_VERSION:
+    if rules_version not in SUPPORTED_V532_RULES_VERSIONS:
         raise ValueError(f"Unsupported rules_version: {rules_version!r}")
 
     has_verify = V532_ARM_SPECS[arm]["mount_mode"] == "spec_and_verify"
@@ -198,6 +203,14 @@ def render_v532_stage2_prompt(
 
     add_reasons_str = ", ".join(f"`{r}`" for r in ALLOWED_ADD_REASON_TYPES)
     rem_reasons_str = ", ".join(f"`{r}`" for r in ALLOWED_REMOVE_COUNTEREVIDENCE_TYPES)
+    edit_locs_str = ", ".join(f"`{loc}`" for loc in ALLOWED_EDIT_LOCATIONS)
+    edit_location_bullet = (
+        f"- **Edit location tag (`edit_location`)**: Descriptive tag indicating where the test edit occurs; "
+        f"use one of {edit_locs_str} (metadata tag; substantive acceptance depends on `test_id`, `clause_id`, "
+        "`reason_type`, `source_ref`, `independence_from_p0`, and `evidence`).\n"
+        if rules_version == V532_RULES_V2
+        else ""
+    )
 
     prompt = (
         "# Stage-2 Selective Formal Test Update Verification Review (v5.3.2)\n\n"
@@ -216,6 +229,7 @@ def render_v532_stage2_prompt(
         "- Being selected for review does NOT imply `P0` is wrong or incomplete. Returning `\"add\": []` and "
         "`\"remove\": []` is preferred whenever `/workspace` evidence is insufficient or ambiguous.\n"
         f"- **Every `add`** must justify exactly one `reason_type`: {add_reasons_str}.\n"
+        f"{edit_location_bullet}"
         "- **Two-dimensional check on `remove`**: Separate `Impact(t, C)` (existing inputs/assertions affected) from "
         "`Extension(t, C)` (in-place extension ownership). Remove a `P0` method ONLY with concrete `/workspace` "
         f"counterevidence (`counterevidence_type`: {rem_reasons_str}) AND `\"extension_duty_excluded\": true`.\n"
@@ -264,28 +278,41 @@ def audit_v532_prompt_symmetry(
     *,
     task_markdown: str,
     canonical_p0: list[str],
+    rules_version: str = V532_RULES_VERSION,
 ) -> dict[str, Any]:
-    """Verify exact byte equality `A == C`, `B == D`, and zero forbidden host-only terms."""
+    """Verify exact byte equality `A == C`, `B == D`, enum coverage (v2), and zero forbidden host-only terms."""
     prompts = {
-        arm: render_v532_stage2_prompt(arm=arm, task_markdown=task_markdown, canonical_p0=canonical_p0)
+        arm: render_v532_stage2_prompt(
+            arm=arm,
+            task_markdown=task_markdown,
+            canonical_p0=canonical_p0,
+            rules_version=rules_version,
+        )
         for arm in V532_STAGE2_ARMS
     }
     shas = {arm: _sha256_text(txt) for arm, txt in prompts.items()}
     leaked: list[str] = []
+    missing_edit_locations: list[str] = []
     for arm, txt in prompts.items():
         low = txt.lower()
         for term in _FORBIDDEN_HOST_TERMS:
             if term.lower() in low:
                 leaked.append(f"{arm}:{term}")
+        if rules_version == V532_RULES_V2:
+            for loc in ALLOWED_EDIT_LOCATIONS:
+                if f"`{loc}`" not in txt:
+                    missing_edit_locations.append(f"{arm}:{loc}")
     ac_equal = shas["A"] == shas["C"]
     bd_equal = shas["B"] == shas["D"]
-    ok = ac_equal and bd_equal and not leaked
+    ok = ac_equal and bd_equal and not leaked and not missing_edit_locations
     return {
         "ok": ok,
+        "rules_version": rules_version,
         "prompt_sha256_by_arm": shas,
         "a_eq_c": ac_equal,
         "b_eq_d": bd_equal,
         "forbidden_terms_found": leaked,
+        "missing_edit_locations": missing_edit_locations,
     }
 
 
@@ -361,8 +388,18 @@ def parse_and_apply_v532_structured_delta(
     repo_root: Path,
     canonical_p0: list[str],
     raw_text: str,
+    gate_policy: str = "G1",
 ) -> dict[str, Any]:
-    """Parse, validate, and apply v5.3.2 structured Stage-2 delta, logging gated & unfiltered outputs."""
+    """Parse, validate, and apply v5.3.2 structured Stage-2 delta, logging gated & unfiltered outputs.
+
+    `gate_policy`:
+    - `"G0"`: exact original Phase 3.5 gate (`invalid_edit_location` hard-blocks before `source_ref`/`independence_from_p0`).
+    - `"G1"` (default): decouple descriptive `edit_location` tags from candidate validity while enforcing all substantive checks.
+    - `"G2"`: unfiltered canonical `test_id`-resolved predictions (`p1 == p1_unfiltered_ids`), still recording G1 diagnostics.
+    """
+    if gate_policy not in ALLOWED_GATE_POLICIES:
+        raise ValueError(f"Unsupported gate_policy: {gate_policy!r}; expected one of {ALLOWED_GATE_POLICIES}")
+
     p0_clean = sorted(set(str(x) for x in canonical_p0))
     p0_set = set(p0_clean)
     p0_len = len(p0_clean)
@@ -371,6 +408,7 @@ def parse_and_apply_v532_structured_delta(
     if parsed_obj is None:
         return {
             "ok": False,
+            "gate_policy": gate_policy,
             "parse_error": parse_err,
             "p0_count": p0_len,
             "p1": list(p0_clean),
@@ -383,6 +421,7 @@ def parse_and_apply_v532_structured_delta(
             "unfiltered_remove": [],
             "quarantined_add": [],
             "quarantined_remove": [],
+            "non_canonical_edit_locations": [],
             "notes": "",
         }
 
@@ -394,6 +433,7 @@ def parse_and_apply_v532_structured_delta(
     valid_add_ids: list[str] = []
     valid_add_records: list[dict[str, Any]] = []
     quarantined_add: list[dict[str, Any]] = []
+    non_canonical_edit_locs: list[dict[str, str]] = []
 
     for entry in raw_adds:
         if not isinstance(entry, dict):
@@ -419,6 +459,8 @@ def parse_and_apply_v532_structured_delta(
         source_ref = str(entry.get("source_ref") or "").strip()
         ver_status = str(entry.get("verification_status") or "").strip()
         edit_loc = str(entry.get("edit_location") or "").strip()
+        in_enum = bool(edit_loc) and (edit_loc in _ALLOWED_EDIT_LOCATIONS)
+        canonical_edit_loc = edit_loc if in_enum else None
         evidence = str(entry.get("evidence") or "").strip()
 
         q_reason: str | None = None
@@ -429,7 +471,7 @@ def parse_and_apply_v532_structured_delta(
             q_reason = f"invalid_reason_type:{reason_type}"
         elif len(evidence) < 8:
             q_reason = "empty_or_trivial_evidence"
-        elif edit_loc and edit_loc not in _ALLOWED_EDIT_LOCATIONS:
+        elif gate_policy == "G0" and edit_loc and not in_enum:
             q_reason = f"invalid_edit_location:{edit_loc}"
         else:
             ref_ok, ref_err, ref_meta = validate_physical_source_ref(repo_root, source_ref)
@@ -444,6 +486,9 @@ def parse_and_apply_v532_structured_delta(
             quarantined_add.append({"test_id": cid, "raw_test_id": raw_tid, "reason": q_reason})
             continue
 
+        if edit_loc and not in_enum:
+            non_canonical_edit_locs.append({"test_id": cid, "edit_location": edit_loc})
+
         if cid not in valid_add_ids:
             valid_add_ids.append(cid)
             rec = {
@@ -454,6 +499,8 @@ def parse_and_apply_v532_structured_delta(
                 "source_ref_meta": ref_meta,
                 "verification_status": ver_status,
                 "edit_location": edit_loc or None,
+                "edit_location_canonical": canonical_edit_loc,
+                "edit_location_in_enum": in_enum,
                 "evidence": evidence[:500],
             }
             if p0_len == 1:
@@ -526,19 +573,29 @@ def parse_and_apply_v532_structured_delta(
 
     p1_gated = sorted((p0_set - set(valid_rem_ids)) | set(valid_add_ids))
     p1_unfiltered = sorted((p0_set - set(unfiltered_rem_ids)) | set(unfiltered_add_ids))
+    if gate_policy == "G2":
+        eff_p1 = list(p1_unfiltered)
+        eff_valid_add = sorted(set(unfiltered_add_ids) - p0_set)
+        eff_valid_rem = sorted(set(unfiltered_rem_ids) & p0_set)
+    else:
+        eff_p1 = p1_gated
+        eff_valid_add = sorted(valid_add_ids)
+        eff_valid_rem = sorted(valid_rem_ids)
     return {
         "ok": True,
+        "gate_policy": gate_policy,
         "parse_error": None,
         "p0_count": p0_len,
-        "p1": p1_gated,
+        "p1": eff_p1,
         "p1_unfiltered_ids": p1_unfiltered,
-        "valid_add": sorted(valid_add_ids),
-        "valid_remove": sorted(valid_rem_ids),
+        "valid_add": eff_valid_add,
+        "valid_remove": eff_valid_rem,
         "valid_add_records": valid_add_records,
         "valid_remove_records": valid_rem_records,
         "unfiltered_add": sorted(unfiltered_add_ids),
         "unfiltered_remove": sorted(unfiltered_rem_ids),
         "quarantined_add": quarantined_add,
         "quarantined_remove": quarantined_rem,
+        "non_canonical_edit_locations": non_canonical_edit_locs,
         "notes": notes,
     }

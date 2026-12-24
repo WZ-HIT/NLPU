@@ -1,6 +1,7 @@
 """Unit tests for v5.3.2 `public_v532`, `public_v532_verify`, and `v532_selective_contract`."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -17,6 +18,9 @@ from public_v532.unknown_taxonomy import ALLOWED_UNKNOWN_TYPES  # type: ignore
 from public_v532_verify import run_machine_verification_for_profile  # type: ignore
 
 from experiment.openspec_routed.v532_selective_contract import (
+    ALLOWED_EDIT_LOCATIONS,
+    V532_RULES_V1,
+    V532_RULES_V2,
     audit_v532_prompt_symmetry,
     parse_and_apply_v532_structured_delta,
     render_v532_stage2_prompt,
@@ -485,6 +489,142 @@ class TestV532SelectiveContract(unittest.TestCase):
             )
             self.assertEqual(res2["valid_add"], ["tests/test_sample.py::test_extra"])
             self.assertEqual(res2["valid_remove"], [], "out-of-range source_ref line must quarantine remove")
+
+    def test_shared_edit_locations_prompt_and_v1_compat(self) -> None:
+        audit_v2 = audit_v532_prompt_symmetry(
+            task_markdown="Fix foo",
+            canonical_p0=["tests/t.py::test_one"],
+            rules_version=V532_RULES_V2,
+        )
+        self.assertTrue(audit_v2["ok"])
+        self.assertTrue(audit_v2["a_eq_c"])
+        self.assertTrue(audit_v2["b_eq_d"])
+        self.assertEqual(audit_v2["missing_edit_locations"], [])
+        self.assertEqual(audit_v2["forbidden_terms_found"], [])
+
+        for arm in ("A", "B", "C", "D"):
+            p_v2 = render_v532_stage2_prompt(
+                arm=arm,
+                task_markdown="Fix foo",
+                canonical_p0=[],
+                rules_version=V532_RULES_V2,
+            )
+            for loc in ALLOWED_EDIT_LOCATIONS:
+                self.assertIn(f"`{loc}`", p_v2)
+
+        p_v1 = render_v532_stage2_prompt(
+            arm="A",
+            task_markdown="Fix foo",
+            canonical_p0=[],
+            rules_version=V532_RULES_V1,
+        )
+        self.assertNotIn("Edit location tag (`edit_location`)", p_v1)
+
+    def test_gate_policies_g0_g1_g2_decouple_edit_location_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(
+                root,
+                "tests/test_sample.py",
+                "def test_p0():\n"
+                "    assert True\n"
+                "def test_valid_non_enum():\n"
+                "    assert 1 == 1\n"
+                "def test_bad_ref():\n"
+                "    assert 2 == 2\n"
+                "def test_no_indep():\n"
+                "    assert 3 == 3\n",
+            )
+            raw = json.dumps({
+                "add": [
+                    {
+                        "test_id": "tests/test_sample.py::test_valid_non_enum",
+                        "clause_id": "C1",
+                        "reason_type": "direct_behavior_or_contract_conflict",
+                        "source_ref": "tests/test_sample.py:L3-L4",
+                        "verification_status": "MANUAL_SPEC_ANALYSIS",
+                        "edit_location": "baseline_artifact",
+                        "independence_from_p0": {
+                            "distinct_behavior_scenario": "Covers independent image alpha compositing case.",
+                            "why_p0_cannot_cover": "test_p0 only tests basic default path.",
+                            "concrete_edit_required": "Regenerate baseline assertion on lines 3-4.",
+                        },
+                        "evidence": "Asserts old baseline artifact output.",
+                    },
+                    {
+                        "test_id": "tests/test_sample.py::test_bad_ref",
+                        "clause_id": "C1",
+                        "reason_type": "direct_behavior_or_contract_conflict",
+                        "source_ref": "tests/test_sample.py:L1-L2,L5-L6",
+                        "verification_status": "MANUAL_SPEC_ANALYSIS",
+                        "edit_location": "custom_multi_span",
+                        "independence_from_p0": {
+                            "distinct_behavior_scenario": "Covers independent multi-line behavior path.",
+                            "why_p0_cannot_cover": "test_p0 does not call this helper branch.",
+                            "concrete_edit_required": "Update assertion on lines 5-6.",
+                        },
+                        "evidence": "Multi-range source_ref must remain blocked in G1.",
+                    },
+                    {
+                        "test_id": "tests/test_sample.py::test_no_indep",
+                        "clause_id": "C1",
+                        "reason_type": "direct_behavior_or_contract_conflict",
+                        "source_ref": "tests/test_sample.py:L7-L8",
+                        "verification_status": "MANUAL_SPEC_ANALYSIS",
+                        "edit_location": "custom_missing_indep",
+                        "evidence": "Missing independence_from_p0 must remain blocked in G1.",
+                    },
+                ],
+                "remove": [],
+            })
+
+            g0 = parse_and_apply_v532_structured_delta(
+                repo_root=root,
+                canonical_p0=["tests/test_sample.py::test_p0"],
+                raw_text=raw,
+                gate_policy="G0",
+            )
+            self.assertEqual(g0["valid_add"], [])
+            self.assertEqual(len(g0["quarantined_add"]), 3)
+            self.assertTrue(all(q["reason"].startswith("invalid_edit_location:") for q in g0["quarantined_add"]))
+
+            g1 = parse_and_apply_v532_structured_delta(
+                repo_root=root,
+                canonical_p0=["tests/test_sample.py::test_p0"],
+                raw_text=raw,
+                gate_policy="G1",
+            )
+            self.assertEqual(g1["valid_add"], ["tests/test_sample.py::test_valid_non_enum"])
+            self.assertEqual(len(g1["non_canonical_edit_locations"]), 1)
+            self.assertEqual(g1["non_canonical_edit_locations"][0]["edit_location"], "baseline_artifact")
+            rec = g1["valid_add_records"][0]
+            self.assertEqual(rec["edit_location"], "baseline_artifact")
+            self.assertIsNone(rec["edit_location_canonical"])
+            self.assertFalse(rec["edit_location_in_enum"])
+            q1_reasons = {q["test_id"]: q["reason"] for q in g1["quarantined_add"]}
+            self.assertEqual(q1_reasons["tests/test_sample.py::test_bad_ref"], "invalid_source_ref_format")
+            self.assertEqual(
+                q1_reasons["tests/test_sample.py::test_no_indep"],
+                "missing_independence_from_p0_for_single_p0",
+            )
+
+            g2 = parse_and_apply_v532_structured_delta(
+                repo_root=root,
+                canonical_p0=["tests/test_sample.py::test_p0"],
+                raw_text=raw,
+                gate_policy="G2",
+            )
+            self.assertEqual(g2["p1"], g2["p1_unfiltered_ids"])
+            self.assertEqual(g0["p1_unfiltered_ids"], g1["p1_unfiltered_ids"])
+            self.assertEqual(g1["p1_unfiltered_ids"], g2["p1_unfiltered_ids"])
+            self.assertEqual(
+                sorted(g2["valid_add"]),
+                [
+                    "tests/test_sample.py::test_bad_ref",
+                    "tests/test_sample.py::test_no_indep",
+                    "tests/test_sample.py::test_valid_non_enum",
+                ],
+            )
 
 
 if __name__ == "__main__":
