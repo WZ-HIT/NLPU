@@ -993,6 +993,7 @@ def _main() -> int:
     parser.add_argument("--slot-base", type=int, default=10)
     parser.add_argument("--expected-plan-sha256", default=None)
     parser.add_argument("--expected-pilot-ids-sha256", default=None)
+    parser.add_argument("--public-features", type=Path, default=DEFAULT_PUBLIC_FEATURES)
     parser.add_argument("--authorize-live-models", action="store_true")
     args = parser.parse_args()
 
@@ -1015,6 +1016,7 @@ def _main() -> int:
         authorize_live=args.authorize_live_models,
         expected_plan_sha256=args.expected_plan_sha256,
         expected_pilot_ids_sha256=args.expected_pilot_ids_sha256,
+        public_features_jsonl=args.public_features,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

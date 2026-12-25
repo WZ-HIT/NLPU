@@ -97,7 +97,12 @@ _VALID_SOURCE_REF_RE = re.compile(r"(?:\.py\b|(?::|#|\bline\s*|\bL)\d+)", re.IGN
 _INVALID_JSON_BACKSLASH_RE = re.compile(r'\\(?!(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))')
 
 
-def _v52_prompt_prefix_and_suffix(*, task_markdown: str, canonical_p0: list[str]) -> tuple[str, str]:
+def _v52_prompt_prefix_and_suffix(
+    *,
+    task_markdown: str,
+    canonical_p0: list[str],
+    include_prep_fixture_scope_hint: bool = False,
+) -> tuple[str, str]:
     p0_block = "\n".join(f"- `{cid}`" for cid in canonical_p0) if canonical_p0 else "- *(empty list `[]`)*"
     prefix = (
         "# Stage-2 Test Update Verification Review\n\n"
@@ -107,6 +112,13 @@ def _v52_prompt_prefix_and_suffix(*, task_markdown: str, canonical_p0: list[str]
         f"{task_markdown.strip()}\n\n"
         "## Initial Sealed Draft (`P0`)\n\n"
         f"{p0_block}\n"
+    )
+    prep_hint = (
+        "When a candidate relation has category `05_PREP_FIXTURE_SCOPE` (`fixture_definition`, `class_setup`, or "
+        "`mock_target`), inspect its cited `refs` path and line span directly if method-local lines are insufficient "
+        "to confirm input origin or mock isolation. "
+        if include_prep_fixture_scope_hint
+        else ""
     )
     suffix = (
         "\n## Review Protocol, Symmetric Null-Hypothesis Guard & Structured Output Contract\n\n"
@@ -130,7 +142,7 @@ def _v52_prompt_prefix_and_suffix(*, task_markdown: str, canonical_p0: list[str]
         "counterevidence proves it does NOT need editing (`input_or_default_not_triggered`, `scope_or_target_mismatch`, "
         "`covered_by_shared_fixture_or_import`, or `already_handles_behavior`).\n"
         "6. **Focused Verification & Strict Output Format**: Use targeted searches and bounded line reads around `P0` "
-        "and the listed candidate locations so you leave ample budget for your final response. Keep `evidence` and "
+        f"and the listed candidate locations so you leave ample budget for your final response. {prep_hint}Keep `evidence` and "
         "`counterevidence` concise plain text (avoid raw unescaped backslashes). Output ONLY a single JSON object as "
         "your final message with this exact schema:\n"
         "```json\n"
@@ -165,6 +177,7 @@ def render_v52_selective_prompt_with_offsets(
     canonical_p0: list[str],
     evidence_block: str,
     section_offsets: dict[str, tuple[int, int]] | None = None,
+    include_prep_fixture_scope_hint: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Render single-arm `v5.2` Stage-2 prompt mounting frozen `Q0` `evidence_block` with exact UTF-8 byte offsets."""
     if routed_evidence_arm not in ALLOWED_ROUTED_EVIDENCE_ARMS:
@@ -174,7 +187,11 @@ def render_v52_selective_prompt_with_offsets(
     if not evidence_block or not evidence_block.strip():
         raise ValueError(f"Empty evidence_block for routed_evidence_arm={routed_evidence_arm!r}")
 
-    prefix, suffix = _v52_prompt_prefix_and_suffix(task_markdown=task_markdown, canonical_p0=canonical_p0)
+    prefix, suffix = _v52_prompt_prefix_and_suffix(
+        task_markdown=task_markdown,
+        canonical_p0=canonical_p0,
+        include_prep_fixture_scope_hint=include_prep_fixture_scope_hint,
+    )
     prefix_end = len(prefix.encode("utf-8"))
     sec = section_offsets or {}
 
@@ -797,6 +814,7 @@ def prepare_v52_single_arm_materials(
     k: int = 8,
     gate_policy_name: str = "OptionA_G_C2_Plus_T12a_LORO",
     router_policy_name: str = "R3_DualLayer_v52",
+    include_prep_fixture_scope_hint: bool = False,
 ) -> dict[str, Any]:
     """Prepare single-arm `v5.2` (`T13a + T13b` on frozen `Q0` evidence) prompts & plan (`0` live model calls)."""
     spec = resolve_model_profile(model_profile)
@@ -898,6 +916,7 @@ def prepare_v52_single_arm_materials(
             canonical_p0=p0,
             evidence_block=atxts[routed_arm],
             section_offsets=sec_offs,
+            include_prep_fixture_scope_hint=include_prep_fixture_scope_hint,
         )
         p_file = output_dir / f"arm_{V52_SINGLE_ARM}" / "tasks" / tid / "prompt.txt"
         p_file.parent.mkdir(parents=True, exist_ok=True)
