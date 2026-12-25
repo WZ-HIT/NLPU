@@ -270,7 +270,10 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       border-radius: 999px;
       font-size: 12px;
       font-weight: 500;
-      white-space: nowrap;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.4;
       border: 1px solid transparent;
     }
     .chip-validated, .chip-completed, .chip-answered, .chip-supports { background: var(--g-green-soft); color: var(--g-green); }
@@ -354,10 +357,10 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       box-shadow: var(--shadow-sm);
     }
 
-    /* Main Split Workspace (Flex-1 fills exact remaining viewport height) */
+    /* Main Split Workspace (Flex-1 fills exact remaining viewport height; minmax(0,1fr) prevents right-edge overflow) */
     .workspace {
       display: grid;
-      grid-template-columns: minmax(380px, 44%) 1fr;
+      grid-template-columns: minmax(360px, 44%) minmax(0, 1fr);
       flex: 1 1 auto;
       min-height: 0;
       overflow: hidden;
@@ -414,7 +417,9 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
 
     /* Detail Pane */
     .detail-pane {
+      min-width: 0;
       overflow-y: auto;
+      overflow-x: hidden;
       padding: 20px 26px 64px;
       background: var(--bg-canvas);
     }
@@ -649,6 +654,52 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       border-color: var(--g-blue);
       color: var(--g-blue);
       background: var(--bg-hover);
+    }
+
+    .rq-bindings-section {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+    }
+    .rq-bindings-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      margin-bottom: 7px;
+    }
+    .rq-bindings-list {
+      display: grid;
+      gap: 7px;
+    }
+    .rq-binding-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-canvas);
+      min-width: 0;
+    }
+    .rq-binding-badge {
+      flex-shrink: 0;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .rq-binding-content {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 13.2px;
+      line-height: 1.58;
+      color: var(--ink-primary);
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .rq-binding-question {
+      display: block;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      margin-bottom: 3px;
     }
 
     /* Full-page Views (RQ Matrix, Comparison, Glossary) */
@@ -1548,12 +1599,23 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
                 ` : ""}
 
                 ${(exp.rq_bindings || []).length ? `
-                  <div class="relations-bar">
-                    <span style="font-size:12px;font-weight:600;color:var(--ink-secondary)">回答 RQ：</span>
-                    ${exp.rq_bindings.map(b => {
-                      const rq = rqMap.get(b.rq_id);
-                      return `<span class="chip chip-${esc(b.stance)}" title="${esc(b.evidence)}">${esc(rq ? rq.code : b.rq_id)} (${esc(RQ_STANCE_LABELS[b.stance] || b.stance)}): ${esc((b.evidence || "").slice(0, 48))}${(b.evidence || "").length > 48 ? "…" : ""}</span>`;
-                    }).join("")}
+                  <div class="rq-bindings-section">
+                    <div class="rq-bindings-title">回答 RQ（共 ${exp.rq_bindings.length} 项，点击标签可跳转对应研究问题节点）：</div>
+                    <div class="rq-bindings-list">
+                      ${exp.rq_bindings.map(b => {
+                        const rq = rqMap.get(b.rq_id);
+                        const jumpAttr = rq?.node_id ? `data-jump-node="${esc(rq.node_id)}"` : "";
+                        return `<div class="rq-binding-card">
+                          <button type="button" class="chip chip-${esc(b.stance)} rq-binding-badge" ${jumpAttr} title="点击跳转到 ${esc(rq ? rq.code : b.rq_id)} 所在分目标">
+                            ${esc(rq ? rq.code : b.rq_id)} · ${esc(RQ_STANCE_LABELS[b.stance] || b.stance)}
+                          </button>
+                          <div class="rq-binding-content">
+                            ${rq?.question ? `<span class="rq-binding-question">问题：${esc(rq.question)}</span>` : ""}
+                            <span>${esc(b.evidence || "—")}</span>
+                          </div>
+                        </div>`;
+                      }).join("")}
+                    </div>
                   </div>
                 ` : ""}
 

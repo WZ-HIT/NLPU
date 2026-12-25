@@ -267,6 +267,8 @@ class ExpTrackerTest(unittest.TestCase):
             self.assertIn("window.__STANDALONE_DATA__", html_text)
             self.assertIn("CLI-Smoke-1", html_text)
             self.assertIn('class="sub-nav-bar"', html_text)
+            self.assertIn('class="rq-binding-card"', html_text)
+            self.assertNotIn(".slice(0, 48)", html_text)
             header_segment = html_text.split("</header>", 1)[0]
             self.assertNotIn('class="nav-tabs"', header_segment)
 
