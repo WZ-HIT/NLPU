@@ -388,7 +388,7 @@ def test_trailing_comma_repair_and_t12c_v2_w6_contract(tmp_path: Path) -> None:
     assert len(doc["structured_add"]) == 2
     assert len(doc["structured_remove"]) == 1
 
-    task_md = "# Update `run_job` when `strict` kwarg is passed in `mypkg/engine.py`\n"
+    task_md = "# Update `run_job` when `strict=True` is passed in `mypkg/engine.py`\n"
     p0 = ["tests/test_engine.py::test_run_job_p0_target"]
     displayed = [
         "tests/test_engine.py::test_run_job_strict_kwarg",
