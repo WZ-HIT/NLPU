@@ -56,3 +56,5 @@ Log/
 # Local paper templates/drafts and intermediate analysis artifacts
 /research-paper/
 /experiment-artifacts/
+/exp-tracker-data
+/exp-tracker-data/
