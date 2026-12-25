@@ -266,6 +266,12 @@ class ExpTrackerTest(unittest.TestCase):
             html_text = out_html.read_text(encoding="utf-8")
             self.assertIn("window.__STANDALONE_DATA__", html_text)
             self.assertIn("CLI-Smoke-1", html_text)
+            self.assertIn('class="sub-nav-bar"', html_text)
+            header_segment = html_text.split("</header>", 1)[0]
+            self.assertNotIn('class="nav-tabs"', header_segment)
+
+            proj_checked = TrackerStorage(db_dir).load_project("nlpu-localization")
+            self.assertTrue(all(len(n["rqs"]) >= 1 for n in proj_checked["nodes"]))
 
             storage = TrackerStorage(db_dir)
             server = ThreadingHTTPServer(("127.0.0.1", 0), create_http_handler(storage))

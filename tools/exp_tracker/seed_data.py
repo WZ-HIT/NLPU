@@ -67,7 +67,17 @@ def build_fallback_starter_project() -> dict[str, Any]:
                 "hypothesis": "固定任务输入边界、容器隔离规则与方法级计分口径。",
                 "headline_metric": "基准与隔离基建",
                 "summary": {"raw": "数据集与评测协议分目标。", "plain": "管理样本切分、沙箱隔离与计分标准。"},
-                "rqs": [],
+                "rqs": [
+                    {
+                        "id": "rq-g1-starter",
+                        "code": "G1-RQ1",
+                        "question": "如何确保评测样本切分与运行沙箱不发生隐藏标签或异版源码泄漏？",
+                        "criteria": "容器隔离自检与方法级身份封存校验全部通过。",
+                        "status": "answered",
+                        "conclusion": "统一采用只读工作区与封存哈希校验。",
+                        "decision_impact": "作为后续所有实验组的共同准入条件。",
+                    }
+                ],
                 "tags": ["基建"],
             },
             {
@@ -80,7 +90,17 @@ def build_fallback_starter_project() -> dict[str, Any]:
                 "hypothesis": "探索检索、规格路由与按需复查策略的有效边界。",
                 "headline_metric": "主线实验分支",
                 "summary": {"raw": "方法迭代与消融对照分目标。", "plain": "挂载主线方法迭代、对照消融与离线复盘实验。"},
-                "rqs": [],
+                "rqs": [
+                    {
+                        "id": "rq-g2-starter",
+                        "code": "G2-RQ1",
+                        "question": "按需选择性复查能否在不损伤正确初稿和负例的前提下提升整体准确率？",
+                        "criteria": "同时报告正例宏 F1、负例正确留空率与运行成本。",
+                        "status": "partial",
+                        "conclusion": "按分目标下属实验持续评估更新。",
+                        "decision_impact": "决定线上默认路由与门控阈值。",
+                    }
+                ],
                 "tags": ["主线探索"],
             },
         ],

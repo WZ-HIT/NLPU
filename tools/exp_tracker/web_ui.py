@@ -86,20 +86,25 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       background: var(--bg-canvas);
       -webkit-font-smoothing: antialiased;
     }
+    body {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
     button, input, select, textarea { font: inherit; color: inherit; }
 
-    /* Top App Bar (Google Cloud Console Style) */
+    /* Tier 1: Top Utility App Bar (Google Cloud Console Style — zero overlap at any width) */
     .app-bar {
-      height: 56px;
+      min-height: 52px;
       background: var(--bg-surface);
       border-bottom: 1px solid var(--border);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      padding: 0 16px;
-      gap: 12px;
-      position: sticky;
-      top: 0;
+      padding: 7px 18px;
+      gap: 8px 16px;
+      flex-shrink: 0;
       z-index: 30;
     }
     .brand-cluster {
@@ -107,6 +112,8 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       align-items: center;
       gap: 10px;
       min-width: 0;
+      flex: 1 1 340px;
+      overflow: hidden;
     }
     .g-logo {
       width: 28px;
@@ -126,9 +133,10 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
     .g-logo span:nth-child(4) { background: #34A853; border-radius: 2px; }
     .brand-title {
       font-weight: 600;
-      font-size: 16px;
+      font-size: 15.5px;
       letter-spacing: -0.01em;
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .project-select {
       height: 34px;
@@ -137,28 +145,60 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       border: 1px solid var(--border);
       background: var(--bg-subtle);
       font-weight: 500;
-      max-width: 290px;
+      min-width: 150px;
+      max-width: 340px;
+      flex: 0 1 320px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
       cursor: pointer;
+    }
+    .action-cluster {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+
+    /* Tier 2: Google Material Secondary Navigation Tab Strip + Text Mode Switch */
+    .sub-nav-bar {
+      min-height: 44px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      gap: 6px 16px;
+      flex-shrink: 0;
+      z-index: 25;
     }
     .nav-tabs {
       display: flex;
       align-items: center;
       gap: 4px;
-      height: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+      max-width: 100%;
     }
+    .nav-tabs::-webkit-scrollbar { display: none; }
     .nav-tab {
-      height: 56px;
+      height: 43px;
       padding: 0 14px;
       border: 0;
       background: transparent;
       color: var(--ink-secondary);
       font-weight: 500;
+      font-size: 13.5px;
       cursor: pointer;
       position: relative;
       display: inline-flex;
       align-items: center;
       gap: 6px;
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .nav-tab:hover { color: var(--ink-primary); background: var(--bg-hover); }
     .nav-tab.active { color: var(--g-blue); font-weight: 600; }
@@ -171,11 +211,6 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       height: 3px;
       border-radius: 3px 3px 0 0;
       background: var(--g-blue);
-    }
-    .action-cluster {
-      display: flex;
-      align-items: center;
-      gap: 8px;
     }
 
     /* Buttons & Chips */
@@ -247,25 +282,38 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
     .chip-offline_replay { background: var(--g-blue-soft); color: var(--g-blue); border-color: rgba(26,115,232,0.25); }
     .chip-oracle_upper_bound { background: var(--g-purple-soft); color: var(--g-purple); border-color: rgba(132,48,206,0.25); }
 
-    /* Filter Bar */
+    /* Tier 3: Filter & Search Bar */
     .filter-bar {
-      height: 46px;
+      min-height: 44px;
       background: var(--bg-surface);
       border-bottom: 1px solid var(--border);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      padding: 0 16px;
-      gap: 10px;
+      padding: 6px 18px;
+      gap: 8px 12px;
+      flex-shrink: 0;
     }
-    .filter-left, .filter-right {
+    .filter-left {
       display: flex;
       align-items: center;
       gap: 8px;
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+    .filter-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      padding: 4px 0;
     }
     .search-input {
-      width: 270px;
+      width: 260px;
+      max-width: 100%;
+      flex: 1 1 200px;
       height: 32px;
       padding: 0 10px;
       border-radius: 6px;
@@ -306,11 +354,12 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       box-shadow: var(--shadow-sm);
     }
 
-    /* Main Split Workspace */
+    /* Main Split Workspace (Flex-1 fills exact remaining viewport height) */
     .workspace {
       display: grid;
       grid-template-columns: minmax(380px, 44%) 1fr;
-      height: calc(100vh - 102px);
+      flex: 1 1 auto;
+      min-height: 0;
       overflow: hidden;
     }
     .tree-pane {
@@ -605,7 +654,8 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
     /* Full-page Views (RQ Matrix, Comparison, Glossary) */
     .full-view {
       display: none;
-      height: calc(100vh - 102px);
+      flex: 1 1 auto;
+      min-height: 0;
       overflow-y: auto;
       padding: 22px 28px 64px;
     }
@@ -732,9 +782,11 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
     .svg-node-group.dimmed { opacity: 0.28; }
 
     @media (max-width: 1100px) {
-      .workspace { grid-template-columns: 1fr; height: auto; overflow: visible; }
+      html, body { height: auto; overflow: auto; }
+      .workspace { grid-template-columns: 1fr; height: auto; overflow: visible; flex: none; }
       .tree-pane { height: 460px; border-right: 0; border-bottom: 1px solid var(--border); }
       .detail-pane { height: auto; }
+      .full-view { height: auto; overflow: visible; flex: none; }
       .metrics-strip { grid-template-columns: 1fr 1fr; }
     }
   </style>
@@ -748,13 +800,6 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       <button id="newProjectBtn" class="btn btn-sm write-only" title="新建一棵独立研究课题树">+ 新课题</button>
     </div>
 
-    <nav class="nav-tabs" aria-label="主视图切换">
-      <button class="nav-tab active" data-tab="tree">目标树与进展</button>
-      <button class="nav-tab" data-tab="rqs">RQ 全景矩阵 <span id="rqTotalBadge" class="badge-count blue">0</span></button>
-      <button class="nav-tab" data-tab="compare">实验对比台 <span id="compareCountBadge" class="badge-count blue">0</span></button>
-      <button class="nav-tab" data-tab="glossary">项目黑话词典</button>
-    </nav>
-
     <div class="action-cluster">
       <button id="scanBtn" class="btn btn-tonal write-only" title="扫描各 Git worktree、/data2 实验账本、分析目录与活跃进程">
         一键扫描最新进展 <span id="inboxBadge" class="badge-count" style="display:none">0</span>
@@ -765,6 +810,24 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       <button id="themeBtn" class="btn btn-sm" title="切换明暗主题">暗色</button>
     </div>
   </header>
+
+  <div class="sub-nav-bar">
+    <nav class="nav-tabs" aria-label="主视图切换">
+      <button class="nav-tab active" data-tab="tree">目标树与进展</button>
+      <button class="nav-tab" data-tab="rqs">RQ 全景矩阵 <span id="rqTotalBadge" class="badge-count blue">0</span></button>
+      <button class="nav-tab" data-tab="compare">实验对比台 <span id="compareCountBadge" class="badge-count blue">0</span></button>
+      <button class="nav-tab" data-tab="glossary">项目黑话词典</button>
+    </nav>
+
+    <div class="filter-right">
+      <span style="font-size:12px;color:var(--ink-secondary)">正文显示：</span>
+      <div class="segmented" id="textModeSeg">
+        <button data-mode="plain" class="active">大白话版</button>
+        <button data-mode="raw">Agent 原文</button>
+        <button data-mode="both">双栏对照</button>
+      </div>
+    </div>
+  </div>
 
   <div class="filter-bar">
     <div class="filter-left">
@@ -785,15 +848,7 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       </select>
       <button id="resetFilterBtn" class="btn btn-sm">重置</button>
     </div>
-
-    <div class="filter-right">
-      <span style="font-size:12px;color:var(--ink-secondary)">正文显示：</span>
-      <div class="segmented" id="textModeSeg">
-        <button data-mode="plain" class="active">大白话版</button>
-        <button data-mode="raw">Agent 原文</button>
-        <button data-mode="both">双栏对照</button>
-      </div>
-    </div>
+    <div id="filterSummaryHint" style="font-size:12px;color:var(--ink-tertiary);white-space:nowrap"></div>
   </div>
 
   <!-- View 1: Split Tree + Detail Workspace -->
@@ -1328,13 +1383,23 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
         </div>
       ` : "";
 
+      // Collect descendant sub-goal RQs so parent branch nodes also show child RQ rollups
+      const descendantRqs = [];
+      const childQueue = [...childGoals];
+      while (childQueue.length) {
+        const cn = childQueue.shift();
+        for (const crq of (cn.rqs || [])) descendantRqs.push({ ...crq, owner_code: cn.code, owner_title: cn.title, owner_id: cn.id });
+        const grand = state.project.nodes.filter(x => x.parent_id === cn.id).sort((a, b) => a.order - b.order);
+        childQueue.push(...grand);
+      }
+
       const rqsHtml = `
         <div class="section-heading">
           <h2>本节点研究问题 RQ (${(node.rqs || []).length})</h2>
           ${!STANDALONE ? `<button class="btn btn-sm" id="addRqBtn">+ 新增 RQ</button>` : ""}
         </div>
         ${(node.rqs || []).length === 0
-          ? `<div class="surface-card" style="padding:12px 16px;color:var(--ink-secondary);font-size:13px">本节点暂未单独定义子级 RQ（可在总目标或“RQ 全景矩阵”查看全局研究问题，或点击右上角新增阶段 RQ）。</div>`
+          ? `<div class="surface-card" style="padding:12px 16px;color:var(--ink-secondary);font-size:13px">本节点暂未单独定义子级 RQ（可点击右上角新增阶段 RQ）。</div>`
           : (node.rqs || []).map(rq => {
               const boundExps = state.project.experiments.filter(e => (e.rq_bindings || []).some(b => b.rq_id === rq.id));
               return `<div class="rq-item">
@@ -1355,6 +1420,27 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
                 ).join("")}</div>` : ""}
               </div>`;
             }).join("")}
+        ${descendantRqs.length ? `
+          <details class="surface-card" style="padding:12px 16px;margin-top:8px">
+            <summary style="cursor:pointer;font-weight:600;font-size:13.5px;color:var(--ink-secondary)">
+              查看下属子分目标细化 RQ 汇总（共 ${descendantRqs.length} 项）
+            </summary>
+            <div style="display:grid;gap:8px;margin-top:10px">
+              ${descendantRqs.map(drq => `
+                <div style="padding:9px 12px;border:1px solid var(--border);border-radius:7px;background:var(--bg-canvas)">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                    <div>
+                      <span class="chip chip-${esc(drq.status)}">${esc(drq.code)} · ${esc(RQ_STATUS_LABELS[drq.status] || drq.status)}</span>
+                      <strong style="margin-left:6px;font-size:13.2px">${esc(drq.question)}</strong>
+                    </div>
+                    <button class="btn btn-sm" data-jump-node="${esc(drq.owner_id)}">${esc(drq.owner_code)} →</button>
+                  </div>
+                  <div style="font-size:12.5px;color:var(--ink-secondary);margin-top:5px"><strong>结论：</strong>${esc(drq.conclusion || "—")}</div>
+                </div>
+              `).join("")}
+            </div>
+          </details>
+        ` : ""}
       `;
 
       const expsHtml = `
@@ -2432,6 +2518,10 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
     function renderAll() {
       if (!state.project) return;
       document.getElementById("compareCountBadge").textContent = String(state.compareExpIds.length);
+      const hintEl = document.getElementById("filterSummaryHint");
+      if (hintEl) {
+        hintEl.textContent = `${state.project.nodes.length} 个目标节点 · ${allRQs().length} 项 RQ · ${state.project.experiments.length} 项实验`;
+      }
       const pendingCnt = (state.inbox.items || []).filter(i => i.status === "pending").length;
       const ib = document.getElementById("inboxBadge");
       if (ib) {
