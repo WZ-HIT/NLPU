@@ -326,3 +326,106 @@ def test_prep_fixture_scope_switch_preserves_s_and_projects_conftest_setup_and_m
     assert kinds_by_sym[("fixture_definition", "alert_client")]["scope"] == "module"
     assert ("class_setup", "setUp") in kinds_by_sym
     assert ("mock_target", "mypkg.service.transport") in kinds_by_sym
+
+
+def test_trailing_comma_repair_and_t12c_v2_w6_contract(tmp_path: Path) -> None:
+    from experiment.openspec_routed.v52_structured_contract import (
+        apply_v52_structured_delta,
+        parse_v52_structured_delta,
+    )
+
+    pkg = tmp_path / "mypkg"
+    tests_dir = tmp_path / "tests"
+    pkg.mkdir()
+    tests_dir.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "engine.py").write_text(
+        "def run_job(mode: str = 'fast', strict: bool = False) -> str:\n"
+        "    return mode\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_engine.py").write_text(
+        "from mypkg.engine import run_job\n\n"
+        "def test_run_job_p0_target():\n"
+        "    assert run_job(mode='fast') == 'fast'\n\n"
+        "def test_run_job_strict_kwarg():\n"
+        "    assert run_job(mode='fast', strict=True) == 'fast'\n\n"
+        "def test_run_job_env_only():\n"
+        "    assert run_job() == 'fast'\n",
+        encoding="utf-8",
+    )
+
+    raw_with_trailing_commas = """```json
+{
+  "add": [
+    {
+      "test_id": "tests/test_engine.py::test_run_job_strict_kwarg",
+      "reason_type": "direct_behavior_or_contract_conflict",
+      "source_ref": "tests/test_engine.py:L7-L8",
+      "evidence": "Binds strict=True, which changes contract, }",
+    },
+    {
+      "test_id": "tests/test_engine.py::test_run_job_env_only",
+      "reason_type": "test_or_env_maintenance",
+      "source_ref": "tests/test_engine.py:L10-L11",
+      "evidence": "Speculative maintenance touch.",
+    },
+  ],
+  "remove": [
+    {
+      "test_id": "tests/test_engine.py::test_run_job_p0_target",
+      "counterevidence_type": "scope_or_target_mismatch",
+      "source_ref": "tests/test_engine.py:L4-L5",
+      "counterevidence": "Claims target mismatch despite calling run_job.",
+    },
+  ],
+  "notes": "done",
+}
+```"""
+    doc, err = parse_v52_structured_delta(raw_with_trailing_commas)
+    assert err is None and doc is not None
+    assert doc["json_trailing_comma_repaired"] is True
+    assert len(doc["structured_add"]) == 2
+    assert len(doc["structured_remove"]) == 1
+
+    task_md = "# Update `run_job` when `strict` kwarg is passed in `mypkg/engine.py`\n"
+    p0 = ["tests/test_engine.py::test_run_job_p0_target"]
+    displayed = [
+        "tests/test_engine.py::test_run_job_strict_kwarg",
+        "tests/test_engine.py::test_run_job_env_only",
+        "tests/test_engine.py::test_run_job_p0_target",
+    ]
+    res_v2 = apply_v52_structured_delta(
+        repo_root=tmp_path,
+        canonical_p0=p0,
+        delta=doc,
+        task_markdown=task_md,
+        displayed_candidate_ids=displayed,
+        enable_t12c_verifier=True,
+        enable_t12c_v2_w6_contract=True,
+    )
+    # T12c-v2 keeps contract-coupled addition, blocks test_or_env_maintenance, and protects AST target-calling P0 item
+    assert res_v2["valid_add"] == ["tests/test_engine.py::test_run_job_strict_kwarg"]
+    assert res_v2["t12c_rejected_add"] == ["tests/test_engine.py::test_run_job_env_only"]
+    assert res_v2["valid_remove"] == []
+    assert res_v2["t12c_rejected_remove"] == ["tests/test_engine.py::test_run_job_p0_target"]
+    assert sorted(res_v2["p1"]) == [
+        "tests/test_engine.py::test_run_job_p0_target",
+        "tests/test_engine.py::test_run_job_strict_kwarg",
+    ]
+
+
+import tempfile
+import unittest
+
+
+class TestW6RankerAndBridgeUnittest(unittest.TestCase):
+    def test_all_w6_and_stage2_contracts(self) -> None:
+        test_w6_ranker_tiers_shield_and_width_invariants()
+        with tempfile.TemporaryDirectory() as td1:
+            test_out_of_d_render_projection_bridge_preserves_t6a_and_projects_relations(Path(td1))
+        with tempfile.TemporaryDirectory() as td2:
+            test_prep_fixture_scope_switch_preserves_s_and_projects_conftest_setup_and_mock(Path(td2))
+        with tempfile.TemporaryDirectory() as td3:
+            test_trailing_comma_repair_and_t12c_v2_w6_contract(Path(td3))
+

@@ -358,6 +358,36 @@ def _repair_invalid_json_backslashes_in_strings(raw_json: str) -> str:
     return "".join(out)
 
 
+def _repair_trailing_json_commas_outside_strings(raw_json: str) -> str:
+    """Deterministically strip trailing commas immediately before `]` or `}` outside JSON strings."""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    n = len(raw_json)
+    for i, ch in enumerate(raw_json):
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and raw_json[j] in " \t\r\n":
+                j += 1
+            if j < n and raw_json[j] in "]}":
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
 def parse_v52_structured_delta(
     raw_text: str,
     *,
@@ -378,6 +408,7 @@ def parse_v52_structured_delta(
     doc: Any = None
     last_exc: Exception | None = None
     repaired_backslash = False
+    repaired_trailing_comma = False
 
     for cand in _extract_json_candidates(txt):
         try:
@@ -385,22 +416,34 @@ def parse_v52_structured_delta(
             if isinstance(parsed, dict) and ("add" in parsed or "remove" in parsed):
                 doc = parsed
                 repaired_backslash = False
+                repaired_trailing_comma = False
                 break
             if doc is None:
                 doc = parsed
         except ValueError as exc:
             last_exc = exc
+            rep = cand
+            used_bs = False
+            used_tc = False
             if "escape" in str(exc).lower():
+                rep = _repair_invalid_json_backslashes_in_strings(rep)
+                used_bs = rep != cand
+            rep_tc = _repair_trailing_json_commas_outside_strings(rep)
+            if rep_tc != rep:
+                rep = rep_tc
+                used_tc = True
+            if used_bs or used_tc:
                 try:
-                    rep = _repair_invalid_json_backslashes_in_strings(cand)
                     parsed = json.loads(rep)
                     if isinstance(parsed, dict) and ("add" in parsed or "remove" in parsed):
                         doc = parsed
-                        repaired_backslash = True
+                        repaired_backslash = used_bs
+                        repaired_trailing_comma = used_tc
                         break
                     if doc is None:
                         doc = parsed
-                        repaired_backslash = True
+                        repaired_backslash = used_bs
+                        repaired_trailing_comma = used_tc
                 except ValueError as exc2:
                     last_exc = exc2
 
@@ -497,6 +540,7 @@ def parse_v52_structured_delta(
         "unsubstantiated_add": unsubstantiated_add,
         "unsubstantiated_remove": unsubstantiated_remove,
         "json_backslash_repaired": repaired_backslash,
+        "json_trailing_comma_repaired": repaired_trailing_comma,
         "notes": str(doc.get("notes") or "")[:600],
     }, None
 
@@ -525,6 +569,7 @@ def apply_v52_structured_delta(
     source_index_cache_dir: Path | None = None,
     enable_t12c_verifier: bool = True,
     batch_threshold: int = 3,
+    enable_t12c_v2_w6_contract: bool = False,
 ) -> dict[str, Any]:
     """Apply `v5.2` structured delta with AST/MRO canonicalization + `T12c` method-level static necessity guardrail.
 
@@ -546,6 +591,8 @@ def apply_v52_structured_delta(
             "unsubstantiated_add": [],
             "unsubstantiated_remove": [],
             "json_backslash_repaired": False,
+            "json_trailing_comma_repaired": False,
+            "t12c_rejected_remove": [],
             "fallback_to_p0": True,
         }
 
@@ -571,8 +618,15 @@ def apply_v52_structured_delta(
     p1_struct_only = sorted((p0_set | set(valid_add_struct)) - set(valid_remove))
 
     verified_add = list(valid_add_struct)
+    verified_remove = list(valid_remove)
+    t12c_rejected_remove: list[str] = []
     t12c_verdicts_out: list[dict[str, Any]] = []
-    if enable_t12c_verifier and len(valid_add_struct) >= batch_threshold:
+    eff_batch_threshold = 1 if enable_t12c_v2_w6_contract else batch_threshold
+    need_ast_features = enable_t12c_verifier and (
+        len(valid_add_struct) >= eff_batch_threshold
+        or (enable_t12c_v2_w6_contract and bool(valid_remove))
+    )
+    if need_ast_features:
         s_idx = source_index_payload
         d_feats_eff = d_features_by_id
         idx_obj = None
@@ -599,21 +653,77 @@ def apply_v52_structured_delta(
                 model_profile="v52",
             )
             d_feats_eff = {str(r["test_id"]): r for r in f_rows}
-        clues = extract_task_clues(task_markdown or "")
-        verified_add, v_list = verify_candidate_additions(
-            canonical_p0=list(canonical_p0),
-            valid_add=valid_add_struct,
-            task_clues=clues,
-            d_features_by_id=d_feats_eff or {},
-            displayed_candidate_ids=list(displayed_candidate_ids or []),
-            rendered_repo_facts=list(rendered_repo_facts or []),
-            source_index=s_idx or {},
-            batch_threshold=batch_threshold,
-        )
-        t12c_verdicts_out = [v.to_dict() for v in v_list]
+        if len(valid_add_struct) >= eff_batch_threshold:
+            clues = extract_task_clues(task_markdown or "")
+            verified_add, v_list = verify_candidate_additions(
+                canonical_p0=list(canonical_p0),
+                valid_add=valid_add_struct,
+                task_clues=clues,
+                d_features_by_id=d_feats_eff or {},
+                displayed_candidate_ids=list(displayed_candidate_ids or []),
+                rendered_repo_facts=list(rendered_repo_facts or []),
+                source_index=s_idx or {},
+                batch_threshold=eff_batch_threshold,
+                same_file_cluster_min=(2 if enable_t12c_v2_w6_contract else 3),
+            )
+            if enable_t12c_v2_w6_contract:
+                # Map canonical test_id -> normalized reason_type
+                rt_by_cid: dict[str, str] = {}
+                for sa in delta.get("structured_add") or []:
+                    raw_id = str(sa.get("test_id") or "")
+                    rt_val = str(sa.get("reason_type") or "")
+                    rt_by_cid[raw_id] = rt_val
+                    resolved_sa = id_res.resolve_test_identity_list(repo_root, [raw_id]).get("canonical_p0") or []
+                    for c_id in resolved_sa:
+                        rt_by_cid[str(c_id)] = rt_val
+                kept_v2: list[str] = []
+                for vd in v_list:
+                    rt_m = rt_by_cid.get(vd.test_id, "")
+                    ok_v2 = (
+                        vd.direct_target_binding
+                        and rt_m != "test_or_env_maintenance"
+                        and (
+                            len(p0_set) == 0
+                            or (vd.specific_contract_coupling and (vd.in_top8_displayed or vd.in_d_pool))
+                        )
+                        and not (vd.redundant_same_file_sibling and not vd.in_top8_displayed)
+                    )
+                    vd_dict = vd.to_dict()
+                    vd_dict["accepted_t12c_v2"] = ok_v2
+                    t12c_verdicts_out.append(vd_dict)
+                    if ok_v2:
+                        kept_v2.append(vd.test_id)
+                verified_add = kept_v2
+            else:
+                t12c_verdicts_out = [v.to_dict() for v in v_list]
+
+        if enable_t12c_v2_w6_contract and valid_remove:
+            disp_set = set(displayed_candidate_ids or [])
+            ct_by_cid: dict[str, str] = {}
+            for sr in delta.get("structured_remove") or []:
+                raw_id = str(sr.get("test_id") or "")
+                ct_val = str(sr.get("counterevidence_type") or "")
+                ct_by_cid[raw_id] = ct_val
+                resolved_sr = id_res.resolve_test_identity_list(repo_root, [raw_id]).get("canonical_p0") or []
+                for c_id in resolved_sr:
+                    ct_by_cid[str(c_id)] = ct_val
+            if len(valid_remove) == len(p0_set) and len(p0_set) >= 10:
+                verified_remove = list(valid_remove)
+            else:
+                kept_rem: list[str] = []
+                for cid in valid_remove:
+                    if cid not in disp_set:
+                        t12c_rejected_remove.append(cid)
+                        continue
+                    df_c = (d_feats_eff or {}).get(cid) or {}
+                    if ct_by_cid.get(cid) == "scope_or_target_mismatch" and bool(df_c.get("ep_symbol_call")):
+                        t12c_rejected_remove.append(cid)
+                        continue
+                    kept_rem.append(cid)
+                verified_remove = kept_rem
 
     t12c_rejected = sorted(set(valid_add_struct) - set(verified_add))
-    p1_final = sorted((p0_set | set(verified_add)) - set(valid_remove))
+    p1_final = sorted((p0_set | set(verified_add)) - set(verified_remove))
 
     return {
         "p1": p1_final,
@@ -621,8 +731,9 @@ def apply_v52_structured_delta(
         "valid_add": sorted(verified_add),
         "valid_add_structured_only": valid_add_struct,
         "t12c_rejected_add": t12c_rejected,
+        "t12c_rejected_remove": sorted(t12c_rejected_remove),
         "t12c_verdicts": t12c_verdicts_out,
-        "valid_remove": valid_remove,
+        "valid_remove": sorted(verified_remove),
         "dropped_invalid_add": dropped_invalid,
         "conflict_canceled": conflicts,
         "structured_add": list(delta.get("structured_add") or []),
@@ -630,6 +741,7 @@ def apply_v52_structured_delta(
         "unsubstantiated_add": list(delta.get("unsubstantiated_add") or []),
         "unsubstantiated_remove": list(delta.get("unsubstantiated_remove") or []),
         "json_backslash_repaired": bool(delta.get("json_backslash_repaired", False)),
+        "json_trailing_comma_repaired": bool(delta.get("json_trailing_comma_repaired", False)),
         "fallback_to_p0": False,
     }
 
