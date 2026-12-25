@@ -75,6 +75,7 @@ _VERDICT_RANK: dict[str, int] = {
     "WEAK_ASSERTION": 3,
     "IN_SCOPE_PRESERVED": 2,
     "DISJOINT_SCOPE": 1,
+    "IN_SCOPE_UNKNOWN": 0,
     "UNKNOWN": 0,
 }
 
@@ -134,10 +135,12 @@ def _extract_public_task_cues(task_md: str) -> dict[str, Any]:
     }
 
 
-def _classify_pair_verdict(pair_rec: dict[str, Any]) -> str:
+def _classify_pair_verdict(pair_rec: dict[str, Any], *, semantics_mode: str = "v54_strict") -> str:
     cs = str(pair_rec.get("conflict_status") or "")
     ws = str(pair_rec.get("weak_assertion_status") or "")
     ss = str(pair_rec.get("scope_status") or "")
+    imp = str(pair_rec.get("impact_state") or "")
+    cps = str(pair_rec.get("caller_preserved_status") or "")
     if cs == "PROVEN_CONFLICT":
         return "PROVEN_CONFLICT"
     if cs == "FINITE_SAMPLE_CONFLICT_WITNESS":
@@ -145,23 +148,49 @@ def _classify_pair_verdict(pair_rec: dict[str, Any]) -> str:
     if ws == "WEAK_ASSERTION":
         return "WEAK_ASSERTION"
     if ss == "DISJOINT_SCOPE":
-        return "DISJOINT_SCOPE"
+        if semantics_mode == "f11fe1d3_legacy":
+            return "DISJOINT_SCOPE"
+        wit = pair_rec.get("witness") or {}
+        has_resolved = int(wit.get("resolved_callsite_count", 1) or 0) > 0
+        if imp == "EXISTING_INPUTS_PRESERVED" and has_resolved:
+            return "DISJOINT_SCOPE"
+        return "UNKNOWN"
     if ss == "IN_SCOPE":
-        return "IN_SCOPE_PRESERVED"
+        if semantics_mode == "f11fe1d3_legacy":
+            return "IN_SCOPE_PRESERVED"
+        if (
+            imp == "EXISTING_INPUTS_PRESERVED"
+            and cs == "NO_DIRECT_CONFLICT"
+            and ws == "REJECTS_BAD"
+            and cps == "ASSERTION_ALREADY_HANDLES_NEW_BEHAVIOR"
+        ):
+            return "IN_SCOPE_PRESERVED"
+        return "IN_SCOPE_UNKNOWN"
     return "UNKNOWN"
 
 
-def aggregate_verdict_map_from_reports(vr_docs: list[dict[str, Any]]) -> dict[str, str]:
-    """Return strongest verdict tag per canonical `test_id` across non-truncated verification reports."""
+def aggregate_verdict_map_from_reports(
+    vr_docs: list[dict[str, Any]],
+    *,
+    semantics_mode: str = "v54_strict",
+    latest_report_only: bool | None = None,
+) -> dict[str, str]:
+    """Return verdict tag per canonical `test_id` from non-truncated verification reports.
+
+    Under `v54_strict` (default), binds strictly to the single latest valid verification report
+    (`latest_report_only=True`) and distinguishes `IN_SCOPE_UNKNOWN` from proved `IN_SCOPE_PRESERVED`.
+    """
+    use_latest = (semantics_mode != "f11fe1d3_legacy") if latest_report_only is None else latest_report_only
+    docs = (vr_docs[-1:] if (use_latest and vr_docs) else vr_docs)
     best: dict[str, str] = {}
-    for doc in vr_docs:
+    for doc in docs:
         for pr in (doc.get("pair_results") or []):
             if not isinstance(pr, dict):
                 continue
             tid = str(pr.get("test_id") or "").strip()
             if not tid:
                 continue
-            tag = _classify_pair_verdict(pr)
+            tag = _classify_pair_verdict(pr, semantics_mode=semantics_mode)
             if tid not in best or _VERDICT_RANK[tag] > _VERDICT_RANK[best[tid]]:
                 best[tid] = tag
     return best
@@ -288,6 +317,7 @@ def _compute_verdict_reliability_matrix(
             "WEAK_ASSERTION",
             "IN_SCOPE_PRESERVED",
             "DISJOINT_SCOPE",
+            "IN_SCOPE_UNKNOWN",
             "UNKNOWN",
         ):
             g_c = cnt[(tag, True)]
@@ -303,64 +333,146 @@ def _compute_verdict_reliability_matrix(
     }
 
 
+def decide_task_wake(
+    *,
+    policy_name: str,
+    canonical_p0: set[str],
+    inf_feat: dict[str, Any],
+    task_cues: dict[str, Any],
+    tau_empty: float,
+) -> dict[str, Any]:
+    """Stage-1->Stage-2 trigger decision interface: CANNOT observe Stage-2 predictions or verdicts."""
+    p0_len = len(canonical_p0)
+    if policy_name == "P0_Native":
+        return {"should_wake": False, "branch": "lock_native", "auth_score": None, "tau_empty": None}
+    if policy_name == "Always":
+        return {"should_wake": True, "branch": "wake_all", "auth_score": None, "tau_empty": None}
+    if policy_name == "Gate_EmptyP0_Raw":
+        return {
+            "should_wake": (p0_len == 0),
+            "branch": "empty_p0" if p0_len == 0 else "lock_nonempty_p0",
+            "auth_score": None,
+            "tau_empty": None,
+        }
+    auth = round(empty_draft_authenticity_score(inf_feat), 6)
+    if policy_name in {"Q1_AuthEmpty_TriggerOnly", "Q2_AuthEmpty_Plus_VerdictFilter"}:
+        woke = (p0_len == 0 and auth >= tau_empty)
+        return {
+            "should_wake": woke,
+            "branch": "auth_empty_wake" if woke else ("auth_empty_blocked" if p0_len == 0 else "lock_nonempty_p0"),
+            "auth_score": auth if p0_len == 0 else None,
+            "tau_empty": tau_empty if p0_len == 0 else None,
+        }
+    if policy_name in {"Q3_FourQuadrant_OnDemand_FV", "Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard"}:
+        if p0_len == 0:
+            woke = (auth >= tau_empty)
+            return {
+                "should_wake": woke,
+                "branch": "quad_A_empty_wake" if woke else "quad_A_empty_blocked",
+                "auth_score": auth,
+                "tau_empty": tau_empty,
+            }
+        woke_c = bool(task_cues.get("has_any_contract_cue"))
+        return {
+            "should_wake": woke_c,
+            "branch": "quad_C_contract_cue_wake" if woke_c else "quad_D_lock_nonempty_p0",
+            "auth_score": None,
+            "tau_empty": None,
+        }
+    raise ValueError(f"Unknown policy_name: {policy_name!r}")
+
+
+def consume_woken_stage2(
+    *,
+    policy_name: str,
+    canonical_p0: set[str],
+    arm_pred: set[str],
+    verdict_map: dict[str, str],
+    t12c_verified_adds: set[str] | None,
+    semantics_mode: str = "v54_strict",
+    strict_veto_set: set[str] | None = None,
+) -> set[str]:
+    """Consume Stage-2 outputs ONLY for tasks already authorized by `decide_task_wake`."""
+    p0_len = len(canonical_p0)
+    if policy_name in {"Always", "Gate_EmptyP0_Raw", "Q1_AuthEmpty_TriggerOnly"}:
+        return set(arm_pred)
+
+    if semantics_mode == "f11fe1d3_legacy":
+        non_conflict_reject = {"IN_SCOPE_PRESERVED", "DISJOINT_SCOPE", "WEAK_ASSERTION"}
+    else:
+        # v5.4 strict: WEAK_ASSERTION is pending extension review (never auto-vetoes); IN_SCOPE_UNKNOWN is never rejected
+        non_conflict_reject = {"IN_SCOPE_PRESERVED", "DISJOINT_SCOPE"}
+    conflict_accept = {"PROVEN_CONFLICT", "FINITE_SAMPLE_CONFLICT_WITNESS"}
+
+    def _should_filter_empty_add(m: str) -> bool:
+        if strict_veto_set is not None:
+            return m in strict_veto_set
+        return verdict_map.get(m, "UNKNOWN") in non_conflict_reject
+
+    if policy_name == "Q2_AuthEmpty_Plus_VerdictFilter":
+        if p0_len == 0:
+            return {m for m in arm_pred if not _should_filter_empty_add(m)}
+        return set(canonical_p0)
+
+    if policy_name in {"Q3_FourQuadrant_OnDemand_FV", "Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard"}:
+        if p0_len == 0:
+            kept = {m for m in arm_pred if not _should_filter_empty_add(m)}
+            if policy_name == "Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard":
+                unknown_adds = {m for m in kept if verdict_map.get(m, "UNKNOWN") in {"UNKNOWN", "IN_SCOPE_UNKNOWN"}}
+                if len(unknown_adds) >= 3 and t12c_verified_adds is not None:
+                    conflict_adds = kept - unknown_adds
+                    kept = conflict_adds | (unknown_adds & t12c_verified_adds)
+            return kept
+        conflict_adds = {m for m in (arm_pred - canonical_p0) if verdict_map.get(m) in conflict_accept}
+        return canonical_p0 | conflict_adds
+
+    raise ValueError(f"Unknown policy_name: {policy_name!r}")
+
+
 def _apply_policy_to_task(
     *,
     policy_name: str,
     canonical_p0: set[str],
     inf_feat: dict[str, Any],
     task_cues: dict[str, Any],
-    arm_pred: set[str],
-    verdict_map: dict[str, str],
+    arm_pred: set[str] | None,
+    verdict_map: dict[str, str] | None,
     tau_empty: float,
     t12c_verified_adds: set[str] | None,
+    semantics_mode: str = "v54_strict",
+    enforce_wake_isolation: bool = True,
+    strict_veto_set: set[str] | None = None,
 ) -> tuple[set[str], bool, bool]:
-    """Pure zero-leakage inference-time policy returning `(pred_set, woke_stage2_mode1, effective_edit)`.
+    """Pure zero-leakage inference-time policy returning `(pred_set, woke_stage2, effective_edit)`.
 
-    Never inspects gold labels, dataset partition, or `exact_match_p0`.
+    Under default `enforce_wake_isolation=True`, unwoken tasks immediately return `canonical_p0`
+    without reading `arm_pred` or `verdict_map`.
     """
-    p0_len = len(canonical_p0)
-    if policy_name == "P0_Native":
-        return set(canonical_p0), False, False
-    if policy_name == "Always":
-        return set(arm_pred), True, (set(arm_pred) != canonical_p0)
-    if policy_name == "Gate_EmptyP0_Raw":
-        if p0_len == 0:
-            return set(arm_pred), True, (set(arm_pred) != canonical_p0)
-        return set(canonical_p0), False, False
-
-    auth = empty_draft_authenticity_score(inf_feat)
-    if policy_name == "Q1_AuthEmpty_TriggerOnly":
-        if p0_len == 0 and auth >= tau_empty:
-            return set(arm_pred), True, (set(arm_pred) != canonical_p0)
-        return set(canonical_p0), False, False
-
-    non_conflict_reject = {"IN_SCOPE_PRESERVED", "DISJOINT_SCOPE", "WEAK_ASSERTION"}
-    conflict_accept = {"PROVEN_CONFLICT", "FINITE_SAMPLE_CONFLICT_WITNESS"}
-
-    if policy_name == "Q2_AuthEmpty_Plus_VerdictFilter":
-        if p0_len == 0 and auth >= tau_empty:
-            kept = {m for m in arm_pred if verdict_map.get(m, "UNKNOWN") not in non_conflict_reject}
-            return kept, True, (kept != canonical_p0)
-        return set(canonical_p0), False, False
-
-    if policy_name in {"Q3_FourQuadrant_OnDemand_FV", "Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard"}:
-        if p0_len == 0:
-            if auth >= tau_empty:
-                kept = {m for m in arm_pred if verdict_map.get(m, "UNKNOWN") not in non_conflict_reject}
-                if policy_name == "Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard":
-                    unknown_adds = {m for m in kept if verdict_map.get(m, "UNKNOWN") == "UNKNOWN"}
-                    if len(unknown_adds) >= 3 and t12c_verified_adds is not None:
-                        conflict_adds = kept - unknown_adds
-                        kept = conflict_adds | (unknown_adds & t12c_verified_adds)
-                return kept, True, (kept != canonical_p0)
-            return set(), False, False
-        # Quadrant C: non-empty P0 — protect P0 completely, only add CONFLICT-witnessed candidates
-        woke_mode1 = bool(task_cues.get("has_any_contract_cue"))
-        conflict_adds = {m for m in (arm_pred - canonical_p0) if verdict_map.get(m) in conflict_accept}
-        out = canonical_p0 | conflict_adds
-        return out, woke_mode1, (out != canonical_p0)
-
-    raise ValueError(f"Unknown policy_name: {policy_name!r}")
+    wake = decide_task_wake(
+        policy_name=policy_name,
+        canonical_p0=canonical_p0,
+        inf_feat=inf_feat,
+        task_cues=task_cues,
+        tau_empty=tau_empty,
+    )
+    if not wake["should_wake"]:
+        is_f11_q3_nonempty_leak = (
+            not enforce_wake_isolation
+            and len(canonical_p0) > 0
+            and policy_name in {"Q3_FourQuadrant_OnDemand_FV", "Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard"}
+        )
+        if not is_f11_q3_nonempty_leak:
+            return set(canonical_p0), False, False
+    out = consume_woken_stage2(
+        policy_name=policy_name,
+        canonical_p0=canonical_p0,
+        arm_pred=arm_pred or set(),
+        verdict_map=verdict_map or {},
+        t12c_verified_adds=t12c_verified_adds,
+        semantics_mode=semantics_mode,
+        strict_veto_set=strict_veto_set,
+    )
+    return out, bool(wake["should_wake"]), (out != canonical_p0)
 
 
 def _fit_tau_on_train_fold(

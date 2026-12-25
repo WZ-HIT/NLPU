@@ -65,59 +65,129 @@ class TestV532FvApplicabilityLoro(unittest.TestCase):
     def test_verdict_ranking_and_four_quadrant_policy_filtering(self) -> None:
         vrs = [{
             "pair_results": [
-                {"test_id": "t::p0_disjoint", "scope_status": "DISJOINT_SCOPE", "conflict_status": "NOT_EVALUATED", "weak_assertion_status": "NOT_EVALUATED"},
-                {"test_id": "t::add_conflict", "scope_status": "IN_SCOPE", "conflict_status": "FINITE_SAMPLE_CONFLICT_WITNESS", "weak_assertion_status": "NOT_APPLICABLE_CONFLICT"},
-                {"test_id": "t::add_weak", "scope_status": "IN_SCOPE", "conflict_status": "NO_DIRECT_CONFLICT", "weak_assertion_status": "WEAK_ASSERTION"},
-                {"test_id": "t::add_preserved", "scope_status": "IN_SCOPE", "conflict_status": "UNKNOWN", "weak_assertion_status": "UNKNOWN"},
-                {"test_id": "t::add_unknown", "scope_status": "UNKNOWN", "conflict_status": "UNKNOWN", "weak_assertion_status": "UNKNOWN"},
+                {
+                    "test_id": "t::p0_disjoint",
+                    "scope_status": "DISJOINT_SCOPE",
+                    "conflict_status": "NOT_IN_SCOPE",
+                    "weak_assertion_status": "NOT_IN_SCOPE",
+                    "impact_state": "EXISTING_INPUTS_PRESERVED",
+                    "caller_preserved_status": "PRESERVED_COUNTEREVIDENCE",
+                    "witness": {"resolved_callsite_count": 1},
+                },
+                {
+                    "test_id": "t::add_conflict",
+                    "scope_status": "IN_SCOPE",
+                    "conflict_status": "FINITE_SAMPLE_CONFLICT_WITNESS",
+                    "weak_assertion_status": "NOT_APPLICABLE_CONFLICT",
+                    "impact_state": "CONFLICT",
+                },
+                {
+                    "test_id": "t::add_weak",
+                    "scope_status": "IN_SCOPE",
+                    "conflict_status": "NO_DIRECT_CONFLICT",
+                    "weak_assertion_status": "WEAK_ASSERTION",
+                    "impact_state": "IN_SCOPE_WEAK_ASSERTION",
+                },
+                {
+                    "test_id": "t::add_in_scope_unknown",
+                    "scope_status": "IN_SCOPE",
+                    "conflict_status": "UNKNOWN",
+                    "weak_assertion_status": "UNKNOWN",
+                    "impact_state": "UNKNOWN",
+                    "caller_preserved_status": "UNKNOWN",
+                },
+                {
+                    "test_id": "t::add_proved_preserved",
+                    "scope_status": "IN_SCOPE",
+                    "conflict_status": "NO_DIRECT_CONFLICT",
+                    "weak_assertion_status": "REJECTS_BAD",
+                    "impact_state": "EXISTING_INPUTS_PRESERVED",
+                    "caller_preserved_status": "ASSERTION_ALREADY_HANDLES_NEW_BEHAVIOR",
+                },
+                {
+                    "test_id": "t::add_unknown",
+                    "scope_status": "UNKNOWN",
+                    "conflict_status": "UNKNOWN",
+                    "weak_assertion_status": "UNKNOWN",
+                    "impact_state": "UNKNOWN",
+                },
             ]
         }]
         vmap = aggregate_verdict_map_from_reports(vrs)
         self.assertEqual(vmap["t::p0_disjoint"], "DISJOINT_SCOPE")
         self.assertEqual(vmap["t::add_conflict"], "FINITE_SAMPLE_CONFLICT_WITNESS")
         self.assertEqual(vmap["t::add_weak"], "WEAK_ASSERTION")
-        self.assertEqual(vmap["t::add_preserved"], "IN_SCOPE_PRESERVED")
+        # Fix 1: IN_SCOPE + UNKNOWN MUST NOT be conflated with IN_SCOPE_PRESERVED!
+        self.assertEqual(vmap["t::add_in_scope_unknown"], "IN_SCOPE_UNKNOWN")
+        self.assertEqual(vmap["t::add_proved_preserved"], "IN_SCOPE_PRESERVED")
         self.assertEqual(vmap["t::add_unknown"], "UNKNOWN")
 
-        # Quadrant C (|P0| >= 1): protect P0 even if DISJOINT_SCOPE; keep ONLY conflict-witnessed add!
-        pred_c, _, _ = _apply_policy_to_task(
+        # Quadrant C (|P0| >= 1, woken via contract cue): protect P0 even if DISJOINT_SCOPE; keep ONLY conflict-witnessed add!
+        pred_c, woke_c, _ = _apply_policy_to_task(
             policy_name="Q3_FourQuadrant_OnDemand_FV",
             canonical_p0={"t::p0_disjoint"},
             inf_feat=_dummy_feat(),
             task_cues={"has_any_contract_cue": True},
-            arm_pred={"t::add_conflict", "t::add_weak", "t::add_preserved", "t::add_unknown"},
+            arm_pred={"t::add_conflict", "t::add_weak", "t::add_in_scope_unknown", "t::add_proved_preserved", "t::add_unknown"},
             verdict_map=vmap,
             tau_empty=0.25,
             t12c_verified_adds=None,
         )
+        self.assertTrue(woke_c)
         self.assertEqual(pred_c, {"t::p0_disjoint", "t::add_conflict"})
 
-        # Quadrant A (|P0| == 0, high auth): drop WEAK_ASSERTION, IN_SCOPE_PRESERVED, DISJOINT_SCOPE; keep CONFLICT + UNKNOWN
+        # Fix 2: Unwoken Quadrant D (|P0| >= 1, has_any_contract_cue=False) MUST return P0 without reading Stage-2 conflict!
+        pred_unwoken, woke_unwoken, edited_unwoken = _apply_policy_to_task(
+            policy_name="Q3_FourQuadrant_OnDemand_FV",
+            canonical_p0={"t::p0_disjoint"},
+            inf_feat=_dummy_feat(),
+            task_cues={"has_any_contract_cue": False},
+            arm_pred={"t::add_conflict"},
+            verdict_map={"t::add_conflict": "PROVEN_CONFLICT"},
+            tau_empty=0.25,
+            t12c_verified_adds=None,
+        )
+        self.assertFalse(woke_unwoken)
+        self.assertFalse(edited_unwoken)
+        self.assertEqual(pred_unwoken, {"t::p0_disjoint"})
+
+        # Quadrant A (|P0| == 0, high auth): drop ONLY proved IN_SCOPE_PRESERVED & DISJOINT_SCOPE;
+        # NEVER suppress IN_SCOPE_UNKNOWN, UNKNOWN, or WEAK_ASSERTION!
         pred_a, woke_a, _ = _apply_policy_to_task(
             policy_name="Q2_AuthEmpty_Plus_VerdictFilter",
             canonical_p0=set(),
             inf_feat=_dummy_feat(closed_top8=4, exact_top8=2, new_feat=0),
             task_cues={"has_any_contract_cue": False},
-            arm_pred={"t::add_conflict", "t::add_weak", "t::add_preserved", "t::add_unknown", "t::p0_disjoint"},
+            arm_pred={
+                "t::add_conflict",
+                "t::add_weak",
+                "t::add_in_scope_unknown",
+                "t::add_proved_preserved",
+                "t::add_unknown",
+                "t::p0_disjoint",
+            },
             verdict_map=vmap,
             tau_empty=0.25,
             t12c_verified_adds=None,
         )
         self.assertTrue(woke_a)
-        self.assertEqual(pred_a, {"t::add_conflict", "t::add_unknown"})
+        self.assertEqual(
+            pred_a,
+            {"t::add_conflict", "t::add_weak", "t::add_in_scope_unknown", "t::add_unknown"},
+        )
 
-        # Quadrant A with bulk guard: filter surviving UNKNOWN burst (>=3) through t12c_verified_adds
+        # Quadrant A with bulk guard: filter surviving UNKNOWN/IN_SCOPE_UNKNOWN burst (>=3) through t12c_verified_adds
         pred_q4, _, _ = _apply_policy_to_task(
             policy_name="Q4_FourQuadrant_OnDemand_FV_Plus_BulkGuard",
             canonical_p0=set(),
             inf_feat=_dummy_feat(closed_top8=4, exact_top8=2, new_feat=0),
             task_cues={"has_any_contract_cue": False},
-            arm_pred={"t::add_conflict", "t::u1", "t::u2", "t::u3"},
+            arm_pred={"t::add_conflict", "t::add_in_scope_unknown", "t::u2", "t::u3"},
             verdict_map=vmap,
             tau_empty=0.25,
-            t12c_verified_adds={"t::u1"},
+            t12c_verified_adds={"t::u2"},
         )
-        self.assertEqual(pred_q4, {"t::add_conflict", "t::u1"})
+        self.assertEqual(pred_q4, {"t::add_conflict", "t::u2"})
 
     def test_loro_fold_isolation_and_pzg_separation(self) -> None:
         pos_ids = ["r1__pkg__p1", "r2__pkg__p2"]
