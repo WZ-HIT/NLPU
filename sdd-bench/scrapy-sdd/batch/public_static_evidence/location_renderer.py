@@ -88,6 +88,11 @@ ALLOWED_GUARD_DIMENSIONS = frozenset({
 ALLOWED_CONTRAST_KINDS = frozenset({
     "mock_vs_unmocked", "boundary_vs_non_boundary", "assertion_dimension_diff",
 })
+ALLOWED_PREP_KINDS = frozenset({"fixture_definition", "class_setup", "mock_target"})
+ALLOWED_PREP_SCOPES = frozenset({
+    "function", "class", "module", "package", "session", "method_call",
+})
+_PREP_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:/-]{0,127}$")
 
 ALLOWED_RELATION_KEYS_BY_CATEGORY: dict[str, frozenset[str]] = {
     "01_CALL_ARGS": frozenset({
@@ -106,6 +111,9 @@ ALLOWED_RELATION_KEYS_BY_CATEGORY: dict[str, frozenset[str]] = {
     "04_BYPASS_ENV_GUARD": frozenset({
         "candidate", "category", "guard_kind", "guard_dimension",
         "guard_direction", "resolution", "refs",
+    }),
+    "05_PREP_FIXTURE_SCOPE": frozenset({
+        "candidate", "category", "prep_kind", "symbol", "scope", "resolution", "refs",
     }),
     "MOCK_INTERCEPTION": frozenset({
         "candidate", "category", "intercepted", "resolution", "refs",
@@ -631,29 +639,40 @@ def pack_relations(
     rendered_fact_ids: list[str] = []
     dropped_by_budget: list[str] = []
 
-    # Round-robin across candidates 1..n_locs, 1 relation per candidate per round
-    round_idx = 0
-    while True:
-        progressed = False
-        for idx in range(1, n_locs + 1):
-            q = queues[idx]
-            if round_idx >= len(q):
-                continue
-            progressed = True
-            fid, rel_obj = q[round_idx]
-            trial = [*selected_relations, rel_obj]
-            s_json = canonical_json_str({"locations": frozen_locations, "relations": trial})
-            block_txt, _, _ = _format_evidence_block(s_json)
-            if len(block_txt.encode("utf-8")) <= max_bytes:
-                selected_relations.append(rel_obj)
-                rendered_fact_ids.append(fid)
-            else:
-                dropped_by_budget.append(fid)
-                if truncation_reason is None:
-                    truncation_reason = "relations_byte_budget"
-        if not progressed:
-            break
-        round_idx += 1
+    # Round-robin across candidates 1..n_locs in two priority tiers:
+    # Tier 0: standard S categories (01..04) so S+E4 never crowds out any S relation;
+    # Tier 1: supplementary 05_PREP_FIXTURE_SCOPE relations into remaining byte headroom.
+    for is_prep_tier in (False, True):
+        tier_queues: dict[int, list[tuple[str, dict[str, Any]]]] = {
+            idx: [
+                pair
+                for pair in queues[idx]
+                if (pair[1]["category"] == "05_PREP_FIXTURE_SCOPE") == is_prep_tier
+            ]
+            for idx in range(1, n_locs + 1)
+        }
+        round_idx = 0
+        while True:
+            progressed = False
+            for idx in range(1, n_locs + 1):
+                q = tier_queues[idx]
+                if round_idx >= len(q):
+                    continue
+                progressed = True
+                fid, rel_obj = q[round_idx]
+                trial = [*selected_relations, rel_obj]
+                s_json = canonical_json_str({"locations": frozen_locations, "relations": trial})
+                block_txt, _, _ = _format_evidence_block(s_json)
+                if len(block_txt.encode("utf-8")) <= max_bytes:
+                    selected_relations.append(rel_obj)
+                    rendered_fact_ids.append(fid)
+                else:
+                    dropped_by_budget.append(fid)
+                    if truncation_reason is None:
+                        truncation_reason = "relations_byte_budget"
+            if not progressed:
+                break
+            round_idx += 1
 
     return {
         "locations": frozen_locations,
@@ -806,6 +825,15 @@ def validate_location_relation_payload(
                     or rel["guard_direction"] not in ALLOWED_GUARD_DIRECTIONS
                 ):
                     errors.append(f"relation[{r_idx}] invalid guard enum")
+            elif cat == "05_PREP_FIXTURE_SCOPE":
+                if (
+                    rel["prep_kind"] not in ALLOWED_PREP_KINDS
+                    or rel["scope"] not in ALLOWED_PREP_SCOPES
+                    or not isinstance(rel["symbol"], str)
+                    or not _PREP_SYMBOL_RE.fullmatch(rel["symbol"])
+                    or rel["resolution"] != "resolved"
+                ):
+                    errors.append(f"relation[{r_idx}] invalid 05_PREP_FIXTURE_SCOPE fields: {rel!r}")
             elif cat == "MOCK_INTERCEPTION":
                 if rel["intercepted"] is not True:
                     errors.append(f"relation[{r_idx}] intercepted must be True")
@@ -859,6 +887,204 @@ class RenderedLocationPair:
         return asdict(self)
 
 
+def _extract_prep_fixture_scope_relations(
+    *,
+    grp: CandidateEvidenceGroup,
+    cand_idx: int,
+    index: RepoSourceIndex,
+    file_cache: dict[str, tuple[str, int]],
+    ast_cache: dict[str, ast.Module | None],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Extract verified `05_PREP_FIXTURE_SCOPE` pointers (`fixture_definition`, `class_setup`, `mock_target`)."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    t_meta = index.tests_by_id.get(grp.test_id)
+    if not t_meta:
+        return out
+
+    rel_path = str(t_meta["rel_path"])
+
+    # 1. Uniquely resolved fixture definitions (prioritizing cross-file `conftest.py` first, max 2)
+    fx_candidates: list[tuple[int, str, dict[str, Any]]] = []
+    seen_fx: set[str] = set()
+    for fx_name in [*(t_meta.get("direct_usefixtures") or []), *(t_meta.get("arg_names") or [])]:
+        fx_s = str(fx_name or "").strip()
+        if not fx_s or fx_s in seen_fx or not _PREP_SYMBOL_RE.fullmatch(fx_s):
+            continue
+        seen_fx.add(fx_s)
+        res_stat, fx_defs = index.resolve_fixture_for_test_file(rel_path, fx_s)
+        if res_stat == "resolved" and len(fx_defs) == 1:
+            fd = fx_defs[0]
+            is_ext = 0 if str(fd.get("rel_path") or "") != rel_path else 1
+            fx_candidates.append((is_ext, fx_s, fd))
+    def _get_tree(target_rel: str) -> ast.Module | None:
+        if target_rel not in ast_cache:
+            fpath = index.repo_root / target_rel
+            tree_parsed: ast.Module | None = None
+            if fpath.is_file():
+                raw = fpath.read_bytes()
+                if hashlib.sha256(raw).hexdigest() == index.file_hashes.get(target_rel):
+                    try:
+                        tree_parsed = ast.parse(raw.decode("utf-8", errors="replace"))
+                    except SyntaxError:
+                        tree_parsed = None
+            ast_cache[target_rel] = tree_parsed
+        return ast_cache.get(target_rel)
+
+    def _infer_fixture_scope(f_rel: str, fx_name: str, fd: dict[str, Any]) -> str:
+        raw_sc = str(fd.get("scope") or "").strip().lower()
+        if raw_sc in ALLOWED_PREP_SCOPES:
+            return raw_sc
+        ftree = _get_tree(f_rel)
+        if ftree is not None:
+            for nd in ast.walk(ftree):
+                if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef)) and nd.name == fx_name:
+                    for dec in nd.decorator_list:
+                        if isinstance(dec, ast.Call):
+                            for kw in dec.keywords:
+                                if kw.arg == "scope" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                    sc_val = kw.value.value.strip().lower()
+                                    if sc_val in ALLOWED_PREP_SCOPES:
+                                        return sc_val
+                    break
+        return "function"
+
+    fx_candidates.sort(key=lambda item: (item[0], item[1]))
+    for _, fx_s, fd in fx_candidates[:2]:
+        f_rel = str(fd["rel_path"])
+        s_ln = int(fd["lineno"])
+        e_ln = min(int(fd["end_lineno"]), s_ln + 25)
+        sc = _infer_fixture_scope(f_rel, fx_s, fd)
+        ok, _, _ = _validate_rel_path_and_bounds(
+            index.repo_root,
+            f_rel,
+            s_ln,
+            e_ln,
+            expected_sha256=index.file_hashes.get(f_rel),
+            file_cache=file_cache,
+        )
+        if ok:
+            fid = hashlib.sha256(f"PREP_FX::{grp.test_id}::{fx_s}::{f_rel}:{s_ln}".encode("utf-8")).hexdigest()[:20]
+            out.append((
+                fid,
+                {
+                    "candidate": cand_idx,
+                    "category": "05_PREP_FIXTURE_SCOPE",
+                    "prep_kind": "fixture_definition",
+                    "symbol": fx_s,
+                    "scope": sc,
+                    "resolution": "resolved",
+                    "refs": [{"path": f_rel, "start_line": s_ln, "end_line": e_ln}],
+                },
+            ))
+
+    tree = _get_tree(rel_path)
+    if tree is None:
+        return out
+
+    fn_node, cls_node = _find_ast_test_node(tree, str(t_meta["qual_name"]))
+
+    # 2. Enclosing class `setUp` / `setUpClass` / `setup_method` / `asyncSetUp` (max 1)
+    if cls_node is not None:
+        setup_names = ("setUp", "asyncSetUp", "setup_method", "setUpClass", "setup_class")
+        found_setup = None
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in setup_names:
+                found_setup = item
+                break
+        if found_setup is not None:
+            s_ln = min([found_setup.lineno] + [d.lineno for d in found_setup.decorator_list])
+            e_ln = min(int(getattr(found_setup, "end_lineno", found_setup.lineno) or found_setup.lineno), s_ln + 25)
+            sc = "class" if found_setup.name in ("setUpClass", "setup_class") else "function"
+            ok, _, _ = _validate_rel_path_and_bounds(
+                index.repo_root,
+                rel_path,
+                s_ln,
+                e_ln,
+                expected_sha256=index.file_hashes.get(rel_path),
+                file_cache=file_cache,
+            )
+            if ok and _PREP_SYMBOL_RE.fullmatch(found_setup.name):
+                fid = hashlib.sha256(f"PREP_SETUP::{grp.test_id}::{found_setup.name}:{s_ln}".encode("utf-8")).hexdigest()[:20]
+                out.append((
+                    fid,
+                    {
+                        "candidate": cand_idx,
+                        "category": "05_PREP_FIXTURE_SCOPE",
+                        "prep_kind": "class_setup",
+                        "symbol": found_setup.name,
+                        "scope": sc,
+                        "resolution": "resolved",
+                        "refs": [{"path": rel_path, "start_line": s_ln, "end_line": e_ln}],
+                    },
+                ))
+
+    # 3. Specific `mock.patch` / `monkeypatch.setattr` target symbol (max 2)
+    if fn_node is not None:
+        seen_mocks: set[tuple[str, int]] = set()
+
+        def _dotted_name(expr: ast.AST) -> str:
+            if isinstance(expr, ast.Name):
+                return expr.id
+            if isinstance(expr, ast.Attribute):
+                base = _dotted_name(expr.value)
+                return f"{base}.{expr.attr}" if base else expr.attr
+            return ""
+
+        for sub in ast.walk(fn_node):
+            if not isinstance(sub, ast.Call):
+                continue
+            cname = _dotted_name(sub.func)
+            if not cname:
+                continue
+            tgt_sym = ""
+            if cname == "patch" or cname.endswith((".patch", "patch.object", "monkeypatch.setattr")):
+                if sub.args:
+                    a0 = sub.args[0]
+                    if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                        tgt_sym = a0.value.strip()
+                    else:
+                        tgt_sym = _dotted_name(a0)
+                    if (cname.endswith("patch.object") or cname.endswith("monkeypatch.setattr")) and len(sub.args) >= 2:
+                        a1 = sub.args[1]
+                        if isinstance(a1, ast.Constant) and isinstance(a1.value, str) and tgt_sym:
+                            tgt_sym = f"{tgt_sym}.{a1.value.strip()}"
+                        elif isinstance(a1, ast.Constant) and isinstance(a1.value, str):
+                            tgt_sym = a1.value.strip()
+            if not tgt_sym or not _PREP_SYMBOL_RE.fullmatch(tgt_sym):
+                continue
+            c_s = int(sub.lineno)
+            c_e = max(c_s, min(int(getattr(sub, "end_lineno", c_s) or c_s), c_s + 5))
+            if (tgt_sym, c_s) in seen_mocks:
+                continue
+            seen_mocks.add((tgt_sym, c_s))
+            ok, _, _ = _validate_rel_path_and_bounds(
+                index.repo_root,
+                rel_path,
+                c_s,
+                c_e,
+                expected_sha256=index.file_hashes.get(rel_path),
+                file_cache=file_cache,
+            )
+            if ok:
+                fid = hashlib.sha256(f"PREP_MOCK::{grp.test_id}::{tgt_sym}:{c_s}".encode("utf-8")).hexdigest()[:20]
+                out.append((
+                    fid,
+                    {
+                        "candidate": cand_idx,
+                        "category": "05_PREP_FIXTURE_SCOPE",
+                        "prep_kind": "mock_target",
+                        "symbol": tgt_sym,
+                        "scope": "method_call",
+                        "resolution": "resolved",
+                        "refs": [{"path": rel_path, "start_line": c_s, "end_line": c_e}],
+                    },
+                ))
+            if len(seen_mocks) >= 2:
+                break
+
+    return out
+
+
 def render_location_pair(
     *,
     index: RepoSourceIndex,
@@ -868,6 +1094,7 @@ def render_location_pair(
     max_bytes: int = DEFAULT_MAX_BYTES,
     ordered_candidate_ids: list[str] | None = None,
     project_out_of_d_task_markdown: str | None = None,
+    include_prep_fixture_scope: bool = False,
 ) -> RenderedLocationPair:
     """Single entry point generating `locations-relations-v1` evidence for arms `L` and `S`.
 
@@ -927,6 +1154,7 @@ def render_location_pair(
 
     candidate_relations: dict[int, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
     fact_trace: list[dict[str, Any]] = []
+    prep_ast_cache: dict[str, ast.Module | None] = {}
 
     for idx, grp in enumerate(selected_groups, start=1):
         for f in grp.facts:
@@ -1008,6 +1236,37 @@ def render_location_pair(
                     "resolution": "resolved",
                     "required_ref_roles": ["test_definition"],
                     "ref_trace": [{"path": loc["path"], "start_line": loc["start_line"], "end_line": loc["end_line"], "role": "test_definition", "file_sha256": index.file_hashes.get(loc["path"]), "ok": True, "error": None}],
+                    "missing_required_roles": [],
+                    "projected": True,
+                    "rendered": False,
+                    "drop_reason": None,
+                })
+
+        if include_prep_fixture_scope:
+            for pfid, prel in _extract_prep_fixture_scope_relations(
+                grp=grp,
+                cand_idx=idx,
+                index=index,
+                file_cache=file_cache,
+                ast_cache=prep_ast_cache,
+            ):
+                rf0 = prel["refs"][0]
+                candidate_relations[idx].append((pfid, prel))
+                fact_trace.append({
+                    "test_id": grp.test_id,
+                    "fact_id": pfid,
+                    "category": "05_PREP_FIXTURE_SCOPE",
+                    "resolution": "resolved",
+                    "required_ref_roles": [prel["prep_kind"]],
+                    "ref_trace": [{
+                        "path": rf0["path"],
+                        "start_line": rf0["start_line"],
+                        "end_line": rf0["end_line"],
+                        "role": prel["prep_kind"],
+                        "file_sha256": index.file_hashes.get(rf0["path"]),
+                        "ok": True,
+                        "error": None,
+                    }],
                     "missing_required_roles": [],
                     "projected": True,
                     "rendered": False,

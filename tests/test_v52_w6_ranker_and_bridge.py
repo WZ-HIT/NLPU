@@ -249,3 +249,80 @@ def test_out_of_d_render_projection_bridge_preserves_t6a_and_projects_relations(
     assert validate_location_relation_payload(l_obj, s_obj, tmp_path, max_groups=8) == []
     # Out-of-D candidate (1-based index 2) projects verified static relations!
     assert any(r["candidate"] == 2 for r in bridged_pair.relations)
+
+
+def test_prep_fixture_scope_switch_preserves_s_and_projects_conftest_setup_and_mock(tmp_path: Path) -> None:
+    pkg = tmp_path / "mypkg"
+    tests_dir = tmp_path / "tests"
+    pkg.mkdir()
+    tests_dir.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "service.py").write_text(
+        "def send_alert(msg: str, dry_run: bool = False) -> bool:\n"
+        "    return not dry_run\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "conftest.py").write_text(
+        "import pytest\n\n"
+        "@pytest.fixture(scope='module')\n"
+        "def alert_client():\n"
+        "    return {'endpoint': 'https://local'}\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_service.py").write_text(
+        "from unittest.mock import patch\n"
+        "from mypkg.service import send_alert\n\n"
+        "class TestServiceAlerts:\n"
+        "    def setUp(self):\n"
+        "        self.prefix = 'WARN'\n\n"
+        "    def test_send_alert_patched(self, alert_client):\n"
+        "        with patch('mypkg.service.transport'):\n"
+        "            assert send_alert('disk', dry_run=True) is False\n",
+        encoding="utf-8",
+    )
+
+    task_md = "# Update `send_alert` `dry_run` handling in `mypkg/service.py`\n"
+    idx = build_or_load_source_index(tmp_path, use_disk_cache=False)
+    bundle = extract_task_evidence(
+        task_id="synth__pr2",
+        task_markdown=task_md,
+        index=idx,
+        canonical_p0=[],
+    )
+    ordered = ["tests/test_service.py::TestServiceAlerts.test_send_alert_patched"]
+
+    pair_s = render_location_pair(
+        index=idx,
+        bundle=bundle,
+        canonical_p0=[],
+        max_groups=8,
+        max_bytes=8192,
+        ordered_candidate_ids=ordered,
+        project_out_of_d_task_markdown=task_md,
+        include_prep_fixture_scope=False,
+    )
+    assert not any(r["category"] == "05_PREP_FIXTURE_SCOPE" for r in pair_s.relations)
+
+    pair_s_e4 = render_location_pair(
+        index=idx,
+        bundle=bundle,
+        canonical_p0=[],
+        max_groups=8,
+        max_bytes=8192,
+        ordered_candidate_ids=ordered,
+        project_out_of_d_task_markdown=task_md,
+        include_prep_fixture_scope=True,
+    )
+    assert pair_s_e4.audit_errors == []
+    assert pair_s_e4.locations_sha256 == pair_s.locations_sha256
+    assert validate_location_relation_payload(
+        json.loads(pair_s_e4.l_json), json.loads(pair_s_e4.s_json), tmp_path, max_groups=8
+    ) == []
+
+    prep_rels = [r for r in pair_s_e4.relations if r["category"] == "05_PREP_FIXTURE_SCOPE"]
+    kinds_by_sym = {(r["prep_kind"], r["symbol"]): r for r in prep_rels}
+    assert ("fixture_definition", "alert_client") in kinds_by_sym
+    assert kinds_by_sym[("fixture_definition", "alert_client")]["refs"][0]["path"] == "tests/conftest.py"
+    assert kinds_by_sym[("fixture_definition", "alert_client")]["scope"] == "module"
+    assert ("class_setup", "setUp") in kinds_by_sym
+    assert ("mock_target", "mypkg.service.transport") in kinds_by_sym
