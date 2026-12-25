@@ -815,6 +815,7 @@ def prepare_v52_single_arm_materials(
     gate_policy_name: str = "OptionA_G_C2_Plus_T12a_LORO",
     router_policy_name: str = "R3_DualLayer_v52",
     include_prep_fixture_scope_hint: bool = False,
+    prep_fixture_scope_no_delta_reuse: bool = False,
 ) -> dict[str, Any]:
     """Prepare single-arm `v5.2` (`T13a + T13b` on frozen `Q0` evidence) prompts & plan (`0` live model calls)."""
     spec = resolve_model_profile(model_profile)
@@ -910,13 +911,20 @@ def prepare_v52_single_arm_materials(
         atxts = arms_by_tid[tid]
         sec_offs = (man.get("section_offsets") or {}).get(routed_arm)
 
+        eff_prep_hint = (
+            include_prep_fixture_scope_hint
+            and (
+                not prep_fixture_scope_no_delta_reuse
+                or ("05_PREP_FIXTURE_SCOPE" in (atxts.get(routed_arm) or ""))
+            )
+        )
         ptxt, poff = render_v52_selective_prompt_with_offsets(
             routed_evidence_arm=routed_arm,
             task_markdown=task_md,
             canonical_p0=p0,
             evidence_block=atxts[routed_arm],
             section_offsets=sec_offs,
-            include_prep_fixture_scope_hint=include_prep_fixture_scope_hint,
+            include_prep_fixture_scope_hint=eff_prep_hint,
         )
         p_file = output_dir / f"arm_{V52_SINGLE_ARM}" / "tasks" / tid / "prompt.txt"
         p_file.parent.mkdir(parents=True, exist_ok=True)

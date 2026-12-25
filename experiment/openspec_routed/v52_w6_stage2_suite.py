@@ -616,7 +616,11 @@ def evaluate_w6_stage2_suite(
                 o = json.loads(ln)
                 runs_by_sys_mt["B0_8_S"][(m, o["task_id"])] = o
 
-    cand_vars = variants_to_eval or [v[0] for v in VARIANT_SPECS]
+    cand_vars = variants_to_eval or [
+        *[v[0] for v in VARIANT_SPECS],
+        "W6_8_S_E4_ND",
+        "W6_6_S_E4_ND",
+    ]
     active_variants: list[str] = []
     for vtag in cand_vars:
         if all((stage2_root / "runs" / vtag / m / "v52-runs.jsonl").is_file() for m in MODELS):
@@ -798,6 +802,12 @@ def evaluate_w6_stage2_suite(
             pairs_to_test.append(("W6_8_S_E4", "W6_8_S"))
         if "W6_6_S_E4" in active_variants and "W6_6_S" in active_variants:
             pairs_to_test.append(("W6_6_S_E4", "W6_6_S"))
+        if "W6_8_S_E4_ND" in active_variants and "W6_8_S" in active_variants:
+            pairs_to_test.append(("W6_8_S_E4_ND", "W6_8_S"))
+        if "W6_6_S_E4_ND" in active_variants and "W6_6_S" in active_variants:
+            pairs_to_test.append(("W6_6_S_E4_ND", "W6_6_S"))
+        if "W6_8_S_E4_ND" in active_variants and "W6_8_S_E4" in active_variants:
+            pairs_to_test.append(("W6_8_S_E4_ND", "W6_8_S_E4"))
 
         for lhs, rhs in pairs_to_test:
             m_l = f1_by_sys[lhs]
@@ -809,6 +819,7 @@ def evaluate_w6_stage2_suite(
             no_scrapy_d = [m_l[t] - m_r[t] for t in tids_all if not t.startswith("scrapy__scrapy__")]
             sorted_d = sorted(deltas)
             drop_max_d = sorted_d[:-1] if len(sorted_d) > 1 else sorted_d
+            wtl = sig["wins_ties_losses"]
             contrast_rows.append(
                 {
                     "model": m,
@@ -818,12 +829,12 @@ def evaluate_w6_stage2_suite(
                     "delta_macro_f1_pp": round(sum(deltas) / len(deltas), 4),
                     "ci95_lo_pp": round(ci_lo, 4),
                     "ci95_hi_pp": round(ci_hi, 4),
-                    "perm_p_two_sided": round(float(sig["perm_p_two_sided"]), 4),
+                    "perm_p_two_sided": round(float(sig["paired_permutation_p_two_sided"]), 4),
                     "no_scrapy_delta_pp": round(sum(no_scrapy_d) / max(1, len(no_scrapy_d)), 4),
                     "drop_max_pr_delta_pp": round(sum(drop_max_d) / max(1, len(drop_max_d)), 4),
-                    "wins": sig["wins_a"],
-                    "ties": sig["ties"],
-                    "losses": sig["losses_a"],
+                    "wins": wtl["wins"],
+                    "ties": wtl["ties"],
+                    "losses": wtl["losses"],
                 }
             )
 
@@ -842,16 +853,451 @@ def evaluate_w6_stage2_suite(
     return summary_doc
 
 
+ND_VARIANT_SPECS: tuple[tuple[str, str, int, str], ...] = (
+    ("W6_8_S_E4_ND", "W6_S_E4_ND", 8, "W6_8_S"),
+    ("W6_6_S_E4_ND", "W6_S_E4_ND", 6, "W6_6_S"),
+)
+
+
+def _render_nd_task_worker(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
+    tid, task_dir_str, base_sha, per_model_cfg, cache_dir_str = args_tuple
+    tdir = Path(task_dir_str)
+    ws = tdir / "workspace"
+    tmd_path = tdir / "experiment-inputs/task.md"
+    task_md = tmd_path.read_text(encoding="utf-8")
+    tmd_sha = sha256_file(tmd_path)
+    cdir = Path(cache_dir_str) if cache_dir_str else None
+    idx = build_or_load_source_index(ws, cache_dir=cdir, use_disk_cache=(cdir is not None))
+
+    manifests_out: list[dict[str, Any]] = []
+    arms_out: list[dict[str, Any]] = []
+    audit_stats: list[dict[str, Any]] = []
+    errors_out: list[str] = []
+
+    for model, mcfg in per_model_cfg.items():
+        p0: list[str] = mcfg["canonical_p0"]
+        p0_sha: str = mcfg["p0_sha256"]
+        lists_by_k: dict[int, list[str]] = mcfg["lists_by_k"]
+
+        base_bundle = extract_task_evidence(task_id=tid, task_markdown=task_md, index=idx, canonical_p0=p0)
+        union_w6_ids = list(dict.fromkeys([*lists_by_k[8], *lists_by_k[6]]))
+        ext_bundle = ensure_bundle_covers_candidates(
+            bundle=base_bundle,
+            task_markdown=task_md,
+            index=idx,
+            candidate_ids=union_w6_ids,
+            canonical_p0=p0,
+        )
+        sf_rows, sf_refs = extract_task_structural_facts(
+            workspace_dir=ws,
+            model_profile=model,
+            task_id=tid,
+            base_sha=base_sha,
+            candidate_test_ids=union_w6_ids,
+        )
+        sf_by_id = {str(r["test_id"]): r for r in sf_rows}
+        refs_by_id = {str(r["ref_id"]): r for r in sf_refs}
+
+        for var_tag, ranker_name, k_val, _base_var in ND_VARIANT_SPECS:
+            req_ids = lists_by_k[k_val]
+            lpair_base = render_location_pair(
+                index=idx,
+                bundle=ext_bundle,
+                canonical_p0=p0,
+                max_groups=max(k_val, len(req_ids), 1),
+                max_bytes=DEFAULT_TOTAL_MAX_BYTES,
+                ordered_candidate_ids=req_ids,
+                include_prep_fixture_scope=False,
+            )
+            lpair_e4 = render_location_pair(
+                index=idx,
+                bundle=ext_bundle,
+                canonical_p0=p0,
+                max_groups=max(k_val, len(req_ids), 1),
+                max_bytes=DEFAULT_TOTAL_MAX_BYTES,
+                ordered_candidate_ids=req_ids,
+                include_prep_fixture_scope=True,
+            )
+            disp_ids = list(lpair_e4.displayed_candidate_ids)
+            cmp_b = build_task_candidate_comparisons(
+                model=model,
+                task_id=tid,
+                base_sha=base_sha,
+                displayed_candidate_ids=disp_ids,
+                facts_by_test_id=sf_by_id,
+                fact_refs_by_id=refs_by_id,
+            )
+            heur_b = build_testing_heuristics(comparison_bundle=cmp_b, fact_refs_by_id=refs_by_id)
+            cmp_bundle = {
+                **cmp_b,
+                "ranker": ranker_name,
+                "k": k_val,
+                "max_bytes": DEFAULT_TOTAL_MAX_BYTES,
+                "locations_sha256": lpair_e4.locations_sha256,
+            }
+            heur_bundle = {
+                **heur_b,
+                "ranker": ranker_name,
+                "k": k_val,
+                "max_bytes": DEFAULT_TOTAL_MAX_BYTES,
+                "locations_sha256": lpair_e4.locations_sha256,
+            }
+            five_base = render_five_arm_evidence_blocks(
+                model=model,
+                task_id=tid,
+                ranker=ranker_name,
+                k=k_val,
+                locations=list(lpair_base.locations),
+                base_relations=list(lpair_base.relations),
+                comparison_bundle=cmp_bundle,
+                heuristics_bundle=heur_bundle,
+                fact_refs_by_id=refs_by_id,
+                total_max_bytes=DEFAULT_TOTAL_MAX_BYTES,
+                base_s_max_bytes=DEFAULT_BASE_S_MAX_BYTES,
+                max_questions=DEFAULT_MAX_QUESTIONS,
+            )
+            base_s_packed: list[dict[str, Any]] = []
+            if five_base.arm_texts["S"]:
+                base_s_json_str = five_base.arm_texts["S"].split("```json\n", 1)[1].split("\n```", 1)[0]
+                base_s_packed = list(json.loads(base_s_json_str).get("relations") or [])
+            only_05_prep = [r for r in lpair_e4.relations if r.get("category") == "05_PREP_FIXTURE_SCOPE"]
+            nd_base_relations = [*base_s_packed, *only_05_prep]
+
+            base_repo_cnt = len(five_base.rendered_repo_facts)
+            base_cs_cnt = len(five_base.rendered_cs_questions)
+            slack = max(0, DEFAULT_TOTAL_MAX_BYTES - five_base.arm_bytes["S+Repo+CS"])
+            eff_base_s = (
+                min(DEFAULT_TOTAL_MAX_BYTES, DEFAULT_BASE_S_MAX_BYTES + slack)
+                if only_05_prep
+                else DEFAULT_BASE_S_MAX_BYTES
+            )
+
+            while True:
+                five_res = render_five_arm_evidence_blocks(
+                    model=model,
+                    task_id=tid,
+                    ranker=ranker_name,
+                    k=k_val,
+                    locations=list(lpair_e4.locations),
+                    base_relations=nd_base_relations,
+                    comparison_bundle=cmp_bundle,
+                    heuristics_bundle=heur_bundle,
+                    fact_refs_by_id=refs_by_id,
+                    total_max_bytes=DEFAULT_TOTAL_MAX_BYTES,
+                    base_s_max_bytes=eff_base_s,
+                    max_questions=DEFAULT_MAX_QUESTIONS,
+                )
+                if (
+                    not five_res.audit_errors
+                    and len(five_res.rendered_repo_facts) >= base_repo_cnt
+                    and len(five_res.rendered_cs_questions) >= base_cs_cnt
+                ):
+                    break
+                if eff_base_s <= DEFAULT_BASE_S_MAX_BYTES:
+                    break
+                eff_base_s = max(DEFAULT_BASE_S_MAX_BYTES, eff_base_s - 64)
+
+            t9d_chk = audit_single_config_bytes(
+                arm_texts=five_res.arm_texts,
+                expected_locations=list(lpair_e4.locations),
+                expected_locations_sha256=lpair_e4.locations_sha256,
+                displayed_candidate_ids=disp_ids,
+                base_relations=nd_base_relations,
+                comparison_bundle=cmp_bundle,
+                heuristics_bundle=heur_bundle,
+                fact_refs_by_id=refs_by_id,
+                model=model,
+                task_id=tid,
+                ranker=ranker_name,
+                k=k_val,
+                total_max_bytes=DEFAULT_TOTAL_MAX_BYTES,
+                base_s_max_bytes=eff_base_s,
+                max_questions=DEFAULT_MAX_QUESTIONS,
+            )
+            if t9d_chk["errors"]:
+                errors_out.append(f"{var_tag}:{model}:{tid}:t9d:{t9d_chk['errors'][:2]}")
+
+            s_packed_rels: list[dict[str, Any]] = []
+            if five_res.arm_texts["S"]:
+                s_json_str = five_res.arm_texts["S"].split("```json\n", 1)[1].split("\n```", 1)[0]
+                s_packed_rels = list(json.loads(s_json_str).get("relations") or [])
+            prep_packed = [r for r in s_packed_rels if r.get("category") == "05_PREP_FIXTURE_SCOPE"]
+            audit_stats.append(
+                {
+                    "variant": var_tag,
+                    "model": model,
+                    "task_id": tid,
+                    "eff_base_s_max_bytes": eff_base_s,
+                    "s_bytes": five_res.arm_bytes["S"],
+                    "s_repo_cs_bytes": five_res.arm_bytes["S+Repo+CS"],
+                    "packed_05_prep_count": len(prep_packed),
+                }
+            )
+            manifests_out.append(
+                {
+                    "variant": var_tag,
+                    "record": {
+                        "renderer_version": CONSTRAINT_RENDERER_VERSION,
+                        "model": model,
+                        "task_id": tid,
+                        "ranker": ranker_name,
+                        "k": k_val,
+                        "max_bytes": DEFAULT_TOTAL_MAX_BYTES,
+                        "base_s_max_bytes": eff_base_s,
+                        "base_sha": base_sha,
+                        "tree_sha256": idx.tree_sha256,
+                        "task_md_sha256": tmd_sha,
+                        "p0_sha256": p0_sha,
+                        "locations_sha256": five_res.locations_sha256,
+                        "base_relations_sha256": five_res.base_relations_sha256,
+                        "displayed_candidate_ids": disp_ids,
+                        "arm_bytes": five_res.arm_bytes,
+                        "arm_sha256": five_res.arm_sha256,
+                        "section_offsets": five_res.section_offsets,
+                        "rendered_repo_facts": five_res.rendered_repo_facts,
+                        "rendered_cs_questions": five_res.rendered_cs_questions,
+                        "audit_errors": five_res.audit_errors,
+                    },
+                }
+            )
+            arms_out.append(
+                {
+                    "variant": var_tag,
+                    "record": {
+                        "model": model,
+                        "task_id": tid,
+                        "ranker": ranker_name,
+                        "k": k_val,
+                        "arm_texts": five_res.arm_texts,
+                        "arm_sha256": five_res.arm_sha256,
+                    },
+                }
+            )
+
+    return {"task_id": tid, "manifests": manifests_out, "arms": arms_out, "audit_stats": audit_stats, "errors": errors_out}
+
+
+def prepare_nd_w6_stage2_bundles(
+    *,
+    output_root: Path = DEFAULT_W6_STAGE2_ROOT,
+    workers: int = 16,
+) -> dict[str, Any]:
+    """Prepare strict `no_delta_reuse` + leftover-slack `W6_{8,6}_S_E4_ND` materials without touching `shared/` or base materials."""
+    w6_lists: dict[tuple[str, str, int], list[str]] = {}
+    for ln in SEALED_W6_LISTS_JSONL.read_text(encoding="utf-8").splitlines():
+        if ln.strip():
+            r = json.loads(ln)
+            kv = int(r["n_budget"])
+            if kv in (6, 8):
+                w6_lists[(str(r["model"]), str(r["task_id"]), kv)] = list(dict.fromkeys(r["displayed_ids"]))
+
+    seals_by_m: dict[str, dict[str, dict[str, Any]]] = {}
+    tdir_by_tid: dict[str, Path] = {}
+    bsha_by_tid: dict[str, str] = {}
+    for m in MODELS:
+        m_s1 = DEFAULT_STAGE1_ROOT / m
+        seals_by_m[m] = {
+            str(r["task_id"]): r
+            for r in (
+                json.loads(ln)
+                for ln in (m_s1 / "native-train-seals.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            )
+        }
+        for sub in ("train157__A_stage1", "train_neg40__A_stage1"):
+            for tgt in read_json(m_s1 / sub / "plan.json").get("targets") or []:
+                tid = str(tgt["task_id"])
+                tdir_by_tid.setdefault(tid, Path(tgt["task_dir"]))
+                if not bsha_by_tid.get(tid):
+                    srec = seals_by_m[m].get(tid) or {}
+                    bsha_by_tid[tid] = str(srec.get("base_sha") or tgt.get("base_sha") or "")
+
+    jobs = []
+    for tid in sorted(tdir_by_tid.keys()):
+        pm_cfg: dict[str, Any] = {}
+        for m in MODELS:
+            srec = seals_by_m[m].get(tid)
+            if not srec or not srec.get("sealed"):
+                continue
+            p0 = list(srec.get("canonical_p0") or [])
+            p0_sha = hashlib.sha256(json.dumps(p0, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+            pm_cfg[m] = {"canonical_p0": p0, "p0_sha256": p0_sha, "lists_by_k": {8: w6_lists[(m, tid, 8)], 6: w6_lists[(m, tid, 6)]}}
+        if pm_cfg:
+            jobs.append((tid, str(tdir_by_tid[tid]), bsha_by_tid[tid], pm_cfg, str(DEFAULT_SOURCE_INDEX_CACHE)))
+
+    with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        worker_outs = list(pool.map(_render_nd_task_worker, jobs))
+
+    all_errors = [e for wo in worker_outs for e in wo["errors"]]
+    if all_errors:
+        raise RuntimeError(f"ND render + T9d audit failed ({len(all_errors)} errors): {all_errors[:5]}")
+
+    fact_refs_path = output_root / "shared" / "fact-refs.jsonl"
+    out_summary: dict[str, Any] = {"schema": "v52-w6-s-e4-nd-preflight-v1", "created_at": now_utc(), "variants": {}}
+
+    for var_tag, ranker_name, k_val, base_var in ND_VARIANT_SPECS:
+        v_dir = output_root / "materials" / var_tag
+        v_dir.mkdir(parents=True, exist_ok=True)
+        man_p = v_dir / "prompt-manifest.jsonl"
+        arms_p = v_dir / "arms-text.jsonl"
+        with man_p.open("w", encoding="utf-8") as fm, arms_p.open("w", encoding="utf-8") as fa:
+            for wo in worker_outs:
+                for m_entry in wo["manifests"]:
+                    if m_entry["variant"] == var_tag:
+                        fm.write(json.dumps(m_entry["record"], ensure_ascii=False, sort_keys=True) + "\n")
+                for a_entry in wo["arms"]:
+                    if a_entry["variant"] == var_tag:
+                        fa.write(json.dumps(a_entry["record"], ensure_ascii=False, sort_keys=True) + "\n")
+
+        v_stats = [st for wo in worker_outs for st in wo["audit_stats"] if st["variant"] == var_tag]
+        t9d_p = v_dir / "delivery-audit-v3.json"
+        write_json(
+            t9d_p,
+            {
+                "schema": "v515-t9d-delivery-audit-v3",
+                "created_at": now_utc(),
+                "variant": var_tag,
+                "ranker": ranker_name,
+                "k": k_val,
+                "include_prep_fixture_scope": True,
+                "no_delta_reuse": True,
+                "passed": True,
+                "audited_configs": len(v_stats),
+                "failed_configs": 0,
+                "arms_text_sha256": sha256_file(arms_p),
+                "prompt_manifest_sha256": sha256_file(man_p),
+            },
+        )
+
+        out_summary["variants"][var_tag] = {
+            "tasks_with_05_prep_all": sum(1 for st in v_stats if st["packed_05_prep_count"] > 0),
+            "total_05_prep_relations_all": sum(st["packed_05_prep_count"] for st in v_stats),
+            "models": {},
+        }
+        for m in MODELS:
+            m_mat_dir = v_dir / m
+            nd_plan = prepare_v52_single_arm_materials(
+                stage1_model_root=DEFAULT_STAGE1_ROOT / m,
+                prompt_manifest_jsonl=man_p,
+                arms_text_jsonl=arms_p,
+                t9d_audit_json=t9d_p,
+                sanitized_v52_gate_csv=FROZEN_SANITIZED_GATE_CSV,
+                output_dir=m_mat_dir,
+                model_profile=m,
+                fact_refs_jsonl=fact_refs_path,
+                ranker=ranker_name,
+                k=k_val,
+                include_prep_fixture_scope_hint=True,
+                prep_fixture_scope_no_delta_reuse=True,
+            )
+            base_plan = read_json(output_root / "materials" / base_var / m / "v52-plan.json")
+            base_sha_by_tid = {it["task_id"]: it["prompt_sha256_by_arm"][V52_SINGLE_ARM] for it in base_plan["items"]}
+            delta_tids: list[str] = []
+            reused_tids: list[str] = []
+            for it in nd_plan["items"]:
+                tid = it["task_id"]
+                if it["prompt_sha256_by_arm"][V52_SINGLE_ARM] != base_sha_by_tid[tid]:
+                    delta_tids.append(tid)
+                else:
+                    reused_tids.append(tid)
+            delta_ids_p = m_mat_dir / "delta-pilot-ids.json"
+            write_json(delta_ids_p, delta_tids)
+            pre_delta = preflight_v52_single_arm_run(
+                plan_path=m_mat_dir / "v52-plan.json",
+                pilot_ids_path=delta_ids_p,
+                model_profile=m,
+                max_runs=110,
+                max_parallel=2,
+                slot_base=(10 if m == "deepseek-flash" else 30),
+                require_credentials=True,
+            )
+            out_summary["variants"][var_tag]["models"][m] = {
+                "total_triggered": len(nd_plan["items"]),
+                "delta_e4_tasks_to_run": len(delta_tids),
+                "byte_identical_no_delta_reused": len(reused_tids),
+                "delta_pilot_ids": delta_tids,
+                "delta_preflight": pre_delta["status"],
+            }
+    return out_summary
+
+
+def compose_nd_w6_stage2_runs(
+    *,
+    stage2_root: Path = DEFAULT_W6_STAGE2_ROOT,
+    variant: str,
+    model_profile: str,
+) -> dict[str, Any]:
+    """Compose complete triggered `v52-runs.jsonl` for `W6_{8,6}_S_E4_ND` from live delta runs + SHA-verified `no_delta_reuse` base runs."""
+    spec_map = {v[0]: v[3] for v in ND_VARIANT_SPECS}
+    if variant not in spec_map:
+        raise ValueError(f"Unknown ND variant: {variant}")
+    base_var = spec_map[variant]
+    nd_plan = read_json(stage2_root / "materials" / variant / model_profile / "v52-plan.json")
+    delta_tids = set(read_json(stage2_root / "materials" / variant / model_profile / "delta-pilot-ids.json"))
+
+    base_runs = {
+        json.loads(ln)["task_id"]: json.loads(ln)
+        for ln in (stage2_root / "runs" / base_var / model_profile / "v52-runs.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    }
+    delta_runs = {
+        json.loads(ln)["task_id"]: json.loads(ln)
+        for ln in (stage2_root / "runs-delta" / variant / model_profile / "v52-runs.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    }
+
+    out_dir = stage2_root / "runs" / variant / model_profile
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_f = out_dir / "v52-runs.jsonl"
+    composed_rows: list[dict[str, Any]] = []
+    for it in nd_plan["items"]:
+        tid = it["task_id"]
+        exp_sha = it["prompt_sha256_by_arm"][V52_SINGLE_ARM]
+        if tid in delta_tids:
+            row = delta_runs[tid]
+        else:
+            row = base_runs[tid]
+        act_sha = row["arms"][V52_SINGLE_ARM]["prompt_sha256"]
+        if act_sha != exp_sha:
+            raise RuntimeError(f"SHA-256 mismatch composing ({variant}, {model_profile}, {tid}): expected {exp_sha}, got {act_sha}")
+        composed_rows.append(row)
+
+    with out_f.open("w", encoding="utf-8") as fh:
+        for r in composed_rows:
+            fh.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
+
+    return {
+        "variant": variant,
+        "model_profile": model_profile,
+        "total_composed": len(composed_rows),
+        "live_delta_runs": len(delta_tids),
+        "sha_verified_no_delta_reused": len(composed_rows) - len(delta_tids),
+        "output_jsonl": str(out_f),
+    }
+
+
 def _main() -> int:
     ap = argparse.ArgumentParser(description="v5.2 W6 & S+E4 Stage-2 material builder, auditor, and evaluator")
-    ap.add_argument("cmd", choices=("prepare", "evaluate"))
+    ap.add_argument("cmd", choices=("prepare", "prepare-nd", "compose-nd", "evaluate"))
     ap.add_argument("--stage2-root", type=Path, default=DEFAULT_W6_STAGE2_ROOT)
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--output-dir", type=Path, default=None)
+    ap.add_argument("--variant", default=None)
+    ap.add_argument("--model-profile", default=None)
     args = ap.parse_args()
 
     if args.cmd == "prepare":
         rep = prepare_all_w6_stage2_bundles(output_root=args.stage2_root, workers=args.workers)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "prepare-nd":
+        rep = prepare_nd_w6_stage2_bundles(output_root=args.stage2_root, workers=args.workers)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "compose-nd":
+        if not args.variant or not args.model_profile:
+            ap.error("--variant and --model-profile are required for compose-nd")
+        rep = compose_nd_w6_stage2_runs(stage2_root=args.stage2_root, variant=args.variant, model_profile=args.model_profile)
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0
 
