@@ -1488,3 +1488,90 @@ def extract_task_evidence(
         groups=[g for g in groups if g.entry_paths != ["contrastive_sibling_probe"]],
         diagnostics=diag,
     )
+
+
+def ensure_bundle_covers_candidates(
+    *,
+    bundle: TaskEvidenceBundle,
+    task_markdown: str,
+    index: RepoSourceIndex,
+    candidate_ids: list[str] | tuple[str, ...],
+    canonical_p0: list[str] | None = None,
+) -> TaskEvidenceBundle:
+    """On-demand `StaticFact` projection bridge for out-of-`D` Top-N candidates (e.g. `W6@8` / `W6@6`).
+
+    Inspects only those IDs in `candidate_ids` that are present in `index.tests_by_id`
+    but missing from `bundle.groups`, preserving every original `D` group and rank.
+    Returns `bundle` unchanged when all requested IDs are already covered.
+    """
+    existing_ids = {g.test_id for g in bundle.groups}
+    needed_ids = [
+        cid
+        for cid in dict.fromkeys(candidate_ids)
+        if cid not in existing_ids and cid in index.tests_by_id
+    ]
+    if not needed_ids:
+        return bundle
+
+    clues = extract_task_clues(task_markdown)
+    _, matched_prod_defs = _discover_dual_path_candidates(index, clues, canonical_p0=canonical_p0)
+
+    ast_by_file: dict[str, ast.Module] = {}
+    file_lines_cache: dict[str, list[str]] = {}
+    extra_groups: list[CandidateEvidenceGroup] = []
+
+    for cid in needed_ids:
+        t_meta = index.tests_by_id[cid]
+        rel = t_meta["rel_path"]
+        if rel not in ast_by_file:
+            fpath = index.repo_root / rel
+            if not fpath.is_file():
+                continue
+            raw = fpath.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != index.file_hashes.get(rel):
+                continue
+            src = raw.decode("utf-8", errors="replace")
+            file_lines_cache[rel] = src.splitlines()
+            try:
+                ast_by_file[rel] = ast.parse(src)
+            except SyntaxError:
+                continue
+        tree = ast_by_file.get(rel)
+        if tree is None:
+            continue
+        grp = _deep_inspect_test_method(
+            index,
+            clues,
+            t_meta,
+            tree,
+            file_lines_cache,
+            matched_prod_defs,
+            ["w6_out_of_d_projection"],
+            0.0,
+        )
+        extra_groups.append(grp)
+
+    if not extra_groups:
+        return bundle
+
+    merged_groups = [
+        CandidateEvidenceGroup(**{**g.__dict__}) for g in bundle.groups
+    ] + extra_groups
+    _attach_contrastive_siblings(merged_groups)
+
+    pool_seen = set(bundle.candidate_pool_ids)
+    merged_pool_ids = list(bundle.candidate_pool_ids) + [
+        g.test_id for g in extra_groups if g.test_id not in pool_seen
+    ]
+    merged_diag = dict(bundle.diagnostics)
+    merged_diag["out_of_d_projected_count"] = len(extra_groups)
+
+    return TaskEvidenceBundle(
+        task_id=bundle.task_id,
+        tree_sha256=bundle.tree_sha256,
+        analyzer_version=bundle.analyzer_version,
+        clues=bundle.clues,
+        candidate_pool_ids=merged_pool_ids,
+        groups=merged_groups,
+        diagnostics=merged_diag,
+    )

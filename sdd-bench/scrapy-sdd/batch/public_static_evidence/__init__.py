@@ -10,7 +10,7 @@ ANALYZER_VERSION = "public-static-evidence-v5.1.4"
 
 from .task_clues import TaskClues, extract_task_clues
 from .source_index import RepoSourceIndex, build_or_load_source_index
-from .analyzers import TaskEvidenceBundle, extract_task_evidence
+from .analyzers import TaskEvidenceBundle, ensure_bundle_covers_candidates, extract_task_evidence
 from .renderer import RenderedEvidencePair, render_equal_source_ls_pair
 from .location_renderer import (
     EVIDENCE_MODE_LOCATIONS_RELATIONS,
@@ -91,6 +91,7 @@ __all__ = [
     "RepoSourceIndex",
     "build_or_load_source_index",
     "TaskEvidenceBundle",
+    "ensure_bundle_covers_candidates",
     "extract_task_evidence",
     "RenderedEvidencePair",
     "render_equal_source_ls_pair",

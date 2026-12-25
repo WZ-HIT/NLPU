@@ -26,7 +26,13 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .analyzers import CandidateEvidenceGroup, StaticFact, TaskEvidenceBundle, _find_ast_test_node
+from .analyzers import (
+    CandidateEvidenceGroup,
+    StaticFact,
+    TaskEvidenceBundle,
+    _find_ast_test_node,
+    ensure_bundle_covers_candidates,
+)
 from .renderer import evaluate_v51_trigger
 from .source_index import RepoSourceIndex
 
@@ -861,13 +867,24 @@ def render_location_pair(
     max_groups: int = DEFAULT_MAX_GROUPS,
     max_bytes: int = DEFAULT_MAX_BYTES,
     ordered_candidate_ids: list[str] | None = None,
+    project_out_of_d_task_markdown: str | None = None,
 ) -> RenderedLocationPair:
     """Single entry point generating `locations-relations-v1` evidence for arms `L` and `S`.
 
     When `ordered_candidate_ids` is supplied (T6a), candidates are projected STRICTLY in that
     order from frozen `bundle.groups` without ever reverting to the original `D` rank.
+    When `project_out_of_d_task_markdown` is provided (W6 out-of-`D` bridge), any candidate in
+    `ordered_candidate_ids` outside `bundle.groups` is deep-inspected on demand against `index`.
     """
     p0_list = list(canonical_p0 or [])
+    if ordered_candidate_ids is not None and project_out_of_d_task_markdown is not None:
+        bundle = ensure_bundle_covers_candidates(
+            bundle=bundle,
+            task_markdown=project_out_of_d_task_markdown,
+            index=index,
+            candidate_ids=list(ordered_candidate_ids),
+            canonical_p0=p0_list,
+        )
     p0_set = set(p0_list)
     pre_display_trigger = evaluate_v51_trigger(bundle, p0_list, allowed_candidate_ids=None)
 
