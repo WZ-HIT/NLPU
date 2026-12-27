@@ -928,6 +928,11 @@ def prepare_v52_single_arm_materials(
     router_policy_name: str = "R3_DualLayer_v52",
     include_prep_fixture_scope_hint: bool = False,
     prep_fixture_scope_no_delta_reuse: bool = False,
+    seals_jsonl_override: Path | None = None,
+    split_subdirs: tuple[tuple[str, str], ...] = (
+        ("train157__A_stage1", "train_pos157"),
+        ("train_neg40__A_stage1", "train_neg40"),
+    ),
 ) -> dict[str, Any]:
     """Prepare single-arm `v5.2` (`T13a + T13b` on frozen `Q0` evidence) prompts & plan (`0` live model calls)."""
     spec = resolve_model_profile(model_profile)
@@ -952,7 +957,7 @@ def prepare_v52_single_arm_materials(
     )
     selected_tids = list(routed_by_tid.keys())
 
-    seals_f = stage1_model_root / "native-train-seals.jsonl"
+    seals_f = seals_jsonl_override or (stage1_model_root / "native-train-seals.jsonl")
     if not seals_f.is_file():
         raise FileNotFoundError(f"Missing sealed P0 file: {seals_f}")
     seals_by_tid: dict[str, dict[str, Any]] = {}
@@ -963,7 +968,7 @@ def prepare_v52_single_arm_materials(
 
     target_meta_by_tid: dict[str, dict[str, Any]] = {}
     dataset_by_tid: dict[str, str] = {}
-    for sub, dname in (("train157__A_stage1", "train_pos157"), ("train_neg40__A_stage1", "train_neg40")):
+    for sub, dname in split_subdirs:
         pf = stage1_model_root / sub / "plan.json"
         if pf.is_file():
             for tgt in read_json(pf).get("targets") or []:
@@ -1004,8 +1009,9 @@ def prepare_v52_single_arm_materials(
         if seal_rec.get("model_profile") != spec.profile_name:
             raise RuntimeError(f"Cross-model P0 rejected for {tid}: {seal_rec.get('model_profile')}")
         dset = dataset_by_tid.get(tid) or str(seal_rec.get("dataset") or "")
-        if dset not in ALLOWED_TRAIN_DATASETS:
-            raise RuntimeError(f"Illegal partition {dset!r} for {tid}; training partitions only")
+        allowed_partitions = {dname for _, dname in split_subdirs} | set(ALLOWED_TRAIN_DATASETS)
+        if dset not in allowed_partitions:
+            raise RuntimeError(f"Illegal partition {dset!r} for {tid}; allowed={sorted(allowed_partitions)}")
         if tid not in target_meta_by_tid or tid not in man_by_tid or tid not in arms_by_tid:
             raise KeyError(f"Missing Stage-1 metadata or frozen Q0 manifest/arms for ({spec.profile_name}, {tid})")
 

@@ -74,6 +74,7 @@ RATES_PER_1M: dict[str, tuple[float, float, float]] = {
     "deepseek-flash": (0.28, 0.028, 0.42),
     "glm-5-3-flash": (0.15, 0.030, 0.45),
 }
+ALLOWED_DEV_OOS_DATASETS: frozenset[str] = frozenset({"dev_pos33", "dev_neg30"})
 
 
 def preflight_v52_single_arm_run(
@@ -87,6 +88,7 @@ def preflight_v52_single_arm_run(
     expected_plan_sha256: str | None = None,
     expected_pilot_ids_sha256: str | None = None,
     require_credentials: bool = False,
+    allow_dev_oos: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed preflight validating `v52-plan.json`, prompt SHA-256s, T9d binding, budget cap, and credentials."""
     if not _is_strict_int(max_runs) or max_runs <= 0:
@@ -160,8 +162,13 @@ def preflight_v52_single_arm_run(
             raise KeyError(f"Pilot task_id {tid!r} not found in {plan_path}")
         it = items_by_tid[tid]
         dset = str(it.get("dataset") or "")
-        if dset not in ALLOWED_TRAIN_DATASETS:
-            raise RuntimeError(f"Illegal dataset partition {dset!r} for {tid}; training partitions only")
+        allowed_dsets = (
+            (set(ALLOWED_TRAIN_DATASETS) | set(ALLOWED_DEV_OOS_DATASETS))
+            if allow_dev_oos
+            else set(ALLOWED_TRAIN_DATASETS)
+        )
+        if dset not in allowed_dsets:
+            raise RuntimeError(f"Illegal dataset partition {dset!r} for {tid}; allowed={sorted(allowed_dsets)}")
         if str(it.get("routed_evidence_arm") or "") not in ALLOWED_ROUTED_EVIDENCE_ARMS:
             raise RuntimeError(f"Illegal routed_evidence_arm for {tid}: {it.get('routed_evidence_arm')!r}")
         p0_bytes = json.dumps(list(it.get("canonical_p0") or []), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -230,6 +237,7 @@ def execute_v52_single_arm(
     expected_pilot_ids_sha256: str | None = None,
     public_features_jsonl: Path | None = DEFAULT_PUBLIC_FEATURES,
     source_index_cache_dir: Path | None = DEFAULT_SOURCE_INDEX_CACHE,
+    allow_dev_oos: bool = False,
     executor_fn: ArmExecutorFn | None = None,
 ) -> dict[str, Any]:
     """Run (or preflight-only) single-arm `v5.2` Stage-2 verification with atomic ledger resume."""
@@ -243,6 +251,7 @@ def execute_v52_single_arm(
         expected_plan_sha256=expected_plan_sha256,
         expected_pilot_ids_sha256=expected_pilot_ids_sha256,
         require_credentials=(authorize_live and executor_fn is None),
+        allow_dev_oos=allow_dev_oos,
     )
     if not authorize_live:
         return {
@@ -994,6 +1003,8 @@ def _main() -> int:
     parser.add_argument("--expected-plan-sha256", default=None)
     parser.add_argument("--expected-pilot-ids-sha256", default=None)
     parser.add_argument("--public-features", type=Path, default=DEFAULT_PUBLIC_FEATURES)
+    parser.add_argument("--source-index-cache", type=Path, default=DEFAULT_SOURCE_INDEX_CACHE)
+    parser.add_argument("--allow-dev-oos", action="store_true")
     parser.add_argument("--authorize-live-models", action="store_true")
     args = parser.parse_args()
 
@@ -1017,6 +1028,8 @@ def _main() -> int:
         expected_plan_sha256=args.expected_plan_sha256,
         expected_pilot_ids_sha256=args.expected_pilot_ids_sha256,
         public_features_jsonl=args.public_features,
+        source_index_cache_dir=args.source_index_cache,
+        allow_dev_oos=args.allow_dev_oos,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

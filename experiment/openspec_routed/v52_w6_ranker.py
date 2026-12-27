@@ -20,13 +20,190 @@ Design invariants:
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import math
 from operator import mul
+from pathlib import Path
+import re
 from typing import Any, Sequence
 
 WIDTHS_N: tuple[int, ...] = (4, 6, 8, 12)
 POOL_RRF_K: float = 60.0
 W6_POLICY_NAME: str = "tn3n_w6_strict_zero_fnslip_rankband_freeslot"
+
+
+def compute_eqrrf_5channel_ranks(
+    index: Any,
+    clues: Any,
+    canonical_p0: list[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Compute zero-oracle 5-channel Equal-Weight Reciprocal Rank Fusion (`EqRRF`, k=60) over `index.all_tests`."""
+    from public_static_evidence.analyzers import _bm25_prose_top_k  # type: ignore
+
+    explicit_leaves: dict[str, dict[str, Any]] = {}
+    matched_prod_defs: dict[str, list[dict[str, Any]]] = {}
+    for item in clues.explicit_symbols:
+        sym = item["symbol"]
+        leaf = sym.rsplit(".", 1)[-1].lower()
+        if len(leaf) >= 3:
+            explicit_leaves.setdefault(leaf, item)
+            pdefs = index.prod_by_leaf_lower.get(leaf)
+            if pdefs:
+                matched_prod_defs[leaf] = pdefs[:8]
+    for inf in clues.inferred_symbol_stems:
+        st = inf["stem"].lower()
+        for pleaf, pdefs in index.prod_by_leaf_lower.items():
+            if pleaf.startswith(st) and len(pleaf) <= len(st) + 4:
+                matched_prod_defs.setdefault(pleaf, pdefs[:6])
+                explicit_leaves.setdefault(
+                    pleaf, {"symbol": pdefs[0]["leaf"], "source": "inferred_stem", "span": inf["span"]}
+                )
+    if canonical_p0:
+        default_sp = (
+            clues.explicit_symbols[0]["span"]
+            if clues.explicit_symbols
+            else {"line_start": 1, "line_end": 1, "quote": ""}
+        )
+        p0_prod_freq: Counter[str] = Counter()
+        for pid in canonical_p0:
+            t_m = index.tests_by_id.get(pid)
+            if not t_m:
+                continue
+            for lf in t_m.get("called_leaves") or []:
+                lf_low = lf.lower()
+                if len(lf_low) >= 4 and lf_low in index.prod_by_leaf_lower:
+                    callers_cnt = len(index.tests_by_called_leaf_lower.get(lf_low) or [])
+                    if 1 <= callers_cnt <= 180:
+                        p0_prod_freq[lf_low] += 1
+        for lf_low, _cnt in p0_prod_freq.most_common(6):
+            pdefs = index.prod_by_leaf_lower.get(lf_low) or []
+            if pdefs:
+                matched_prod_defs.setdefault(lf_low, pdefs[:6])
+                explicit_leaves.setdefault(
+                    lf_low, {"symbol": pdefs[0]["leaf"], "source": "p0_inferred_anchor", "span": default_sp}
+                )
+
+    ch_call_sc: dict[str, float] = defaultdict(float)
+    for leaf_low, clue_meta in explicit_leaves.items():
+        weight = 6.5 if leaf_low in matched_prod_defs else 4.0
+        if clue_meta.get("source") == "inferred_stem":
+            weight *= 0.8
+        callers = index.tests_by_called_leaf_lower.get(leaf_low) or []
+        idf = 1.0 if len(callers) <= 25 else (0.55 if len(callers) <= 120 else 0.22)
+        for tid in callers:
+            ch_call_sc[tid] += weight * idf
+
+    explicit_file_stems: set[str] = set()
+    for p_item in clues.explicit_paths:
+        stem = re.sub(r"^test_|_test$", "", Path(p_item["path"]).stem.lower())
+        if len(stem) >= 3 and stem not in {"init", "__init__", "base", "common", "utils", "tests"}:
+            explicit_file_stems.add(stem)
+
+    kw_set = set(clues.keywords[:24])
+    kwarg_names = {x["param"].lower() for x in clues.explicit_kwargs}
+    kwarg_vals = {x["value"].lower() for x in clues.explicit_kwargs if len(x["value"]) >= 2}
+    exc_names = {x["name"].lower() for x in clues.exceptions_and_warnings}
+    guard_tokens = {x["guard"].lower() for x in clues.backends_and_guards}
+    pred_ids = {p["predicate_id"] for p in clues.boundary_predicates}
+    want_ns = any(k in kw_set for k in ("__lazy_modules__", "lazy", "import", "serializable", "__all__"))
+
+    ch_path_sc: dict[str, float] = defaultdict(float)
+    ch_kw_sc: dict[str, float] = defaultdict(float)
+    ch_guard_sc: dict[str, float] = defaultdict(float)
+
+    for t in index.all_tests:
+        tid = t["test_id"]
+        rel_low = t["rel_path"].lower()
+        q_low = t["qual_name"].lower()
+
+        p_sc = 0.0
+        for p_item in clues.explicit_paths:
+            if rel_low.endswith(p_item["path"].lower()):
+                p_sc += 10.0
+        for st in explicit_file_stems:
+            if st in rel_low:
+                p_sc += 3.5
+        for leaf_low, c_meta in explicit_leaves.items():
+            if len(leaf_low) >= 4 and (leaf_low in q_low or leaf_low in rel_low):
+                p_sc += 4.5 if c_meta.get("source") in {"backtick_call", "call_expr", "backtick_ident"} else 2.6
+        if kw_set:
+            toks = set(re.findall(r"[a-z0-9]{3,}", f"{rel_low} {q_low}"))
+            ov = kw_set & toks
+            if ov:
+                p_sc += 1.0 * min(5, len(ov))
+        if p_sc > 0.0:
+            ch_path_sc[tid] = p_sc
+
+        k_sc = 0.0
+        if "SINGLE_LINE_NO_TRAILING_NEWLINE" in pred_ids and t.get("has_single_line_no_nl_str"):
+            k_sc += 4.8
+        if "DUPLICATE_OR_MANGLED_KEYS" in pred_ids and t.get("has_dup_csv_or_mangled_key"):
+            k_sc += 3.5
+        if "NUMERIC_TYPE_OR_SCALAR_VALIDATION" in pred_ids and t.get("has_float_int_literal"):
+            k_sc += 4.2
+        t_kws = {k.lower() for k in t["kw_names"]}
+        kw_ov = kwarg_names & t_kws
+        if kw_ov:
+            k_sc += 2.2 * len(kw_ov)
+        if kwarg_vals:
+            t_strs_low = " ".join(t["str_samples"]).lower()
+            if any(v in t_strs_low for v in kwarg_vals):
+                k_sc += 2.0
+        if k_sc > 0.0:
+            ch_kw_sc[tid] = k_sc
+
+        g_sc = 0.0
+        if exc_names and (exc_names & {x.lower() for x in t["raises_warns"]}):
+            g_sc += 3.0
+        if guard_tokens:
+            decs_low = " ".join(t["decorators"]).lower()
+            args_low = " ".join([*t["direct_usefixtures"], *t["arg_names"]]).lower()
+            if any(gt in decs_low or gt in args_low for gt in guard_tokens):
+                g_sc += 4.0
+        if want_ns and t.get("has_namespace_dict"):
+            g_sc += 4.8
+        if g_sc > 0.0:
+            ch_guard_sc[tid] = g_sc
+
+    bm25_top = _bm25_prose_top_k(index, clues, top_k=150)
+    ch_bm25_sc = {tid: float(bsc) for tid, bsc in bm25_top if bsc > 0.0}
+
+    def _to_ranks(sc_map: dict[str, float], cap: int = 200) -> dict[str, int]:
+        ordered = sorted(sc_map.items(), key=lambda kv: (-kv[1], kv[0]))[:cap]
+        return {tid: r_idx for r_idx, (tid, _) in enumerate(ordered, start=1)}
+
+    r_call = _to_ranks(ch_call_sc, 200)
+    r_path = _to_ranks(ch_path_sc, 200)
+    r_kw = _to_ranks(ch_kw_sc, 200)
+    r_guard = _to_ranks(ch_guard_sc, 200)
+    r_bm25 = _to_ranks(ch_bm25_sc, 150)
+
+    all_hit_tids = set(r_call) | set(r_path) | set(r_kw) | set(r_guard) | set(r_bm25)
+    rrf_entries: list[tuple[float, int, str]] = []
+    per_tid_meta: dict[str, dict[str, Any]] = {}
+    for tid in all_hit_tids:
+        rrf_val = 0.0
+        n_hit = 0
+        for rmap in (r_call, r_path, r_kw, r_guard, r_bm25):
+            rk = rmap.get(tid)
+            if rk is not None:
+                rrf_val += 1.0 / (POOL_RRF_K + rk)
+                n_hit += 1
+        rrf_entries.append((rrf_val, n_hit, tid))
+        per_tid_meta[tid] = {
+            "eqrrf_score": round(rrf_val, 8),
+            "eqrrf_channels_hit": n_hit,
+            "ch_call_rank": r_call.get(tid, 999),
+            "ch_path_rank": r_path.get(tid, 999),
+            "ch_kwarg_rank": r_kw.get(tid, 999),
+            "ch_guard_rank": r_guard.get(tid, 999),
+            "ch_bm25_rank": r_bm25.get(tid, 999),
+        }
+
+    rrf_entries.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    for full_rk, (_, _, tid) in enumerate(rrf_entries, start=1):
+        per_tid_meta[tid]["eqrrf_full_rank"] = full_rk
+    return per_tid_meta, matched_prod_defs
 
 
 def _sigmoid(z: float) -> float:
