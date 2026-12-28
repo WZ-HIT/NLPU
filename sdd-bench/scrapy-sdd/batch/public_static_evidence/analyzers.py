@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 from typing import Any
+import warnings
 
 from .source_index import RepoSourceIndex, dotted_expr, safe_unparse
 from .task_clues import TaskClues, extract_task_clues
@@ -1407,9 +1408,10 @@ def extract_task_evidence(
     index: RepoSourceIndex,
     canonical_p0: list[str] | None = None,
     max_deep_candidates: int = MAX_DEEP_CANDIDATES,
+    clues_override: TaskClues | None = None,
 ) -> TaskEvidenceBundle:
     """Zero-oracle forward static evidence extraction from public `task.md` + `RepoSourceIndex` (+ optional Stage-2 `P0`)."""
-    clues = extract_task_clues(task_markdown)
+    clues = clues_override if clues_override is not None else extract_task_clues(task_markdown)
     ranked_pool, matched_prod_defs = _discover_dual_path_candidates(index, clues, canonical_p0=canonical_p0)
 
     # Select top candidates + up to 2 same-file siblings of top-12 candidates for contrastive pairing
@@ -1440,7 +1442,9 @@ def extract_task_evidence(
         src = raw.decode("utf-8", errors="replace")
         file_lines_cache[rel] = src.splitlines()
         try:
-            ast_by_file[rel] = ast.parse(src)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast_by_file[rel] = ast.parse(src)
         except SyntaxError:
             continue
 
@@ -1533,7 +1537,9 @@ def ensure_bundle_covers_candidates(
             src = raw.decode("utf-8", errors="replace")
             file_lines_cache[rel] = src.splitlines()
             try:
-                ast_by_file[rel] = ast.parse(src)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    ast_by_file[rel] = ast.parse(src)
             except SyntaxError:
                 continue
         tree = ast_by_file.get(rel)
