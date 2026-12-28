@@ -28,7 +28,7 @@ from typing import Any
 
 from .task_clues import TaskClues
 
-ADDITION_VERIFIER_VERSION = "v52-method-addition-verifier-v1"
+ADDITION_VERIFIER_VERSION = "v52-method-addition-verifier-v1.1"
 
 
 @dataclass
@@ -46,6 +46,8 @@ class MethodAdditionVerdict:
     same_file_as_p0: bool
     same_file_add_count: int
     redundant_same_file_sibling: bool
+    task_contract_coupling: bool = False
+    true_param_or_shared_helper: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -113,7 +115,10 @@ def verify_candidate_additions(
     test_files = source_index.get("test_files") or {}
     disp_set = set(displayed_candidate_ids)
 
-    # Non-trivial F_* candidate indices (1-based into displayed_candidate_ids)
+    # Non-trivial F_* candidate indices (1-based into displayed_candidate_ids).
+    # All F_* templates describe repository/test structure independent of task.md,
+    # so `task_contract_coupling` relies strictly on task-bound AST clues while
+    # legacy `specific_contract_coupling` preserves `nontrivial_disp_ids`.
     nontrivial_disp_ids: set[str] = set()
     for f in rendered_repo_facts or []:
         tid_f = str(f.get("template_id") or "")
@@ -198,9 +203,12 @@ def verify_candidate_additions(
             or bool(d_row.get("ep_boundary_literal"))
             or bool(d_row.get("has_flowing_boundary"))
         )
-        in_place_param_or_helper = bool(
+        true_param_or_helper = bool(
             _has_parametrize_decorator(t_rec, d_row)
             or (d_row and bool(d_row.get("a_shared_check_only")))
+        )
+        in_place_param_or_helper = bool(
+            true_param_or_helper
             or (cid in nontrivial_disp_ids)
         )
 
@@ -214,8 +222,11 @@ def verify_candidate_additions(
         )
         uncovered_vs_p0 = bool(d_uncovered or new_target_leaf_vs_p0_file or (not p0_set))
 
+        task_contract_coupling = bool(
+            d_coupling or ast_kw_or_exc_hit or explicit_name_hit
+        )
         specific_coupling = bool(
-            d_coupling or ast_kw_or_exc_hit or (cid in nontrivial_disp_ids) or explicit_name_hit
+            task_contract_coupling or (cid in nontrivial_disp_ids)
         )
 
         # Also check callee overlap with P0 when task.md has zero explicit code symbols (e.g. 1C cross-module sweep)
@@ -309,6 +320,8 @@ def verify_candidate_additions(
                 same_file_as_p0=same_file_p0,
                 same_file_add_count=sf_count,
                 redundant_same_file_sibling=redundant_sibling,
+                task_contract_coupling=task_contract_coupling,
+                true_param_or_shared_helper=true_param_or_helper,
             )
         )
 

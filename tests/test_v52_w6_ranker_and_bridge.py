@@ -116,6 +116,18 @@ def _synthetic_task_entry(repo_fold: str, model_slot: str, fn_id: str) -> dict:
             "a_target_call_match": "exact_prod_binding",
             "b_has_explicit_task_kwarg": True,
         },
+        "tests/test_core.py::test_p0_tier1_shielded_tp": {
+            "in_orig_d": True,
+            "in_eqrrf_d": True,
+            "in_p0": True,
+            "qualified_review_hook": True,
+            "ch_call_rank": 1,
+            "raw_deep_rank": 1,
+            "b0_add_score": 0.0,
+            "b0_rev_score": 0.95,
+            "a_target_call_match": "exact_prod_binding",
+            "b_has_explicit_task_kwarg": True,
+        },
     }
     return {
         "repo_fold": repo_fold,
@@ -150,11 +162,14 @@ def test_w6_ranker_tiers_shield_and_width_invariants() -> None:
         "tests/test_core.py::test_p0_tier2_isolated_fp",
     ]
     assert "tests/test_core.py::test_p0_shielded_tp" not in tiered_rev
+    assert "tests/test_core.py::test_p0_tier1_shielded_tp" not in tiered_rev
 
     for n_w in (4, 6, 8, 12):
         add_ids, rev_ids = select_w6_topn_for_width(state, sample_task, n_budget=n_w)
         assert len(add_ids) + len(rev_ids) <= n_w
         assert set(add_ids).isdisjoint(set(rev_ids))
+        assert "tests/test_core.py::test_p0_shielded_tp" not in rev_ids
+        assert "tests/test_core.py::test_p0_tier1_shielded_tp" not in rev_ids
         ordered = build_w6_ordered_candidates(state, sample_task, n_budget=n_w)
         assert ordered == add_ids + rev_ids
 
@@ -341,17 +356,30 @@ def test_trailing_comma_repair_and_t12c_v2_w6_contract(tmp_path: Path) -> None:
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "engine.py").write_text(
         "def run_job(mode: str = 'fast', strict: bool = False) -> str:\n"
-        "    return mode\n",
+        "    return mode\n\n"
+        "def check_health() -> bool:\n"
+        "    return True\n",
         encoding="utf-8",
     )
     (tests_dir / "test_engine.py").write_text(
-        "from mypkg.engine import run_job\n\n"
+        "from mypkg.engine import check_health, run_job\n\n"
         "def test_run_job_p0_target():\n"
         "    assert run_job(mode='fast') == 'fast'\n\n"
         "def test_run_job_strict_kwarg():\n"
         "    assert run_job(mode='fast', strict=True) == 'fast'\n\n"
         "def test_run_job_env_only():\n"
-        "    assert run_job() == 'fast'\n",
+        "    assert run_job() == 'fast'\n\n"
+        "def test_check_health_uncoupled():\n"
+        "    assert check_health() is True\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_mro.py").write_text(
+        "from mypkg.engine import run_job\n\n"
+        "class TestBaseEngine:\n"
+        "    def test_base_strict_call(self):\n"
+        "        assert run_job(mode='fast', strict=True) == 'fast'\n\n"
+        "class TestSubEngine(TestBaseEngine):\n"
+        "    pass\n",
         encoding="utf-8",
     )
 
@@ -413,6 +441,103 @@ def test_trailing_comma_repair_and_t12c_v2_w6_contract(tmp_path: Path) -> None:
         "tests/test_engine.py::test_run_job_p0_target",
         "tests/test_engine.py::test_run_job_strict_kwarg",
     ]
+
+    # R1 invariant: ep_symbol_call == True P0 item is STILL protected when LLM reports `already_handles_behavior`
+    doc_ahb = {
+        **doc,
+        "structured_remove": [
+            {
+                **doc["structured_remove"][0],
+                "counterevidence_type": "already_handles_behavior",
+            }
+        ],
+    }
+    res_r1 = apply_v52_structured_delta(
+        repo_root=tmp_path,
+        canonical_p0=p0,
+        delta=doc_ahb,
+        task_markdown=task_md,
+        displayed_candidate_ids=displayed,
+        enable_t12c_verifier=True,
+        enable_t12c_v2_w6_contract=True,
+    )
+    assert res_r1["valid_remove"] == []
+    assert res_r1["t12c_rejected_remove"] == ["tests/test_engine.py::test_run_job_p0_target"]
+
+    # Non-vacuous R2b differential test on empty P0 + MRO inherited test ID canonicalization:
+    # Under a kwarg-free task_markdown ("output trimming", only `strict=True` is coupled when task names `strict`),
+    # let's test `task_md_no_kw` where `test_run_job_env_only` directly calls `run_job()` (`direct_target_binding=True`)
+    # and is referenced by shape-only `F_INPUT_STATIC_PARAM` (`specific_contract_coupling=True`), while lacking
+    # any task kwarg/exception/parametrize host (`task_contract_coupling=False`, `true_param_or_shared_helper=False`),
+    # contrasted against MRO-inherited `TestSubEngine.test_base_strict_call` under `task_md` (`strict=True`).
+    task_md_no_kw = "# Fix `run_job` output trimming in `mypkg/engine.py`\n"
+    diff_r2b_doc = {
+        "add": ["tests/test_engine.py::test_run_job_env_only"],
+        "remove": [],
+        "structured_add": [
+            {
+                "test_id": "tests/test_engine.py::test_run_job_env_only",
+                "reason_type": "in_place_case_or_param_extension",
+                "source_ref": "tests/test_engine.py:L10-L11",
+                "evidence": "Calls run_job() directly (`direct_target_binding=True`), attached only to shape repo fact.",
+            },
+        ],
+        "structured_remove": [],
+    }
+    res_pre_audit = apply_v52_structured_delta(
+        repo_root=tmp_path,
+        canonical_p0=[],
+        delta=diff_r2b_doc,
+        task_markdown=task_md_no_kw,
+        displayed_candidate_ids=["tests/test_engine.py::test_run_job_env_only"],
+        rendered_repo_facts=[{"template_id": "F_INPUT_STATIC_PARAM", "candidate_indices": [1]}],
+        enable_t12c_verifier=True,
+        enable_t12c_v2_w6_contract=True,
+        legacy_t12c_v2_pre_audit=True,
+    )
+    res_v21_r2b = apply_v52_structured_delta(
+        repo_root=tmp_path,
+        canonical_p0=[],
+        delta=diff_r2b_doc,
+        task_markdown=task_md_no_kw,
+        displayed_candidate_ids=["tests/test_engine.py::test_run_job_env_only"],
+        rendered_repo_facts=[{"template_id": "F_INPUT_STATIC_PARAM", "candidate_indices": [1]}],
+        enable_t12c_verifier=True,
+        enable_t12c_v2_w6_contract=True,
+        legacy_t12c_v2_pre_audit=False,
+    )
+    assert res_pre_audit["t12c_verdicts"][0]["direct_target_binding"] is True
+    assert res_pre_audit["t12c_verdicts"][0]["specific_contract_coupling"] is True
+    assert res_pre_audit["valid_add"] == ["tests/test_engine.py::test_run_job_env_only"]
+    assert res_v21_r2b["t12c_verdicts"][0]["task_contract_coupling"] is False
+    assert res_v21_r2b["t12c_verdicts"][0]["true_param_or_shared_helper"] is False
+    assert res_v21_r2b["valid_add"] == []
+    assert res_v21_r2b["t12c_rejected_add"] == ["tests/test_engine.py::test_run_job_env_only"]
+
+    # Also verify MRO subclass -> base canonicalization on empty P0 when task_contract_coupling=True
+    mro_doc = {
+        "add": ["tests/test_mro.py::TestSubEngine.test_base_strict_call"],
+        "remove": [],
+        "structured_add": [
+            {
+                "test_id": "tests/test_mro.py::TestSubEngine.test_base_strict_call",
+                "reason_type": "direct_behavior_or_contract_conflict",
+                "source_ref": "tests/test_mro.py:L4-L5",
+                "evidence": "Inherited method binds strict=True directly.",
+            },
+        ],
+        "structured_remove": [],
+    }
+    res_mro = apply_v52_structured_delta(
+        repo_root=tmp_path,
+        canonical_p0=[],
+        delta=mro_doc,
+        task_markdown=task_md,
+        displayed_candidate_ids=["tests/test_mro.py::TestBaseEngine.test_base_strict_call"],
+        enable_t12c_verifier=True,
+        enable_t12c_v2_w6_contract=True,
+    )
+    assert res_mro["valid_add"] == ["tests/test_mro.py::TestBaseEngine.test_base_strict_call"]
 
 
 import tempfile

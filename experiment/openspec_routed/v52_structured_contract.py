@@ -570,6 +570,7 @@ def apply_v52_structured_delta(
     enable_t12c_verifier: bool = True,
     batch_threshold: int = 3,
     enable_t12c_v2_w6_contract: bool = False,
+    legacy_t12c_v2_pre_audit: bool = False,
 ) -> dict[str, Any]:
     """Apply `v5.2` structured delta with AST/MRO canonicalization + `T12c` method-level static necessity guardrail.
 
@@ -679,12 +680,21 @@ def apply_v52_structured_delta(
                 kept_v2: list[str] = []
                 for vd in v_list:
                     rt_m = rt_by_cid.get(vd.test_id, "")
+                    if len(p0_set) == 0:
+                        empty_p0_ok = True if legacy_t12c_v2_pre_audit else bool(
+                            rt_m == "signature_mock_or_call_migration"
+                            or vd.task_contract_coupling
+                            or vd.true_param_or_shared_helper
+                        )
+                    else:
+                        empty_p0_ok = True
                     ok_v2 = (
                         vd.direct_target_binding
                         and rt_m != "test_or_env_maintenance"
                         and (
-                            len(p0_set) == 0
-                            or (vd.specific_contract_coupling and (vd.in_top8_displayed or vd.in_d_pool))
+                            empty_p0_ok
+                            if len(p0_set) == 0
+                            else (vd.specific_contract_coupling and (vd.in_top8_displayed or vd.in_d_pool))
                         )
                         and not (vd.redundant_same_file_sibling and not vd.in_top8_displayed)
                     )
@@ -716,7 +726,13 @@ def apply_v52_structured_delta(
                         t12c_rejected_remove.append(cid)
                         continue
                     df_c = (d_feats_eff or {}).get(cid) or {}
-                    if ct_by_cid.get(cid) == "scope_or_target_mismatch" and bool(df_c.get("ep_symbol_call")):
+                    has_ep_call = bool(df_c.get("ep_symbol_call"))
+                    blocked_by_ast_call = (
+                        (ct_by_cid.get(cid) == "scope_or_target_mismatch" and has_ep_call)
+                        if legacy_t12c_v2_pre_audit
+                        else has_ep_call
+                    )
+                    if blocked_by_ast_call:
                         t12c_rejected_remove.append(cid)
                         continue
                     kept_rem.append(cid)

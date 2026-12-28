@@ -273,6 +273,61 @@ class TestV52StructuredContract(unittest.TestCase):
             self.assertEqual(comp2["dispatched_unique_physical_runs"], 0)
             self.assertEqual(comp2["reused_ledger_arm_runs"], 1)
 
+            # Live runner with enable_t12c_v2_w6_contract=True rejects 1-item uncoupled sibling addition,
+            # records t12c_rejected_remove + json_trailing_comma_repaired, and fails closed on v1<->v2 ledger mismatch
+            with self.assertRaises(RuntimeError):
+                execute_v52_single_arm(
+                    plan_path=plan_path,
+                    pilot_ids_path=ids_path,
+                    model_profile="deepseek-flash",
+                    output_dir=out_dir,
+                    authorize_live=True,
+                    public_features_jsonl=None,
+                    source_index_cache_dir=None,
+                    enable_t12c_v2_w6_contract=True,
+                    executor_fn=lambda j: {},
+                )
+
+            out_dir_v2 = tp / "out_live_v2"
+            comp_v2 = execute_v52_single_arm(
+                plan_path=plan_path,
+                pilot_ids_path=ids_path,
+                model_profile="deepseek-flash",
+                output_dir=out_dir_v2,
+                authorize_live=True,
+                public_features_jsonl=None,
+                source_index_cache_dir=None,
+                enable_t12c_v2_w6_contract=True,
+                executor_fn=lambda j: {
+                    "returncode": 0,
+                    "raw_response": (
+                        '{"add": [{"test_id": "tests/sub/test_table.py::test_extra_sibling_0", '
+                        '"reason_type": "in_place_case_or_param_extension", '
+                        '"source_ref": "tests/sub/test_table.py:L30-L31", '
+                        '"evidence": "Single uncoupled sibling test without target call.",}], '
+                        '"remove": [{"test_id": "tests/sub/test_table.py::test_multiline_with_newline", '
+                        '"counterevidence_type": "already_handles_behavior", '
+                        '"source_ref": "tests/sub/test_table.py:L20-L24", '
+                        '"counterevidence": "Attempts unreviewed P0 removal outside displayed list.",}], '
+                        '"notes": "single uncoupled test",}'
+                    ),
+                    "failure_reason": None,
+                    "started_at": "2026-12-28T06:00:00Z",
+                    "finished_at": "2026-12-28T06:00:05Z",
+                    "elapsed_seconds": 5.0,
+                    "usage": None,
+                },
+            )
+            self.assertEqual(comp_v2["dispatched_unique_physical_runs"], 1)
+            row_v2 = json.loads((out_dir_v2 / "v52-runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            rec_v2 = row_v2["arms"][V52_SINGLE_ARM]
+            self.assertTrue(rec_v2["fingerprint"].get("t12c_v2_w6_contract"))
+            self.assertTrue(rec_v2["json_trailing_comma_repaired"])
+            self.assertEqual(rec_v2["valid_add_structured_only"], ["tests/sub/test_table.py::test_extra_sibling_0"])
+            self.assertEqual(rec_v2["valid_add"], [])
+            self.assertEqual(rec_v2["t12c_rejected_add"], ["tests/sub/test_table.py::test_extra_sibling_0"])
+            self.assertEqual(rec_v2["t12c_rejected_remove"], ["tests/sub/test_table.py::test_multiline_with_newline"])
+
 
 if __name__ == "__main__":
     unittest.main()

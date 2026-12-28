@@ -204,8 +204,13 @@ def preflight_v52_single_arm_run(
     }
 
 
-def _build_v52_fingerprint(*, pre: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _build_v52_fingerprint(
+    *,
+    pre: dict[str, Any],
+    item: dict[str, Any],
+    enable_t12c_v2_w6_contract: bool = False,
+) -> dict[str, Any]:
+    fp = {
         "schema": pre["plan_schema"],
         "contract_version": pre["contract_version"],
         "evidence_mode": pre["evidence_mode"],
@@ -221,6 +226,9 @@ def _build_v52_fingerprint(*, pre: dict[str, Any], item: dict[str, Any]) -> dict
         "rollout_limit_tokens": ROLLOUT_LIMIT_TOKENS_S2,
         "timeout_seconds": TIMEOUT_SECONDS_S2,
     }
+    if enable_t12c_v2_w6_contract:
+        fp["t12c_v2_w6_contract"] = True
+    return fp
 
 
 def execute_v52_single_arm(
@@ -238,6 +246,7 @@ def execute_v52_single_arm(
     public_features_jsonl: Path | None = DEFAULT_PUBLIC_FEATURES,
     source_index_cache_dir: Path | None = DEFAULT_SOURCE_INDEX_CACHE,
     allow_dev_oos: bool = False,
+    enable_t12c_v2_w6_contract: bool = False,
     executor_fn: ArmExecutorFn | None = None,
 ) -> dict[str, Any]:
     """Run (or preflight-only) single-arm `v5.2` Stage-2 verification with atomic ledger resume."""
@@ -323,7 +332,11 @@ def execute_v52_single_arm(
             ws: Path = item["_workspace"]
             tmd_path: Path = item["_task_md_path"]
             p0 = list(item["canonical_p0"])
-            fp = _build_v52_fingerprint(pre=pre, item=item)
+            fp = _build_v52_fingerprint(
+                pre=pre,
+                item=item,
+                enable_t12c_v2_w6_contract=enable_t12c_v2_w6_contract,
+            )
             ledger_f = ledger_dir / f"{pre['model_profile']}__{tid}__{V52_SINGLE_ARM}.json"
 
             if ledger_f.is_file():
@@ -418,9 +431,18 @@ def execute_v52_single_arm(
 
             final_fail = exec_fail or parse_err
 
-            # Load cached source_index ONLY if batch addition `>= 3` needs T12c verification
+            # Load cached source_index when T12c (or W6-coupled T12c-v2) verification requires AST features
             s_idx_payload: dict[str, Any] | None = None
-            if not final_fail and delta_doc is not None and len(delta_doc.get("add") or []) >= 3:
+            eff_batch_min = 1 if enable_t12c_v2_w6_contract else 3
+            need_cached_sidx = (
+                not final_fail
+                and delta_doc is not None
+                and (
+                    len(delta_doc.get("add") or []) >= eff_batch_min
+                    or (enable_t12c_v2_w6_contract and bool(delta_doc.get("remove")))
+                )
+            )
+            if need_cached_sidx:
                 if source_index_cache_dir is not None and source_index_cache_dir.is_dir() and tid in tree_by_tid:
                     s_idx_payload = load_cached_source_index_payload(
                         tree_sha256=tree_by_tid[tid],
@@ -440,6 +462,7 @@ def execute_v52_single_arm(
                 source_index_cache_dir=source_index_cache_dir,
                 enable_t12c_verifier=True,
                 batch_threshold=3,
+                enable_t12c_v2_w6_contract=enable_t12c_v2_w6_contract,
             )
 
             done_rec = {
@@ -453,6 +476,7 @@ def execute_v52_single_arm(
                 "valid_add": merged["valid_add"],
                 "valid_add_structured_only": merged["valid_add_structured_only"],
                 "t12c_rejected_add": merged["t12c_rejected_add"],
+                "t12c_rejected_remove": merged["t12c_rejected_remove"],
                 "t12c_verdicts": merged["t12c_verdicts"],
                 "valid_remove": merged["valid_remove"],
                 "dropped_invalid_add": merged["dropped_invalid_add"],
@@ -462,6 +486,7 @@ def execute_v52_single_arm(
                 "unsubstantiated_add": merged["unsubstantiated_add"],
                 "unsubstantiated_remove": merged["unsubstantiated_remove"],
                 "json_backslash_repaired": merged["json_backslash_repaired"],
+                "json_trailing_comma_repaired": merged["json_trailing_comma_repaired"],
                 "failure_reason": final_fail,
                 "cleanup_error": raw_res.get("cleanup_error"),
                 "prompt_sha256": item["prompt_sha256_by_arm"][V52_SINGLE_ARM],
@@ -1005,6 +1030,7 @@ def _main() -> int:
     parser.add_argument("--public-features", type=Path, default=DEFAULT_PUBLIC_FEATURES)
     parser.add_argument("--source-index-cache", type=Path, default=DEFAULT_SOURCE_INDEX_CACHE)
     parser.add_argument("--allow-dev-oos", action="store_true")
+    parser.add_argument("--enable-t12c-v2-w6", action="store_true")
     parser.add_argument("--authorize-live-models", action="store_true")
     args = parser.parse_args()
 
@@ -1030,6 +1056,7 @@ def _main() -> int:
         public_features_jsonl=args.public_features,
         source_index_cache_dir=args.source_index_cache,
         allow_dev_oos=args.allow_dev_oos,
+        enable_t12c_v2_w6_contract=args.enable_t12c_v2_w6,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

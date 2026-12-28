@@ -39,7 +39,12 @@ from .v51_t9d_audit import audit_single_config_bytes
 from .v52_loro_eval import _paired_bootstrap_ci, _set_prf, _write_csv
 from .v52_phase3_suite import _deserialize_dual_pool_ranker
 from .v52_single_arm_runner import RATES_PER_1M, load_cached_source_index_payload, preflight_v52_single_arm_run
-from .v52_structured_contract import V52_SINGLE_ARM, parse_v52_structured_delta, prepare_v52_single_arm_materials
+from .v52_structured_contract import (
+    V52_SINGLE_ARM,
+    apply_v52_structured_delta,
+    parse_v52_structured_delta,
+    prepare_v52_single_arm_materials,
+)
 from .v52_w6_ranker import (
     W6_POLICY_NAME,
     build_w6_ordered_candidates,
@@ -917,85 +922,69 @@ def evaluate_dev63_oos_suite(
                     o = json.loads(ln)
                     man_mt[(str(o["model"]), str(o["task_id"]))] = o
 
-            v2_tag = f"{base_v}_T12cV2"
-            runs_by_sys_mt[v2_tag] = {}
-            for (m_k, tid_k), r_orig in runs_by_sys_mt[base_v].items():
-                p0_l = list(r_orig["canonical_p0"])
-                p0_s = set(p0_l)
-                a_rec = r_orig["arms"][V52_SINGLE_ARM]
-                v_add = list(a_rec.get("valid_add_structured_only") or [])
-                v_rem = list(a_rec.get("valid_remove") or [])
-                s_adds = list(a_rec.get("structured_add") or [])
-                s_rems = list(a_rec.get("structured_remove") or [])
-                if a_rec.get("failure_reason") and "json_parse_error" in str(a_rec.get("failure_reason")):
-                    for cand_f in (
-                        oos_root / "runs-delta" / base_v / m_k / "runs" / tid_k / f"arm_{V52_SINGLE_ARM}/output/final-response.txt",
-                        oos_root / "runs" / base_v / m_k / "runs" / tid_k / f"arm_{V52_SINGLE_ARM}/output/final-response.txt",
-                        oos_root / "runs/W6_8_S" / m_k / "runs" / tid_k / f"arm_{V52_SINGLE_ARM}/output/final-response.txt",
-                    ):
-                        if cand_f.is_file():
-                            doc, err = parse_v52_structured_delta(cand_f.read_text(encoding="utf-8", errors="replace"))
-                            if doc and not err:
-                                s_adds = doc["structured_add"]
-                                s_rems = doc["structured_remove"]
-                                v_add = [x for x in doc["add"] if x not in p0_s]
-                                v_rem = [x for x in doc["remove"] if x in p0_s]
-                                break
+            for v2_suffix, is_legacy_pre_audit in (("T12cV2_PreAudit", True), ("T12cV2", False)):
+                v2_tag = f"{base_v}_{v2_suffix}"
+                runs_by_sys_mt[v2_tag] = {}
+                for (m_k, tid_k), r_orig in runs_by_sys_mt[base_v].items():
+                    p0_l = list(r_orig["canonical_p0"])
+                    a_rec = r_orig["arms"][V52_SINGLE_ARM]
+                    s_adds = list(a_rec.get("structured_add") or [])
+                    s_rems = list(a_rec.get("structured_remove") or [])
+                    delta_for_apply: dict[str, Any] | None = None
+                    if a_rec.get("failure_reason"):
+                        if "json_parse_error" in str(a_rec.get("failure_reason")):
+                            for cand_f in (
+                                oos_root / "runs-delta" / base_v / m_k / "runs" / tid_k / f"arm_{V52_SINGLE_ARM}/output/final-response.txt",
+                                oos_root / "runs" / base_v / m_k / "runs" / tid_k / f"arm_{V52_SINGLE_ARM}/output/final-response.txt",
+                                oos_root / "runs/W6_8_S" / m_k / "runs" / tid_k / f"arm_{V52_SINGLE_ARM}/output/final-response.txt",
+                            ):
+                                if cand_f.is_file():
+                                    doc, err = parse_v52_structured_delta(cand_f.read_text(encoding="utf-8", errors="replace"))
+                                    if doc and not err:
+                                        delta_for_apply = doc
+                                        break
+                    else:
+                        delta_for_apply = {
+                            "add": [str(x["test_id"]) for x in s_adds],
+                            "remove": [str(x["test_id"]) for x in s_rems],
+                            "structured_add": s_adds,
+                            "structured_remove": s_rems,
+                        }
 
-                man_rec = man_mt[(m_k, tid_k)]
-                disp_ids = list(man_rec.get("displayed_candidate_ids") or [])
-                disp_set = set(disp_ids)
-                kept_adds: set[str] = set()
-                if v_add and tid_k in tdirs_map:
+                    man_rec = man_mt[(m_k, tid_k)]
                     tdir_k = tdirs_map[tid_k]
-                    tmd_k = (tdir_k / "experiment-inputs/task.md").read_text(encoding="utf-8")
-                    s_idx_k = load_cached_source_index_payload(
-                        tree_sha256=tree_tid.get(tid_k, ""),
-                        workspace_dir=tdir_k / "workspace",
-                        cache_dir=HIST_DEV63_SOURCE_CACHE,
+                    tmd_k = (tdir_k / "experiment-inputs/task.md").read_text(encoding="utf-8") if delta_for_apply else ""
+                    need_sidx = bool(
+                        delta_for_apply
+                        and (delta_for_apply.get("add") or delta_for_apply.get("remove"))
                     )
-                    _, vds = verify_candidate_additions(
-                        canonical_p0=p0_l,
-                        valid_add=v_add,
-                        task_clues=extract_task_clues(tmd_k),
-                        d_features_by_id=d_feats_mt[(m_k, tid_k)],
-                        displayed_candidate_ids=disp_ids,
-                        rendered_repo_facts=list(man_rec.get("rendered_repo_facts") or []),
-                        source_index=s_idx_k,
-                        batch_threshold=1,
-                        same_file_cluster_min=2,
-                    )
-                    rt_map = {str(x["test_id"]): str(x["reason_type"]) for x in s_adds}
-                    for vd in vds:
-                        if not vd.direct_target_binding:
-                            continue
-                        if rt_map.get(vd.test_id) == "test_or_env_maintenance":
-                            continue
-                        if len(p0_s) > 0 and (not vd.specific_contract_coupling or not (vd.in_top8_displayed or vd.in_d_pool)):
-                            continue
-                        if vd.redundant_same_file_sibling and not vd.in_top8_displayed:
-                            continue
-                        kept_adds.add(vd.test_id)
-
-                raw_rems = set(v_rem) & p0_s
-                ct_map = {str(x["test_id"]): str(x.get("counterevidence_type") or "") for x in s_rems}
-                if len(raw_rems) == len(p0_s) and len(p0_s) >= 10:
-                    kept_rems = raw_rems
-                else:
-                    kept_rems = {
-                        cid
-                        for cid in raw_rems
-                        if cid in disp_set
-                        and not (
-                            ct_map.get(cid) == "scope_or_target_mismatch"
-                            and bool(d_feats_mt[(m_k, tid_k)].get(cid, {}).get("ep_symbol_call"))
+                    s_idx_k = (
+                        load_cached_source_index_payload(
+                            tree_sha256=tree_tid.get(tid_k, ""),
+                            workspace_dir=tdir_k / "workspace",
+                            cache_dir=HIST_DEV63_SOURCE_CACHE,
                         )
+                        if need_sidx
+                        else None
+                    )
+                    merged_v2 = apply_v52_structured_delta(
+                        repo_root=tdir_k / "workspace",
+                        canonical_p0=p0_l,
+                        delta=delta_for_apply,
+                        task_markdown=tmd_k,
+                        d_features_by_id=d_feats_mt[(m_k, tid_k)],
+                        displayed_candidate_ids=list(man_rec.get("displayed_candidate_ids") or []),
+                        rendered_repo_facts=list(man_rec.get("rendered_repo_facts") or []),
+                        source_index_payload=s_idx_k,
+                        source_index_cache_dir=HIST_DEV63_SOURCE_CACHE,
+                        enable_t12c_verifier=True,
+                        enable_t12c_v2_w6_contract=True,
+                        legacy_t12c_v2_pre_audit=is_legacy_pre_audit,
+                    )
+                    runs_by_sys_mt[v2_tag][(m_k, tid_k)] = {
+                        **r_orig,
+                        "arms": {V52_SINGLE_ARM: {**a_rec, "p1": merged_v2["p1"]}},
                     }
-                p1_v2 = sorted((p0_s - kept_rems) | kept_adds)
-                runs_by_sys_mt[v2_tag][(m_k, tid_k)] = {
-                    **r_orig,
-                    "arms": {V52_SINGLE_ARM: {**a_rec, "p1": p1_v2}},
-                }
 
     eng_cost: dict[str, Any] = {}
     for vtag in live_vars:
@@ -1037,6 +1026,7 @@ def evaluate_dev63_oos_suite(
         "B_SameTrigger_R",
         "E_v52_HostVerified_B0",
         *live_vars,
+        *[f"{v}_T12cV2_PreAudit" for v in live_vars if f"{v}_T12cV2_PreAudit" in runs_by_sys_mt],
         *[f"{v}_T12cV2" for v in live_vars if f"{v}_T12cV2" in runs_by_sys_mt],
     ]
 
