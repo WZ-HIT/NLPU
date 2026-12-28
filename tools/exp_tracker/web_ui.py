@@ -2007,9 +2007,23 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
       const pending = (state.inbox.items || []).filter(i => i.status === "pending");
       const procs = state.inbox.active_processes || [];
       const nodeOptions = state.project.nodes.map(n => `<option value="${esc(n.id)}">${esc(n.code)} · ${esc(n.title)}</option>`).join("");
+      const updatedCount = scanSummary?.updated_in_tree_count ?? 0;
+
+      const batchToolbarHtml = pending.length > 0 ? `
+        <div class="surface-card" style="padding:11px 14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;background:var(--g-blue-soft);border-color:var(--g-blue)">
+          <label style="display:inline-flex;align-items:center;gap:7px;font-weight:600;cursor:pointer">
+            <input type="checkbox" id="inboxSelectAllChk" checked style="width:16px;height:16px">
+            <span>全选待归档条目（可在每行下拉框微调目标节点后一键批量入树）</span>
+          </label>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn btn-sm" id="batchIgnoreSelectedBtn">批量忽略所选</button>
+            <button class="btn btn-primary" id="batchAdoptTopBtn">✅ 一键采纳挂入目标树 (${pending.length} 项)</button>
+          </div>
+        </div>
+      ` : "";
 
       openModal(
-        `📡 最新实验进展扫描中心（更新已入树 ${scanSummary?.updated_in_tree_count ?? 0} 项 · 待归档 ${pending.length} 项）`,
+        `📡 最新实验进展扫描中心（更新已入树 ${updatedCount} 项 · 待归档 ${pending.length} 项）`,
         `
         ${procs.length ? `
           <div class="surface-card" style="padding:12px 14px;border-color:var(--g-blue)">
@@ -2018,35 +2032,122 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
           </div>
         ` : `<div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:12px">当前本机无活跃实验 runner 进程；已入树关联路径的时间戳与 TSV 摘要已自动同步。</div>`}
 
+        ${batchToolbarHtml}
+
+        <div id="inboxListContainer">
         ${pending.length === 0
           ? `<div class="surface-card" style="color:var(--ink-secondary)">🎉 所有近期活跃实验目录、worktree 和报告均已归档入树！</div>`
           : pending.map(item => `
             <div class="surface-card" style="padding:14px 16px;margin-bottom:10px" data-inbox-row="${esc(item.id)}">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
-                <div>
-                  <span class="chip chip-active">${esc(item.source_type)}</span>
-                  <span class="chip" style="background:var(--bg-subtle)">${esc(item.activity_badge)}</span>
-                  <div style="font-weight:600;font-size:14.5px;margin-top:6px">${esc(item.title)}</div>
-                  <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-tertiary);margin-top:2px">${esc(item.source_path)}</div>
+                <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1">
+                  <input type="checkbox" class="inbox-row-chk" data-chk-id="${esc(item.id)}" checked style="width:16px;height:16px;margin-top:3px;flex-shrink:0;cursor:pointer">
+                  <div style="min-width:0">
+                    <span class="chip chip-active">${esc(item.source_type)}</span>
+                    <span class="chip" style="background:var(--bg-subtle)">${esc(item.activity_badge)}</span>
+                    <div style="font-weight:600;font-size:14.5px;margin-top:6px">${esc(item.title)}</div>
+                    <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-tertiary);margin-top:2px;overflow-wrap:anywhere">${esc(item.source_path)}</div>
+                  </div>
                 </div>
                 <button class="btn btn-sm" data-preview-inbox="${esc(item.source_path)}">预览原文件</button>
               </div>
-              <div style="margin-top:8px;font-size:13px;color:var(--ink-secondary)">${esc(item.extracted_summary)}</div>
-              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap">
+              <div style="margin-top:8px;padding-left:26px;font-size:13px;color:var(--ink-secondary)">${esc(item.extracted_summary)}</div>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;padding-left:26px;flex-wrap:wrap">
                 <span style="font-size:12px;font-weight:600">挂入分目标：</span>
                 <select class="filter-select" data-adopt-target="${esc(item.id)}" style="max-width:300px">${nodeOptions}</select>
-                <button class="btn btn-primary btn-sm" data-adopt-id="${esc(item.id)}">采纳挂入目标树</button>
+                <button class="btn btn-tonal btn-sm" data-adopt-id="${esc(item.id)}">单项采纳入树</button>
                 <button class="btn btn-sm" data-ignore-id="${esc(item.id)}">忽略此路径</button>
               </div>
             </div>
           `).join("")}
+        </div>
         `,
-        `<button class="btn" onclick="document.getElementById('modalCloseBtn').click()">完成</button>`
+        `${pending.length > 0 ? `<button class="btn btn-primary" id="batchAdoptFootBtn">✅ 一键采纳挂入目标树 (${pending.length} 项)</button>` : ""}
+         <button class="btn" onclick="document.getElementById('modalCloseBtn').click()">完成</button>`
       );
 
       pending.forEach(item => {
         const sel = document.querySelector(`[data-adopt-target="${CSS.escape(item.id)}"]`);
         if (sel && item.suggested_node_id) sel.value = item.suggested_node_id;
+      });
+
+      function getCheckedSpecs() {
+        const specs = [];
+        document.querySelectorAll(".inbox-row-chk:checked").forEach(chk => {
+          const iid = chk.getAttribute("data-chk-id");
+          const sel = document.querySelector(`[data-adopt-target="${CSS.escape(iid)}"]`);
+          specs.push({ inbox_item_id: iid, target_node_id: sel?.value || "" });
+        });
+        return specs;
+      }
+
+      function refreshBatchButtons() {
+        const remainingRows = document.querySelectorAll("[data-inbox-row]").length;
+        const checkedCount = document.querySelectorAll(".inbox-row-chk:checked").length;
+        document.getElementById("modalTitle").textContent =
+          `📡 最新实验进展扫描中心（更新已入树 ${updatedCount} 项 · 待归档 ${remainingRows} 项）`;
+        for (const btnId of ["batchAdoptTopBtn", "batchAdoptFootBtn"]) {
+          const b = document.getElementById(btnId);
+          if (b) {
+            b.disabled = checkedCount === 0;
+            b.textContent = `✅ 一键采纳挂入目标树 (${checkedCount} 项)`;
+          }
+        }
+        const ignBtn = document.getElementById("batchIgnoreSelectedBtn");
+        if (ignBtn) ignBtn.disabled = checkedCount === 0;
+        const allChk = document.getElementById("inboxSelectAllChk");
+        if (allChk) allChk.checked = remainingRows > 0 && checkedCount === remainingRows;
+      }
+
+      document.getElementById("inboxSelectAllChk")?.addEventListener("change", ev => {
+        const on = ev.target.checked;
+        document.querySelectorAll(".inbox-row-chk").forEach(c => { c.checked = on; });
+        refreshBatchButtons();
+      });
+      document.querySelectorAll(".inbox-row-chk").forEach(c => c.addEventListener("change", refreshBatchButtons));
+
+      async function runBatchAdopt() {
+        const specs = getCheckedSpecs();
+        if (!specs.length) return toast("请至少勾选一项要采纳的进展");
+        for (const btnId of ["batchAdoptTopBtn", "batchAdoptFootBtn"]) {
+          const b = document.getElementById(btnId);
+          if (b) { b.disabled = true; b.textContent = `正在批量挂入目标树 (${specs.length} 项)…`; }
+        }
+        try {
+          const res = await api("/api/inbox/adopt-batch", {
+            method: "POST",
+            body: { project_id: state.project.project_id, items: specs }
+          });
+          await reloadCurrentProject(false);
+          if (res.experiments?.length) {
+            const lastExp = res.experiments[res.experiments.length - 1];
+            state.selectedNodeId = lastExp.node_id;
+            state.focusedExpId = lastExp.id;
+          }
+          closeModal();
+          renderAll();
+          toast(`✅ 已一键将 ${res.adopted_count} 项最新实验进展采纳挂入目标树！`, 4500);
+        } catch (err) {
+          toast("批量采纳失败: " + err.message, 5000);
+          refreshBatchButtons();
+        }
+      }
+
+      document.getElementById("batchAdoptTopBtn")?.addEventListener("click", runBatchAdopt);
+      document.getElementById("batchAdoptFootBtn")?.addEventListener("click", runBatchAdopt);
+
+      document.getElementById("batchIgnoreSelectedBtn")?.addEventListener("click", async () => {
+        const ids = getCheckedSpecs().map(s => s.inbox_item_id);
+        if (!ids.length) return;
+        try {
+          const res = await api("/api/inbox/ignore-batch", { method: "POST", body: { inbox_item_ids: ids } });
+          ids.forEach(id => document.querySelector(`[data-inbox-row="${CSS.escape(id)}"]`)?.remove());
+          await reloadCurrentProject(false);
+          refreshBatchButtons();
+          toast(`已批量忽略 ${res.ignored_count} 项路径`);
+        } catch (err) {
+          toast("批量忽略失败: " + err.message);
+        }
       });
 
       document.querySelectorAll("[data-preview-inbox]").forEach(b => {
@@ -2056,18 +2157,22 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
         b.addEventListener("click", async () => {
           const id = b.getAttribute("data-adopt-id");
           const sel = document.querySelector(`[data-adopt-target="${CSS.escape(id)}"]`);
+          b.disabled = true;
           try {
             const res = await api("/api/inbox/adopt", {
               method: "POST",
               body: { project_id: state.project.project_id, inbox_item_id: id, target_node_id: sel?.value }
             });
-            toast("已挂入目标树: " + res.experiment.code);
+            document.querySelector(`[data-inbox-row="${CSS.escape(id)}"]`)?.remove();
             await reloadCurrentProject(false);
             state.selectedNodeId = res.experiment.node_id;
             state.focusedExpId = res.experiment.id;
-            closeModal();
             renderAll();
+            refreshBatchButtons();
+            toast("已挂入目标树: " + res.experiment.code);
+            if (document.querySelectorAll("[data-inbox-row]").length === 0) closeModal();
           } catch (err) {
+            b.disabled = false;
             toast("采纳失败: " + err.message);
           }
         });
@@ -2076,8 +2181,9 @@ WEB_UI_TEMPLATE = r"""<!doctype html>
         b.addEventListener("click", async () => {
           const id = b.getAttribute("data-ignore-id");
           await api("/api/inbox/ignore", { method: "POST", body: { inbox_item_id: id } });
-          await reloadCurrentProject(false);
           document.querySelector(`[data-inbox-row="${CSS.escape(id)}"]`)?.remove();
+          await reloadCurrentProject(false);
+          refreshBatchButtons();
           toast("已忽略该目录");
         });
       });

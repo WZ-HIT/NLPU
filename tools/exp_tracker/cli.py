@@ -10,7 +10,7 @@ import sys
 from typing import Sequence
 
 from .rewriter import rewrite_experiment_card
-from .scanner import format_scan_report, scan_latest_progress
+from .scanner import adopt_inbox_items_batch, format_scan_report, scan_latest_progress
 from .schema import (
     EVIDENCE_LEVELS,
     EXP_STATUSES,
@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="一键扫描全域五源最新实验进展（零 API 消耗）")
     p_scan.add_argument("--project", default="nlpu-localization")
     p_scan.add_argument("--recent-days", type=int, default=7)
+    p_scan.add_argument("--adopt-all", action="store_true", help="将扫描出的全部待归档新进展按推荐节点一键批量挂入目标树")
     p_scan.add_argument("--json", action="store_true", help="输出机器可读 JSON")
 
     p_seed = sub.add_parser("seed", help="初始化（或重置）预置的 NLPU 与 Agent Verifier 目标树及词典")
@@ -152,10 +153,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             project_id=args.project,
             recent_days=args.recent_days,
         )
+        if args.adopt_all and res.get("pending_inbox_count", 0) > 0:
+            batch_res = adopt_inbox_items_batch(storage, project_id=args.project, items_spec=None)
+            res["batch_adopted"] = batch_res["adopted_count"]
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
             print(format_scan_report(res))
+            if res.get("batch_adopted"):
+                print(f"\n[一键批量入树] 已将 {res['batch_adopted']} 项待归档新进展全部采纳挂入目标树。")
         return 0
 
     if cmd == "validate":

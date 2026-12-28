@@ -52,9 +52,9 @@ def infer_target_node_id(name_or_path: str, available_node_ids: set[str]) -> str
     """Heuristically route a discovered directory/file to the best matching NLPU sub-goal."""
     low = name_or_path.lower()
     candidates: list[tuple[tuple[str, ...], str]] = [
-        (("v54", "v532", "v5.3.2", "v5.4", "phase39", "phase37", "phase35", "phase34", "phase31", "autoresearch-lab", "autoresearch_lab"), "g5-3-v53-v54"),
+        (("v54", "v532", "v5.3.2", "v5.4", "phase39", "phase37", "phase35", "phase34", "phase31", "autoresearch-lab", "autoresearch_lab", "s2opt", "htr"), "g5-3-v53-v54"),
         (("v53", "v5.3", "factorial"), "g5-3-v53-v54"),
-        (("v52", "v5.2", "top-n", "topn", "autoresearch-topn", "autoresearch_topn", "c-0033", "t12", "t13"), "g5-2-v52-contract"),
+        (("v52", "v5.2", "top-n", "topn", "autoresearch-topn", "autoresearch_topn", "c-0033", "t12", "t13", "pctm"), "g5-2-v52-contract"),
         (("v51", "v5-", "v5_", "t10", "t9", "t7"), "g5-1-v51-stage2"),
         (("v46", "v45", "v44", "v43", "v42", "v41", "v4-", "v4_", "blind93-native"), "g4-3-v4-multimodel"),
         (("m6-final", "dev33-v3", "s-star", "reverse-analysis", "train157", "v3"), "g4-2-v3-multirepo"),
@@ -614,28 +614,16 @@ def scan_latest_progress(
     }
 
 
-def adopt_inbox_item(
-    storage: TrackerStorage,
+def _build_experiment_from_inbox_item(
+    found: dict[str, Any],
     *,
-    project_id: str,
-    inbox_item_id: str,
+    project: dict[str, Any],
+    node_ids: set[str],
+    existing_ids: set[str],
     target_node_id: str | None = None,
     override_title: str | None = None,
     override_code: str | None = None,
 ) -> dict[str, Any]:
-    """Promote a pending DiscoveredInboxItem into a formal ExperimentCard on the Goal Tree."""
-    inbox = storage.load_inbox()
-    project = storage.load_project(project_id)
-    node_ids = {n["id"] for n in project["nodes"]}
-
-    found: dict[str, Any] | None = None
-    for item in inbox["items"]:
-        if item.get("id") == inbox_item_id:
-            found = item
-            break
-    if not found:
-        raise KeyError(f"未找到收件箱条目: {inbox_item_id}")
-
     chosen_node = target_node_id or found.get("suggested_node_id") or ""
     if chosen_node not in node_ids:
         chosen_node = project["nodes"][0]["id"]
@@ -643,12 +631,12 @@ def adopt_inbox_item(
     src_name = Path(found["source_path"]).stem
     exp_code = override_code or src_name[:28]
     exp_id = slugify_id("exp", src_name)
-    existing_ids = {e["id"] for e in project["experiments"]}
     suffix = 2
     base_exp_id = exp_id
     while exp_id in existing_ids:
         exp_id = f"{base_exp_id}-{suffix}"
         suffix += 1
+    existing_ids.add(exp_id)
 
     draft = found.get("draft_five_elements") or {}
     kind_map = {
@@ -658,7 +646,7 @@ def adopt_inbox_item(
         "plan_doc": "doc",
         "context_candidate": "doc",
     }
-    new_exp = {
+    return {
         "id": exp_id,
         "node_id": chosen_node,
         "order": len([e for e in project["experiments"] if e["node_id"] == chosen_node]),
@@ -695,13 +683,100 @@ def adopt_inbox_item(
             "latest_highlight": found.get("extracted_summary", "")[:240],
         },
     }
+
+
+def adopt_inbox_item(
+    storage: TrackerStorage,
+    *,
+    project_id: str,
+    inbox_item_id: str,
+    target_node_id: str | None = None,
+    override_title: str | None = None,
+    override_code: str | None = None,
+) -> dict[str, Any]:
+    """Promote a single pending DiscoveredInboxItem into a formal ExperimentCard on the Goal Tree."""
+    inbox = storage.load_inbox()
+    project = storage.load_project(project_id)
+    node_ids = {n["id"] for n in project["nodes"]}
+
+    found = next((item for item in inbox["items"] if item.get("id") == inbox_item_id), None)
+    if not found:
+        raise KeyError(f"未找到收件箱条目: {inbox_item_id}")
+
+    existing_ids = {e["id"] for e in project["experiments"]}
+    new_exp = _build_experiment_from_inbox_item(
+        found,
+        project=project,
+        node_ids=node_ids,
+        existing_ids=existing_ids,
+        target_node_id=target_node_id,
+        override_title=override_title,
+        override_code=override_code,
+    )
     project["experiments"].append(new_exp)
     saved_project = storage.save_project(project, reason=f"adopt-{inbox_item_id}")
 
     found["status"] = "adopted"
     storage.save_inbox(inbox)
-    created_card = next(e for e in saved_project["experiments"] if e["id"] == exp_id)
-    return created_card
+    return next(e for e in saved_project["experiments"] if e["id"] == new_exp["id"])
+
+
+def adopt_inbox_items_batch(
+    storage: TrackerStorage,
+    *,
+    project_id: str,
+    items_spec: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Atomically promote multiple (or all pending) DiscoveredInboxItems into the Goal Tree in one save."""
+    inbox = storage.load_inbox()
+    project = storage.load_project(project_id)
+    node_ids = {n["id"] for n in project["nodes"]}
+    existing_ids = {e["id"] for e in project["experiments"]}
+    inbox_by_id = {str(item.get("id")): item for item in inbox["items"] if item.get("id")}
+
+    if items_spec is None:
+        specs = [
+            {"inbox_item_id": item["id"], "target_node_id": item.get("suggested_node_id")}
+            for item in inbox["items"]
+            if item.get("status") == "pending" and item.get("id")
+        ]
+    else:
+        specs = [s for s in items_spec if isinstance(s, dict) and str(s.get("inbox_item_id") or "").strip()]
+
+    created_ids: list[str] = []
+    skipped_ids: list[str] = []
+
+    for spec in specs:
+        iid = str(spec["inbox_item_id"]).strip()
+        found = inbox_by_id.get(iid)
+        if not found or found.get("status") == "adopted":
+            skipped_ids.append(iid)
+            continue
+        new_exp = _build_experiment_from_inbox_item(
+            found,
+            project=project,
+            node_ids=node_ids,
+            existing_ids=existing_ids,
+            target_node_id=spec.get("target_node_id"),
+            override_title=spec.get("override_title"),
+            override_code=spec.get("override_code"),
+        )
+        project["experiments"].append(new_exp)
+        found["status"] = "adopted"
+        created_ids.append(new_exp["id"])
+
+    if not created_ids:
+        return {"adopted_count": 0, "experiments": [], "skipped_ids": skipped_ids}
+
+    saved_project = storage.save_project(project, reason=f"adopt-batch-{len(created_ids)}")
+    storage.save_inbox(inbox)
+    created_set = set(created_ids)
+    created_cards = [e for e in saved_project["experiments"] if e["id"] in created_set]
+    return {
+        "adopted_count": len(created_cards),
+        "experiments": created_cards,
+        "skipped_ids": skipped_ids,
+    }
 
 
 def ignore_inbox_item(storage: TrackerStorage, *, inbox_item_id: str) -> dict[str, Any]:
@@ -714,6 +789,21 @@ def ignore_inbox_item(storage: TrackerStorage, *, inbox_item_id: str) -> dict[st
             storage.save_inbox(inbox)
             return item
     raise KeyError(f"未找到收件箱条目: {inbox_item_id}")
+
+
+def ignore_inbox_items_batch(storage: TrackerStorage, *, inbox_item_ids: list[str]) -> dict[str, Any]:
+    inbox = storage.load_inbox()
+    target_set = {str(x).strip() for x in inbox_item_ids if str(x).strip()}
+    ignored_count = 0
+    for item in inbox["items"]:
+        if item.get("id") in target_set and item.get("status") != "ignored":
+            item["status"] = "ignored"
+            if item.get("source_path") and item["source_path"] not in inbox["ignored_paths"]:
+                inbox["ignored_paths"].append(item["source_path"])
+            ignored_count += 1
+    if ignored_count:
+        storage.save_inbox(inbox)
+    return {"ignored_count": ignored_count}
 
 
 def format_scan_report(result: dict[str, Any]) -> str:

@@ -15,7 +15,13 @@ from .rewriter import (
     rewrite_experiment_card,
     synthesize_node_summary,
 )
-from .scanner import adopt_inbox_item, ignore_inbox_item, scan_latest_progress
+from .scanner import (
+    adopt_inbox_item,
+    adopt_inbox_items_batch,
+    ignore_inbox_item,
+    ignore_inbox_items_batch,
+    scan_latest_progress,
+)
 from .schema import (
     normalize_experiment,
     normalize_node,
@@ -247,12 +253,31 @@ def create_http_handler(storage: TrackerStorage) -> type[BaseHTTPRequestHandler]
                         self._send_json({"experiment": card})
                         return
 
+                    if path == "/api/inbox/adopt-batch":
+                        items_spec = body.get("items")
+                        batch_res = adopt_inbox_items_batch(
+                            storage,
+                            project_id=str(body.get("project_id") or "nlpu-localization"),
+                            items_spec=items_spec if isinstance(items_spec, list) else None,
+                        )
+                        self._send_json(batch_res)
+                        return
+
                     if path == "/api/inbox/ignore":
                         ignored = ignore_inbox_item(
                             storage,
                             inbox_item_id=str(body.get("inbox_item_id") or ""),
                         )
                         self._send_json({"item": ignored})
+                        return
+
+                    if path == "/api/inbox/ignore-batch":
+                        ids = body.get("inbox_item_ids") or []
+                        res = ignore_inbox_items_batch(
+                            storage,
+                            inbox_item_ids=[str(x) for x in ids] if isinstance(ids, list) else [],
+                        )
+                        self._send_json(res)
                         return
 
                     if path == "/api/rewrite/experiment":

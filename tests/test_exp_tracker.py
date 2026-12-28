@@ -18,7 +18,13 @@ from tools.exp_tracker.rewriter import (
     rewrite_experiment_card,
     synthesize_node_summary,
 )
-from tools.exp_tracker.scanner import adopt_inbox_item, ignore_inbox_item, scan_latest_progress
+from tools.exp_tracker.scanner import (
+    adopt_inbox_item,
+    adopt_inbox_items_batch,
+    ignore_inbox_item,
+    ignore_inbox_items_batch,
+    scan_latest_progress,
+)
 from tools.exp_tracker.schema import validate_project
 from tools.exp_tracker.seed_data import ensure_seeded
 from tools.exp_tracker.server import create_http_handler
@@ -227,6 +233,44 @@ class ExpTrackerTest(unittest.TestCase):
 
             ignored_item = ignore_inbox_item(storage, inbox_item_id=second_id)
             self.assertEqual(ignored_item["status"], "ignored")
+
+            # Batch adopt test with two additional discovered items
+            (exp_root / "v54-batch-item-1").mkdir()
+            (exp_root / "v54-batch-item-2").mkdir()
+            scan_res2 = scan_latest_progress(
+                storage,
+                project_id="nlpu-localization",
+                worktrees_root=wt_root,
+                experiments_root=exp_root,
+                analysis_root=ana_root,
+                repo_root=tmp_path,
+                pending_candidates_root=tmp_path / "no-pending",
+                check_processes=False,
+            )
+            self.assertEqual(scan_res2["pending_inbox_count"], 2)
+            batch_out = adopt_inbox_items_batch(storage, project_id="nlpu-localization", items_spec=None)
+            self.assertEqual(batch_out["adopted_count"], 2)
+            self.assertEqual(len(batch_out["experiments"]), 2)
+            after_inbox = storage.load_inbox()
+            self.assertEqual(sum(1 for i in after_inbox["items"] if i["status"] == "pending"), 0)
+
+            # Batch ignore test
+            (exp_root / "v54-noise-1").mkdir()
+            scan_res3 = scan_latest_progress(
+                storage,
+                project_id="nlpu-localization",
+                worktrees_root=wt_root,
+                experiments_root=exp_root,
+                analysis_root=ana_root,
+                repo_root=tmp_path,
+                pending_candidates_root=tmp_path / "no-pending",
+                check_processes=False,
+            )
+            ign_out = ignore_inbox_items_batch(
+                storage,
+                inbox_item_ids=[i["id"] for i in scan_res3["pending_items"]],
+            )
+            self.assertEqual(ign_out["ignored_count"], 1)
 
     def test_http_server_and_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
