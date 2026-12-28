@@ -696,3 +696,286 @@ def build_w6_ordered_candidates(
             seen.add(cid)
             ordered.append(cid)
     return ordered
+
+
+# =============================================================================
+# Unified Single-Pool Ranker (`D_unified` single-pass RRF + single L2 model;
+# ZERO `D_old` vs `EqRRF` two-pool split, ZERO `raw_deep_rank=999` sentinel,
+# ZERO `if in_orig_d` piecewise dual-formula patch!)
+# =============================================================================
+
+UNIFIED_W6_POLICY_NAME: str = "w6_unified_single_pool_l2_v1"
+
+
+def featurize_unified_single_pool_row(row: dict[str, Any]) -> list[float]:
+    """Pool-origin-free 30-feature vector over a single homogeneously inspected pool (`D_unified U P0`).
+
+    Never reads `in_orig_d`, `in_eqrrf_d`, `b0_add_score`, or `b0_rev_score`.
+    """
+    d_rk = max(1, int(row.get("raw_deep_rank") or 1))
+    p_rk = row.get("pool_rank")
+    u_rrf = float(row.get("unified_rrf_score") if row.get("unified_rrf_score") is not None else (row.get("eqrrf_score") or 0.0))
+    return [
+        1.0 / d_rk,
+        math.log1p(d_rk),
+        float(row.get("raw_score") or 0.0),
+        1.0 if p_rk is not None else 0.0,
+        (1.0 / max(1, int(p_rk))) if p_rk is not None else 0.0,
+        float(bool(row.get("ep_symbol_call"))),
+        float(bool(row.get("ep_explicit_file"))),
+        float(bool(row.get("ep_module_stem"))),
+        float(bool(row.get("ep_symbol_name"))),
+        float(bool(row.get("ep_boundary_literal"))),
+        float(bool(row.get("ep_kwarg"))),
+        float(bool(row.get("ep_literal"))),
+        float(bool(row.get("ep_env_guard"))),
+        float(bool(row.get("ep_exception"))),
+        float(bool(row.get("ep_bm25_lexical"))),
+        float(row.get("path_clue_jaccard") or 0.0),
+        float(row.get("qualname_clue_jaccard") or 0.0),
+        math.log1p(max(0, int(row.get("fact_count_01") or 0))),
+        math.log1p(max(0, int(row.get("fact_count_02") or 0))),
+        math.log1p(max(0, int(row.get("fact_count_03") or 0))),
+        math.log1p(max(0, int(row.get("fact_count_04") or 0))),
+        float(int(row.get("cat_count") or 0)),
+        math.log1p(max(0, int(row.get("resolved_fact_count") or 0))),
+        math.log1p(max(0, int(row.get("ambiguous_fact_count") or 0))),
+        float(bool(row.get("has_flowing_boundary"))),
+        float(bool(row.get("has_mock_interception"))),
+        float(bool(row.get("p0_same_file"))),
+        float(row.get("p0_callee_overlap_ratio") or 0.0),
+        u_rrf,
+        float(int(row.get("eqrrf_channels_hit") or 0)),
+    ]
+
+
+def rank_unified_review_candidates(
+    cands: dict[str, dict[str, Any]],
+    rev_scores: dict[str, float],
+) -> tuple[list[str], list[str]]:
+    """Origin-free two-tier `P0` review ordering (`Tier-1` hooked in `D_unified` > `Tier-2` isolated/hooked `P0`)."""
+    tier1: list[tuple[float, int, str]] = []
+    tier2: list[tuple[float, int, str]] = []
+    rest: list[tuple[float, int, str]] = []
+
+    for mid, info in cands.items():
+        if not info.get("in_p0") or is_pure_tp_conjunction(info):
+            continue
+        key = (-float(rev_scores.get(mid, 0.0)), int(info.get("raw_deep_rank") or 999), mid)
+        in_u = bool(info.get("in_unified_d"))
+        hooked = bool(info.get("qualified_review_hook"))
+        if in_u and hooked:
+            tier1.append(key)
+        elif hooked or ((not in_u) and int(info.get("ch_call_rank") or 999) == 999):
+            tier2.append(key)
+        else:
+            rest.append(key)
+
+    tier1.sort()
+    tier2.sort()
+    rest.sort()
+    return [m for _, _, m in (tier1 + tier2)], [m for _, _, m in rest]
+
+
+def fit_unified_single_pool_policy(
+    train_fold: Sequence[dict[str, Any]],
+    *,
+    widths: Sequence[int] = WIDTHS_N,
+    l2: float = 50.0,
+) -> dict[str, Any]:
+    """Fit ONE unified addition L2 model + ONE unified review L2 model directly on `D_unified` (`0` two-pool merge).
+
+    Each `entry` in `train_fold` contains:
+    - `repo_fold`: outer/inner repository fold tag;
+    - `task`: `{"pr_weight": float, "candidates": {mid: unified_row_dict}}`;
+    - `target`: `{"is_positive": bool, "fn_candidate_ids": [...], "fp_candidate_ids": [...] (optional)}`.
+    """
+    from .v51_ranker import L2LogisticModel
+
+    width_tuple = tuple(int(w) for w in widths)
+    X_add: list[list[float]] = []
+    y_add: list[int] = []
+    w_add: list[float] = []
+
+    X_rev: list[list[float]] = []
+    y_rev: list[int] = []
+    w_rev: list[float] = []
+
+    by_fold_add: list[tuple[str, list[list[float]], list[int], list[float]]] = []
+    pos_records: list[tuple[str, list[tuple[str, dict[str, Any]]], list[list[float]], int, set[str]]] = []
+
+    for entry in train_fold:
+        rfold = str(entry["repo_fold"])
+        task = entry["task"]
+        tgt = entry["target"]
+        cands: dict[str, dict[str, Any]] = task["candidates"]
+        fn_set = set(tgt.get("fn_candidate_ids") or [])
+        fp_set = set(tgt.get("fp_candidate_ids") or [])
+        gold_set = set(tgt.get("gold_candidate_ids") or [])
+        pr_w = float(task.get("pr_weight", 1.0))
+
+        add_pool = [(mid, info) for mid, info in cands.items() if info.get("in_unified_d") and not info.get("in_p0")]
+        rev_pool = [(mid, info) for mid, info in cands.items() if info.get("in_p0") and info.get("in_unified_d")]
+
+        if add_pool:
+            wa = pr_w / len(add_pool)
+            fa = [featurize_unified_single_pool_row(info) for _, info in add_pool]
+            ya = [1 if mid in fn_set else 0 for mid, _ in add_pool]
+            X_add.extend(fa)
+            y_add.extend(ya)
+            w_add.extend([wa] * len(add_pool))
+            by_fold_add.append((rfold, fa, ya, [wa] * len(add_pool)))
+
+        if rev_pool:
+            wr = pr_w / len(rev_pool)
+            fr = [featurize_unified_single_pool_row(info) for _, info in rev_pool]
+            if fp_set or gold_set:
+                yr = [1 if (mid in fp_set or (gold_set and mid not in gold_set)) else 0 for mid, _ in rev_pool]
+            else:
+                yr = [0 for _ in rev_pool]
+            X_rev.extend(fr)
+            y_rev.extend(yr)
+            w_rev.extend([wr] * len(rev_pool))
+
+        if tgt.get("is_positive") and add_pool:
+            qual_rev_cnt = sum(
+                1
+                for _, info in cands.items()
+                if info.get("in_p0")
+                and (not is_pure_tp_conjunction(info))
+                and (
+                    bool(info.get("qualified_review_hook"))
+                    or ((not info.get("in_unified_d")) and int(info.get("ch_call_rank") or 999) == 999)
+                )
+            )
+            pos_records.append(
+                (rfold, add_pool, [featurize_unified_single_pool_row(info) for _, info in add_pool], qual_rev_cnt, fn_set)
+            )
+
+    add_model = L2LogisticModel(l2=float(l2)).fit(X_add, y_add, w_add)
+    rev_model = L2LogisticModel(l2=float(l2)).fit(X_rev, y_rev, w_rev)
+
+    folds_seen = sorted({rf for rf, _, _, _ in by_fold_add})
+    inner_models: dict[str, L2LogisticModel] = {}
+    if len(folds_seen) >= 2:
+        for val_f in folds_seen:
+            Xi: list[list[float]] = []
+            yi: list[int] = []
+            wi: list[float] = []
+            for rf, fa, ya, wa_l in by_fold_add:
+                if rf != val_f:
+                    Xi.extend(fa)
+                    yi.extend(ya)
+                    wi.extend(wa_l)
+            inner_models[val_f] = L2LogisticModel(l2=float(l2), max_iter=25).fit(Xi, yi, wi)
+
+    tau_bands_by_n: dict[int, tuple[float, float, float]] = {}
+    for nv in width_tuple:
+        min_pos = [1.0, 1.0, 1.0]
+        found_pos = [False, False, False]
+        for rf, add_pool, fa, q_cnt, fn_set in pos_records:
+            rem = max(0, nv - min(nv // 4, q_cnt))
+            if rem <= 0:
+                continue
+            im = inner_models.get(rf, add_model)
+            prs = im.predict_proba(fa)
+            scored_n = sorted(
+                [
+                    (-p, int(info.get("raw_deep_rank") or 999), int(info.get("unified_pool_rank") or 999), mid)
+                    for (mid, info), p in zip(add_pool, prs)
+                ]
+            )
+            for rk_i, (neg_sc, _, _, mid) in enumerate(scored_n[:rem]):
+                if rk_i >= 1 and mid in fn_set:
+                    bi = _rank_band(rk_i)
+                    sv = -neg_sc
+                    if sv < min_pos[bi]:
+                        min_pos[bi] = sv
+                    found_pos[bi] = True
+        t0 = min(0.85 * min_pos[0], 0.0080) if found_pos[0] else 0.0
+        t1 = min(0.78 * min_pos[1], 0.0095) if found_pos[1] else t0
+        t2 = min(0.80 * min_pos[2], 0.0135) if found_pos[2] else t1
+        tau_bands_by_n[nv] = (t0, max(t0, t1), max(t0, t1, t2))
+
+    return {
+        "name": UNIFIED_W6_POLICY_NAME,
+        "l2": float(l2),
+        "add_model": add_model,
+        "rev_model": rev_model,
+        "tau_bands_by_n": tau_bands_by_n,
+    }
+
+
+def select_unified_topn_for_width(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    n_budget: int = 8,
+) -> tuple[list[str], list[str]]:
+    """Select `(addition_ids, review_ids)` from the single unified pool `D_unified` (`0` piecewise dual-pool blend)."""
+    cands: dict[str, dict[str, Any]] = task["candidates"]
+    add_model = state["add_model"]
+    rev_model = state["rev_model"]
+
+    add_pool = [(mid, info) for mid, info in cands.items() if info.get("in_unified_d") and not info.get("in_p0")]
+    add_probs = (
+        add_model.predict_proba([featurize_unified_single_pool_row(info) for _, info in add_pool])
+        if add_pool
+        else []
+    )
+    add_scored = sorted(
+        [
+            (-p, int(info.get("raw_deep_rank") or 999), int(info.get("unified_pool_rank") or 999), mid)
+            for (mid, info), p in zip(add_pool, add_probs)
+        ]
+    )
+
+    p0_items = [(mid, info) for mid, info in cands.items() if info.get("in_p0")]
+    rev_probs = (
+        rev_model.predict_proba([featurize_unified_single_pool_row(info) for _, info in p0_items])
+        if p0_items
+        else []
+    )
+    rev_score_map = {mid: float(p) for (mid, _), p in zip(p0_items, rev_probs)}
+    all_tiered_rev, rest_rev = rank_unified_review_candidates(cands, rev_score_map)
+
+    b_max = n_budget // 4
+    chosen_rev = list(all_tiered_rev[:b_max])
+    rem = max(0, n_budget - len(chosen_rev))
+    raw_scored_add = [(mid, -neg_sc) for neg_sc, _, _, mid in add_scored[:rem]]
+
+    if len(raw_scored_add) + len(chosen_rev) < n_budget:
+        used_r = set(chosen_rev)
+        need = n_budget - len(raw_scored_add) - len(chosen_rev)
+        chosen_rev.extend([m for m in rest_rev if m not in used_r][:need])
+
+    taus = state.get("tau_bands_by_n", {}).get(n_budget, (0.0, 0.0, 0.0))
+    min_keep = 0 if chosen_rev else 1
+    chosen_add = [
+        mid
+        for idx, (mid, sc) in enumerate(raw_scored_add)
+        if idx < min_keep or sc >= float(taus[_rank_band(idx)])
+    ]
+
+    free_slots = n_budget - len(chosen_add) - len(chosen_rev)
+    if free_slots > 0 and len(all_tiered_rev) > b_max:
+        used_r = set(chosen_rev)
+        extra_qual = [m for m in all_tiered_rev[b_max:] if m not in used_r]
+        chosen_rev.extend(extra_qual[:free_slots])
+
+    return chosen_add, chosen_rev
+
+
+def build_unified_ordered_candidates(
+    state: dict[str, Any],
+    task: dict[str, Any],
+    n_budget: int = 8,
+) -> list[str]:
+    """Return ordered deduplicated unified display list (`addition_ids + review_ids`, `<= n_budget`)."""
+    add_ids, rev_ids = select_unified_topn_for_width(state, task, n_budget=n_budget)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for cid in add_ids + rev_ids:
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered

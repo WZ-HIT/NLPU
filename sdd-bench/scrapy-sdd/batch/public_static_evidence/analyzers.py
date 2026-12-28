@@ -1581,3 +1581,417 @@ def ensure_bundle_covers_candidates(
         groups=merged_groups,
         diagnostics=merged_diag,
     )
+
+
+UNIFIED_RRF_K: float = 60.0
+
+
+def discover_unified_single_pool_candidates(
+    index: RepoSourceIndex,
+    clues: TaskClues,
+    *,
+    canonical_p0: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[tuple[str, float, list[str], dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Single-pass unified 5-channel RRF + structural coupling retriever over `index.all_tests`.
+
+    Eliminates the legacy `D_old` vs `EqRRF` two-pool split by unifying:
+    - Channel 1 (`ch_call`): direct & 1-hop test-helper production symbol callsites;
+    - Channel 2 (`ch_path`): explicit paths, module stems, symbol names, and lexical identifiers;
+    - Channel 3 (`ch_kwarg`): boundary predicates, keyword arguments, and string literals;
+    - Channel 4 (`ch_guard`): exception/warning contracts, `conftest.py` fixture `skip`/`xfail`
+      penetration, mark aliases, decorators, and module namespace introspection;
+    - Channel 5 (`ch_bm25`): full-prose BM25 Top-150 lexical channel;
+    alongside the structural conjunction rank (`r_struct`) and all 10 `ep_*` entry-path tags in one pass.
+    """
+    p0_list = list(canonical_p0 or [])
+    paths_by_tid: dict[str, set[str]] = defaultdict(set)
+    matched_prod_defs: dict[str, list[dict[str, Any]]] = {}
+    explicit_leaves: dict[str, dict[str, Any]] = {}
+
+    for item in clues.explicit_symbols:
+        sym = item["symbol"]
+        leaf = sym.rsplit(".", 1)[-1].lower()
+        if len(leaf) >= 3:
+            explicit_leaves.setdefault(leaf, item)
+            pdefs = index.prod_by_leaf_lower.get(leaf)
+            if pdefs:
+                matched_prod_defs[leaf] = pdefs[:8]
+
+    for inf in clues.inferred_symbol_stems:
+        st = inf["stem"].lower()
+        for pleaf, pdefs in index.prod_by_leaf_lower.items():
+            if pleaf.startswith(st) and len(pleaf) <= len(st) + 4:
+                matched_prod_defs.setdefault(pleaf, pdefs[:6])
+                explicit_leaves.setdefault(
+                    pleaf, {"symbol": pdefs[0]["leaf"], "source": "inferred_stem", "span": inf["span"]}
+                )
+
+    if p0_list:
+        default_sp = (
+            clues.explicit_symbols[0]["span"]
+            if clues.explicit_symbols
+            else {"line_start": 1, "line_end": 1, "quote": ""}
+        )
+        p0_prod_freq: Counter[str] = Counter()
+        for pid in p0_list:
+            t_m = index.tests_by_id.get(pid)
+            if not t_m:
+                continue
+            for lf in t_m.get("called_leaves") or []:
+                lf_low = lf.lower()
+                if len(lf_low) >= 4 and lf_low in index.prod_by_leaf_lower:
+                    callers_cnt = len(index.tests_by_called_leaf_lower.get(lf_low) or [])
+                    if 1 <= callers_cnt <= 180:
+                        p0_prod_freq[lf_low] += 1
+        for lf_low, _cnt in p0_prod_freq.most_common(6):
+            pdefs = index.prod_by_leaf_lower.get(lf_low) or []
+            if pdefs:
+                matched_prod_defs.setdefault(lf_low, pdefs[:6])
+                explicit_leaves.setdefault(
+                    lf_low, {"symbol": pdefs[0]["leaf"], "source": "p0_inferred_anchor", "span": default_sp}
+                )
+
+    ch_call_sc: dict[str, float] = defaultdict(float)
+    for leaf_low, clue_meta in explicit_leaves.items():
+        weight = 6.5 if leaf_low in matched_prod_defs else 4.0
+        if clue_meta.get("source") == "inferred_stem":
+            weight *= 0.8
+        callers = index.tests_by_called_leaf_lower.get(leaf_low) or []
+        idf = 1.0 if len(callers) <= 25 else (0.55 if len(callers) <= 120 else 0.22)
+        for tid in callers:
+            ch_call_sc[tid] += weight * idf
+            paths_by_tid[tid].add("path_a_symbol_call")
+
+    explicit_file_stems: set[str] = set()
+    for p_item in clues.explicit_paths:
+        stem = re.sub(r"^test_|_test$", "", Path(p_item["path"]).stem.lower())
+        if len(stem) >= 3 and stem not in {"init", "__init__", "base", "common", "utils", "tests"}:
+            explicit_file_stems.add(stem)
+
+    kw_set = set(clues.keywords[:24])
+    kwarg_names = {x["param"].lower() for x in clues.explicit_kwargs}
+    kwarg_vals = {x["value"].lower() for x in clues.explicit_kwargs if len(x["value"]) >= 2}
+    exc_names = {x["name"].lower() for x in clues.exceptions_and_warnings}
+    guard_tokens = {x["guard"].lower() for x in clues.backends_and_guards}
+    pred_ids = {p["predicate_id"] for p in clues.boundary_predicates}
+    want_ns = any(k in kw_set for k in ("__lazy_modules__", "lazy", "import", "serializable", "__all__"))
+
+    guard_matched_fixtures: set[str] = set()
+    importorskip_only_fixtures: set[str] = set()
+    guard_matched_aliases: set[str] = set()
+    if guard_tokens:
+        for fx_name, fx_defs in index.fixtures_by_name.items():
+            fx_low = fx_name.lower()
+            for fd in fx_defs:
+                guards_list = fd.get("guards") or []
+                cond_blob = " ".join(
+                    g["condition"].lower() + " " + g.get("reason", "").lower() for g in guards_list
+                )
+                if any(gt in fx_low or gt in cond_blob for gt in guard_tokens):
+                    if any(g["guard_kind"] in {"skip", "xfail"} for g in guards_list):
+                        guard_matched_fixtures.add(fx_name)
+                    else:
+                        importorskip_only_fixtures.add(fx_name)
+        for c_meta in (*index.conftest_files.values(), *index.test_files.values()):
+            for ma_name, ma in (c_meta.get("mark_aliases") or {}).items():
+                blob = f"{ma_name} {ma.get('expr', '')} {' '.join(ma.get('usefixtures') or [])}".lower()
+                if any(gt in blob for gt in guard_tokens):
+                    guard_matched_aliases.add(ma_name)
+
+    ch_path_sc: dict[str, float] = defaultdict(float)
+    ch_kw_sc: dict[str, float] = defaultdict(float)
+    ch_guard_sc: dict[str, float] = defaultdict(float)
+    raw_linear_sc: dict[str, float] = defaultdict(float)
+    for tid, csc in ch_call_sc.items():
+        raw_linear_sc[tid] += csc
+
+    for t in index.all_tests:
+        tid = t["test_id"]
+        rel_low = t["rel_path"].lower()
+        q_low = t["qual_name"].lower()
+        has_api_call = "path_a_symbol_call" in paths_by_tid[tid]
+
+        p_sc = 0.0
+        for p_item in clues.explicit_paths:
+            if rel_low.endswith(p_item["path"].lower()):
+                p_sc += 10.0
+                paths_by_tid[tid].add("path_a_explicit_file")
+        for st in explicit_file_stems:
+            if st in rel_low:
+                p_sc += 3.5
+                paths_by_tid[tid].add("path_a_module_stem")
+        for leaf_low, c_meta in explicit_leaves.items():
+            if len(leaf_low) >= 4 and (leaf_low in q_low or leaf_low in rel_low):
+                p_sc += 4.5 if c_meta.get("source") in {"backtick_call", "call_expr", "backtick_ident"} else 2.6
+                paths_by_tid[tid].add("path_a_symbol_name")
+        if kw_set:
+            toks = set(re.findall(r"[a-z0-9]{3,}", f"{rel_low} {q_low}"))
+            ov = kw_set & toks
+            if ov:
+                p_sc += 1.0 * min(5, len(ov))
+                if len(ov) >= 2:
+                    paths_by_tid[tid].add("path_b_lexical")
+        if p_sc > 0.0:
+            ch_path_sc[tid] = p_sc
+            raw_linear_sc[tid] += p_sc
+
+        k_sc = 0.0
+        has_boundary_hit = False
+        if "SINGLE_LINE_NO_TRAILING_NEWLINE" in pred_ids and t.get("has_single_line_no_nl_str"):
+            k_sc += 4.8
+            has_boundary_hit = True
+            paths_by_tid[tid].add("path_b_boundary_literal")
+        if "DUPLICATE_OR_MANGLED_KEYS" in pred_ids and t.get("has_dup_csv_or_mangled_key"):
+            k_sc += 3.5
+            has_boundary_hit = True
+            paths_by_tid[tid].add("path_b_boundary_literal")
+        if "NUMERIC_TYPE_OR_SCALAR_VALIDATION" in pred_ids and t.get("has_float_int_literal"):
+            k_sc += 4.2
+            has_boundary_hit = True
+            paths_by_tid[tid].add("path_b_boundary_literal")
+        t_kws = {k.lower() for k in t["kw_names"]}
+        kw_ov = kwarg_names & t_kws
+        if kw_ov:
+            k_sc += 2.2 * len(kw_ov)
+            paths_by_tid[tid].add("path_b_kwarg")
+        if kwarg_vals:
+            t_strs_low = " ".join(t["str_samples"]).lower()
+            if any(v in t_strs_low for v in kwarg_vals):
+                k_sc += 2.0
+                paths_by_tid[tid].add("path_b_literal")
+        if k_sc > 0.0:
+            ch_kw_sc[tid] = k_sc
+            raw_linear_sc[tid] += k_sc
+
+        g_sc = 0.0
+        has_guard_hit = False
+        if guard_tokens:
+            decs_set = set(t["decorators"])
+            ufx_set = set(t["direct_usefixtures"]) | set(t["arg_names"])
+            if (decs_set & guard_matched_aliases) or (ufx_set & guard_matched_fixtures):
+                g_sc += 6.8
+                has_guard_hit = True
+                paths_by_tid[tid].add("path_b_env_guard")
+            elif ufx_set & importorskip_only_fixtures:
+                g_sc += 1.2
+                paths_by_tid[tid].add("path_b_importorskip_fixture")
+            else:
+                decs_low = " ".join(t["decorators"]).lower()
+                args_low = " ".join([*t["direct_usefixtures"], *t["arg_names"]]).lower()
+                if any(gt in decs_low or gt in args_low for gt in guard_tokens):
+                    g_sc += 4.0
+                    has_guard_hit = True
+                    paths_by_tid[tid].add("path_b_env_guard")
+                elif any(gt in rel_low or gt in q_low for gt in guard_tokens):
+                    g_sc += 2.2
+                    has_guard_hit = True
+                    paths_by_tid[tid].add("path_b_env_guard")
+        if exc_names and (exc_names & {x.lower() for x in t["raises_warns"]}):
+            g_sc += 3.0
+            paths_by_tid[tid].add("path_b_exception")
+        if want_ns and t.get("has_namespace_dict"):
+            g_sc += 4.8
+            paths_by_tid[tid].add("path_b_namespace_introspection")
+        if g_sc > 0.0:
+            ch_guard_sc[tid] = g_sc
+            raw_linear_sc[tid] += g_sc
+
+        if has_api_call and (has_guard_hit or has_boundary_hit):
+            raw_linear_sc[tid] += 5.5
+            if has_guard_hit and has_boundary_hit:
+                raw_linear_sc[tid] += 4.5
+
+    bm25_top = _bm25_prose_top_k(index, clues, top_k=150)
+    ch_bm25_sc: dict[str, float] = {}
+    if bm25_top:
+        max_bm25 = max(sc for _, sc in bm25_top) or 1.0
+        for rank_idx, (tid, bsc) in enumerate(bm25_top):
+            if bsc > 0.0:
+                ch_bm25_sc[tid] = float(bsc)
+                paths_by_tid[tid].add("path_c_bm25_lexical")
+                if rank_idx < 30:
+                    raw_linear_sc[tid] += 2.4 + 3.2 * (bsc / max_bm25) * (1.0 - rank_idx / 45.0)
+
+    def _to_ranks(sc_map: dict[str, float], cap: int = 200) -> dict[str, int]:
+        ordered = sorted(sc_map.items(), key=lambda kv: (-kv[1], kv[0]))[:cap]
+        return {tid: r_idx for r_idx, (tid, _) in enumerate(ordered, start=1)}
+
+    r_call = _to_ranks(ch_call_sc, 200)
+    r_path = _to_ranks(ch_path_sc, 200)
+    r_kw = _to_ranks(ch_kw_sc, 200)
+    r_guard = _to_ranks(ch_guard_sc, 200)
+    r_bm25 = _to_ranks(ch_bm25_sc, 150)
+    r_struct = _to_ranks({tid: sc for tid, sc in raw_linear_sc.items() if sc >= 2.2}, 250)
+
+    all_tids = set(r_struct) | set(r_call) | set(r_path) | set(r_kw) | set(r_guard) | set(r_bm25)
+    entries: list[tuple[float, int, float, str, dict[str, Any]]] = []
+    for tid in all_tids:
+        eq_rrf = 0.0
+        n_hit = 0
+        for rmap in (r_call, r_path, r_kw, r_guard, r_bm25):
+            rk = rmap.get(tid)
+            if rk is not None:
+                eq_rrf += 1.0 / (UNIFIED_RRF_K + rk)
+                n_hit += 1
+        st_rk = r_struct.get(tid)
+        unified_rrf = eq_rrf + (1.0 / (UNIFIED_RRF_K + st_rk) if st_rk is not None else 0.0)
+        base_sc = float(raw_linear_sc.get(tid) or 0.0)
+        if base_sc < 2.2:
+            base_sc = round(2.2 + 90.0 * eq_rrf, 3)
+        meta = {
+            "unified_rrf_score": round(unified_rrf, 8),
+            "eqrrf_score": round(eq_rrf, 8),
+            "eqrrf_channels_hit": n_hit,
+            "ch_call_rank": r_call.get(tid, 999),
+            "ch_path_rank": r_path.get(tid, 999),
+            "ch_kwarg_rank": r_kw.get(tid, 999),
+            "ch_guard_rank": r_guard.get(tid, 999),
+            "ch_bm25_rank": r_bm25.get(tid, 999),
+        }
+        entries.append((unified_rrf, n_hit, base_sc, tid, meta))
+
+    entries.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
+    ranked_out: list[tuple[str, float, list[str], dict[str, Any]]] = []
+    for u_rk, (_, _, base_sc, tid, meta) in enumerate(entries, start=1):
+        meta["eqrrf_full_rank"] = u_rk
+        ranked_out.append((tid, base_sc, sorted(paths_by_tid[tid]), meta))
+    return ranked_out, matched_prod_defs
+
+
+def extract_unified_task_evidence_and_features(
+    *,
+    task_id: str,
+    task_markdown: str,
+    index: RepoSourceIndex,
+    canonical_p0: list[str] | None = None,
+    max_deep_candidates: int = MAX_DEEP_CANDIDATES,
+    model_profile: str = "unified",
+    clues_override: TaskClues | None = None,
+) -> tuple[TaskEvidenceBundle, dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Build ONE unified `TaskEvidenceBundle` (`D_unified U P0`) and homogeneous structural+RRF feature map.
+
+    Every candidate in `D_unified` (`<= max_deep_candidates`) and `P0` is deep-inspected in the same pass,
+    receiving real `raw_deep_rank` (`1..|D_unified U P0|`), `pool_rank`, `raw_score`, and 5-channel RRF metadata
+    with zero `D_old` vs `EqRRF` two-pool split and zero `raw_deep_rank = 999` sentinel distortion.
+    """
+    from .structural_features import extract_d_layer_structural_features
+
+    p0_list = list(canonical_p0 or [])
+    clues = clues_override if clues_override is not None else extract_task_clues(task_markdown)
+    ranked_pool, matched_prod_defs = discover_unified_single_pool_candidates(
+        index, clues, canonical_p0=p0_list
+    )
+    meta_by_tid = {tid: meta for tid, _, _, meta in ranked_pool}
+    sc_ep_by_tid = {tid: (bsc, eps) for tid, bsc, eps, _ in ranked_pool}
+
+    unified_pool_tids = [tid for tid, _, _, _ in ranked_pool[:max_deep_candidates]]
+    unified_rank_map = {t: r_i for r_i, t in enumerate(unified_pool_tids, start=1)}
+    p0_resolvable = [c for c in p0_list if c in index.tests_by_id]
+    inspect_tids = list(dict.fromkeys([*unified_pool_tids, *p0_resolvable]))
+
+    ast_by_file: dict[str, ast.Module] = {}
+    file_lines_cache: dict[str, list[str]] = {}
+    for tid in inspect_tids:
+        rel = tid.split("::", 1)[0]
+        if rel in ast_by_file:
+            continue
+        fpath = index.repo_root / rel
+        if not fpath.is_file():
+            continue
+        raw = fpath.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != index.file_hashes.get(rel):
+            continue
+        src = raw.decode("utf-8", errors="replace")
+        file_lines_cache[rel] = src.splitlines()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast_by_file[rel] = ast.parse(src)
+        except SyntaxError:
+            continue
+
+    groups: list[CandidateEvidenceGroup] = []
+    for tid in inspect_tids:
+        rel = tid.split("::", 1)[0]
+        tree = ast_by_file.get(rel)
+        t_meta = index.tests_by_id.get(tid)
+        if tree is None or t_meta is None:
+            continue
+        bsc, eps = sc_ep_by_tid.get(tid, (0.0, ["p0_direct_inspection"]))
+        grp = _deep_inspect_test_method(
+            index,
+            clues,
+            t_meta,
+            tree,
+            file_lines_cache,
+            matched_prod_defs,
+            eps or ["p0_direct_inspection"],
+            bsc,
+        )
+        groups.append(grp)
+
+    groups.sort(key=lambda g: (-g.score, g.test_id))
+    _attach_contrastive_siblings(groups)
+
+    deep_order = [g.test_id for g in groups]
+    deep_set = set(deep_order)
+    full_pool_ids = deep_order + [tid for tid, _, _, _ in ranked_pool if tid not in deep_set]
+
+    diag = {
+        "total_repo_tests": len(index.all_tests),
+        "unified_rrf_pool_size": len(ranked_pool),
+        "unified_deep_cap": len(unified_pool_tids),
+        "deep_inspected_count": len(groups),
+        "matched_prod_symbol_count": len(matched_prod_defs),
+        "fact_counts_by_category": {
+            cat: sum(1 for g in groups for f in g.facts if f.category == cat)
+            for cat in ("01_CALL_ARGS", "02_RESULT_ASSERTION", "03_BOUNDARY_INPUT", "04_BYPASS_ENV_GUARD")
+        },
+    }
+    bundle = TaskEvidenceBundle(
+        task_id=task_id,
+        tree_sha256=index.tree_sha256,
+        analyzer_version=index.analyzer_version,
+        clues=clues.to_dict(),
+        candidate_pool_ids=full_pool_ids,
+        groups=groups,
+        diagnostics=diag,
+    )
+    f_rows, evidence_refs = extract_d_layer_structural_features(
+        index=index,
+        bundle=bundle,
+        task_markdown=task_markdown,
+        canonical_p0=p0_list,
+        model_profile=model_profile,
+    )
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    for fr in f_rows:
+        cid = str(fr["test_id"])
+        rm = meta_by_tid.get(
+            cid,
+            {
+                "unified_rrf_score": 0.0,
+                "eqrrf_score": 0.0,
+                "eqrrf_channels_hit": 0,
+                "eqrrf_full_rank": 999,
+                "ch_call_rank": 999,
+                "ch_path_rank": 999,
+                "ch_kwarg_rank": 999,
+                "ch_guard_rank": 999,
+                "ch_bm25_rank": 999,
+            },
+        )
+        row = dict(fr)
+        row.update(rm)
+        row["in_unified_d"] = cid in unified_rank_map
+        row["unified_pool_rank"] = int(unified_rank_map.get(cid, 999))
+        row["qualified_review_hook"] = bool(
+            row.get("has_mock_interception")
+            or str(row.get("b_guard_applies") or "none") != "none"
+            or bool(row.get("a_shared_check_only"))
+            or str(row.get("b_warning_capture_mode") or "none") != "none"
+            or bool(row.get("b_has_omitted_default"))
+        )
+        rows_by_id[cid] = row
+
+    return bundle, rows_by_id, evidence_refs

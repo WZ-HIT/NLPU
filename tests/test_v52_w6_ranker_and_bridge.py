@@ -554,3 +554,115 @@ class TestW6RankerAndBridgeUnittest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td3:
             test_trailing_comma_repair_and_t12c_v2_w6_contract(Path(td3))
 
+    def test_unified_single_pool_retriever_and_origin_free_ranker(self) -> None:
+        """Verify unified single-pool RRF + single L2 ranker eliminates D_old/EqRRF split & 999 rank bias."""
+        from experiment.openspec_routed.v52_w6_ranker import (
+            UNIFIED_W6_POLICY_NAME,
+            build_unified_ordered_candidates,
+            fit_unified_single_pool_policy,
+            select_unified_topn_for_width,
+        )
+        from public_static_evidence import extract_unified_task_evidence_and_features
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mypkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "mypkg/__init__.py").write_text("", encoding="utf-8")
+            (root / "mypkg/codec.py").write_text(
+                "def decode_payload(buf: bytes, backend: str = 'pyarrow') -> str:\n"
+                "    return buf.decode('utf-8')\n",
+                encoding="utf-8",
+            )
+            (root / "tests/conftest.py").write_text(
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def pyarrow_guard():\n"
+                "    pytest.skip('pyarrow backend unavailable')\n",
+                encoding="utf-8",
+            )
+            (root / "tests/test_codec.py").write_text(
+                "from mypkg.codec import decode_payload\n\n"
+                "def test_decode_pyarrow_fixture(pyarrow_guard):\n"
+                "    assert decode_payload(b'abc', backend='pyarrow') == 'abc'\n\n"
+                "def test_decode_prose_only_fallback():\n"
+                "    # prose token anchor: surrogate_escape_recovery\n"
+                "    assert decode_payload(b'xyz') == 'xyz'\n\n"
+                "def test_p0_unrelated_isolated():\n"
+                "    assert 1 + 1 == 2\n\n"
+                "def test_p0_shielded_exact_kwarg():\n"
+                "    assert decode_payload(b'ok', backend='pyarrow') == 'ok'\n",
+                encoding="utf-8",
+            )
+
+            task_md = (
+                "## Title\nFix `decode_payload` when `backend='pyarrow'` under `pyarrow` guard\n\n"
+                "## Body\nAlso handle surrogate_escape_recovery cleanly.\n"
+            )
+            p0 = [
+                "tests/test_codec.py::test_p0_unrelated_isolated",
+                "tests/test_codec.py::test_p0_shielded_exact_kwarg",
+            ]
+            idx = build_or_load_source_index(root, use_disk_cache=False)
+            bundle, rows_by_id, _ = extract_unified_task_evidence_and_features(
+                task_id="synth__unified_1",
+                task_markdown=task_md,
+                index=idx,
+                canonical_p0=p0,
+                max_deep_candidates=2,
+            )
+
+            # 1. Both conftest fixture guard AND P0 items are homogeneously deep-inspected without `999` rank sentinel!
+            fx_tid = "tests/test_codec.py::test_decode_pyarrow_fixture"
+            iso_tid = "tests/test_codec.py::test_p0_unrelated_isolated"
+            tp_tid = "tests/test_codec.py::test_p0_shielded_exact_kwarg"
+            self.assertIn(fx_tid, rows_by_id)
+            self.assertLess(rows_by_id[fx_tid]["ch_guard_rank"], 5)
+            self.assertLess(rows_by_id[iso_tid]["raw_deep_rank"], 999)
+            self.assertIsNotNone(rows_by_id[iso_tid]["pool_rank"])
+            self.assertEqual(bundle.diagnostics["unified_deep_cap"], 2)
+
+            # 2. Explicitly assert zero legacy dual-pool fields exist or affect selection!
+            for r in rows_by_id.values():
+                self.assertNotIn("in_orig_d", r)
+                self.assertNotIn("in_eqrrf_d", r)
+                self.assertNotIn("b0_add_score", r)
+                self.assertNotIn("b0_rev_score", r)
+
+            fold_entries = [
+                {
+                    "repo_fold": "fold_a",
+                    "task": {"pr_weight": 1.0, "candidates": rows_by_id},
+                    "target": {
+                        "is_positive": True,
+                        "fn_candidate_ids": [fx_tid],
+                        "fp_candidate_ids": [iso_tid],
+                    },
+                },
+                {
+                    "repo_fold": "fold_b",
+                    "task": {"pr_weight": 1.0, "candidates": rows_by_id},
+                    "target": {
+                        "is_positive": True,
+                        "fn_candidate_ids": [fx_tid],
+                        "fp_candidate_ids": [iso_tid],
+                    },
+                },
+            ]
+            u_state = fit_unified_single_pool_policy(fold_entries, widths=(4, 6, 8, 12), l2=25.0)
+            self.assertEqual(u_state["name"], UNIFIED_W6_POLICY_NAME)
+
+            for n_w in (4, 6, 8, 12):
+                add_ids, rev_ids = select_unified_topn_for_width(
+                    u_state, {"candidates": rows_by_id}, n_budget=n_w
+                )
+                self.assertLessEqual(len(add_ids) + len(rev_ids), n_w)
+                self.assertTrue(set(add_ids).isdisjoint(set(rev_ids)))
+                self.assertIn(fx_tid, add_ids)
+                self.assertIn(iso_tid, rev_ids)
+                self.assertNotIn(tp_tid, rev_ids)
+                self.assertEqual(
+                    build_unified_ordered_candidates(u_state, {"candidates": rows_by_id}, n_budget=n_w),
+                    add_ids + rev_ids,
+                )
+
