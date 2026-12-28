@@ -413,12 +413,15 @@ def is_pure_tp_conjunction(info: dict[str, Any]) -> bool:
 
 
 def rank_tiered_review_candidates(task: dict[str, Any]) -> list[str]:
-    """Two-tier review ranking (`Tier-1` hooked `D & P0` > `Tier-2` isolated `P0 \\ D` with `TP` shield)."""
+    """Two-tier review ranking (`Tier-1` hooked `D & P0` > `Tier-2` isolated `P0 \\ D`, both with `TP` shield)."""
     cands = task["candidates"]
     tier1 = [
         (mid, info)
         for mid, info in cands.items()
-        if info.get("in_orig_d") and info.get("in_p0") and info.get("qualified_review_hook")
+        if info.get("in_orig_d")
+        and info.get("in_p0")
+        and info.get("qualified_review_hook")
+        and (not is_pure_tp_conjunction(info))
     ]
     tier1.sort(key=lambda kv: (-float(kv[1]["b0_rev_score"]), int(kv[1]["raw_deep_rank"]), kv[0]))
 
@@ -653,7 +656,11 @@ def select_w6_topn_for_width(
 
     if len(raw_scored_add) + len(chosen_rev) < n_budget:
         used = set(chosen_rev)
-        rest = [(mid, info) for mid, info in cands.items() if info.get("in_p0") and mid not in used]
+        rest = [
+            (mid, info)
+            for mid, info in cands.items()
+            if info.get("in_p0") and mid not in used and (not is_pure_tp_conjunction(info))
+        ]
         rest.sort(key=lambda kv: (-float(kv[1]["b0_rev_score"]), int(kv[1]["raw_deep_rank"]), kv[0]))
         need = n_budget - len(raw_scored_add) - len(chosen_rev)
         chosen_rev.extend(mid for mid, _ in rest[:need])
