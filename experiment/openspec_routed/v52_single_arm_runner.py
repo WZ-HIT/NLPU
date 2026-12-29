@@ -228,6 +228,10 @@ def _build_v52_fingerprint(
     }
     if enable_t12c_v2_w6_contract:
         fp["t12c_v2_w6_contract"] = True
+    if item.get("allow_remove") is False:
+        fp["allow_remove"] = False
+    if bool(item.get("enable_extension_host_allowance", False)):
+        fp["extension_host_allowance"] = True
     return fp
 
 
@@ -463,6 +467,8 @@ def execute_v52_single_arm(
                 enable_t12c_verifier=True,
                 batch_threshold=3,
                 enable_t12c_v2_w6_contract=enable_t12c_v2_w6_contract,
+                allow_remove=bool(item.get("allow_remove", True)),
+                enable_extension_host_allowance=bool(item.get("enable_extension_host_allowance", False)),
             )
 
             done_rec = {

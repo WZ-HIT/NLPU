@@ -64,7 +64,13 @@ V52_CONTRACT_VERSION = "v52-selective-structured-v1"
 V52_EVIDENCE_MODE = "v52-routed-q0-structured-v1"
 V52_PLAN_SCHEMA = "v52-stage2-single-arm-plan-v1"
 V52_SINGLE_ARM = "V52"
-ALLOWED_ROUTED_EVIDENCE_ARMS: frozenset[str] = frozenset({"S", "S+Repo", "S+Repo+CS"})
+ALLOWED_ROUTED_EVIDENCE_ARMS: frozenset[str] = frozenset({
+    "S",
+    "S+Repo",
+    "S+Repo+CS",
+    "S+ConflictE4",
+    "S+ExtHost",
+})
 
 ALLOWED_ADD_REASON_TYPES: tuple[str, ...] = (
     "direct_behavior_or_contract_conflict",
@@ -102,14 +108,22 @@ def _v52_prompt_prefix_and_suffix(
     task_markdown: str,
     canonical_p0: list[str],
     include_prep_fixture_scope_hint: bool = False,
+    allow_remove: bool = True,
+    default_delta_contract_block: str = "",
 ) -> tuple[str, str]:
     p0_block = "\n".join(f"- `{cid}`" for cid in canonical_p0) if canonical_p0 else "- *(empty list `[]`)*"
+    contract_sec = (
+        f"\n{default_delta_contract_block.strip()}\n"
+        if default_delta_contract_block and default_delta_contract_block.strip()
+        else ""
+    )
     prefix = (
         "# Stage-2 Test Update Verification Review\n\n"
         "You are reviewing an initial method-level test localization draft (`P0`) for a software engineering task.\n"
         "The repository at `/workspace` is the pre-task base snapshot (read-only). Do NOT run tests.\n\n"
         "## Public Task Description\n\n"
-        f"{task_markdown.strip()}\n\n"
+        f"{task_markdown.strip()}\n"
+        f"{contract_sec}\n"
         "## Initial Sealed Draft (`P0`)\n\n"
         f"{p0_block}\n"
     )
@@ -120,6 +134,30 @@ def _v52_prompt_prefix_and_suffix(
         if include_prep_fixture_scope_hint
         else ""
     )
+    if allow_remove:
+        rule5_text = (
+            "5. **Counterevidence-Only Removal (`remove`)**: Remove a method from `P0` ONLY when concrete `/workspace` "
+            "counterevidence proves it does NOT need editing (`input_or_default_not_triggered`, `scope_or_target_mismatch`, "
+            "`covered_by_shared_fixture_or_import`, or `already_handles_behavior`).\n"
+        )
+        rem_schema_block = (
+            '  "remove": [\n'
+            "    {\n"
+            '      "test_id": "relative/test_file.py::test_existing_in_p0",\n'
+            '      "counterevidence_type": "scope_or_target_mismatch",\n'
+            '      "source_ref": "relative/test_file.py:L45-L52",\n'
+            '      "counterevidence": "Exercises async client only; task modifies sync client."\n'
+            "    }\n"
+            "  ],\n"
+        )
+    else:
+        rule5_text = (
+            "5. **Draft Deletion Lock (`allow_remove = false`)**: Every method in `P0` has pre-verified direct target "
+            "binding without omitted-default pass-through risk. Do NOT delete any `P0` item; always output `\"remove\": []` "
+            "and focus strictly on verifying whether any omitted test needs to be added.\n"
+        )
+        rem_schema_block = '  "remove": [],\n'
+
     suffix = (
         "\n## Review Protocol, Symmetric Null-Hypothesis Guard & Structured Output Contract\n\n"
         "1. **Symmetric Null Hypothesis (No Implicit Wake-Up Bias)**: Being selected for this review does NOT imply "
@@ -138,9 +176,7 @@ def _v52_prompt_prefix_and_suffix(
         "4. **Anti-Sibling-Flood Guardrail**: Never bulk-add sibling test methods from the same test file/class merely "
         "because they touch the same module, helper, or fixture. Add multiple methods from one file ONLY when each "
         "method individually satisfies Rule 3 with its own `source_ref` (`relative/path.py:Lstart-Lend`).\n"
-        "5. **Counterevidence-Only Removal (`remove`)**: Remove a method from `P0` ONLY when concrete `/workspace` "
-        "counterevidence proves it does NOT need editing (`input_or_default_not_triggered`, `scope_or_target_mismatch`, "
-        "`covered_by_shared_fixture_or_import`, or `already_handles_behavior`).\n"
+        f"{rule5_text}"
         "6. **Focused Verification & Strict Output Format**: Use targeted searches and bounded line reads around `P0` "
         f"and the listed candidate locations so you leave ample budget for your final response. {prep_hint}Keep `evidence` and "
         "`counterevidence` concise plain text (avoid raw unescaped backslashes). Output ONLY a single JSON object as "
@@ -155,14 +191,7 @@ def _v52_prompt_prefix_and_suffix(
         '      "evidence": "Calls target foo(-1) and asserts legacy return value -1."\n'
         "    }\n"
         "  ],\n"
-        '  "remove": [\n'
-        "    {\n"
-        '      "test_id": "relative/test_file.py::test_existing_in_p0",\n'
-        '      "counterevidence_type": "scope_or_target_mismatch",\n'
-        '      "source_ref": "relative/test_file.py:L45-L52",\n'
-        '      "counterevidence": "Exercises async client only; task modifies sync client."\n'
-        "    }\n"
-        "  ],\n"
+        f"{rem_schema_block}"
         '  "notes": "Brief summary (use empty add and remove lists when P0 already holds)."\n'
         "}\n"
         "```\n"
@@ -178,6 +207,8 @@ def render_v52_selective_prompt_with_offsets(
     evidence_block: str,
     section_offsets: dict[str, tuple[int, int]] | None = None,
     include_prep_fixture_scope_hint: bool = False,
+    allow_remove: bool = True,
+    default_delta_contract_block: str = "",
 ) -> tuple[str, dict[str, Any]]:
     """Render single-arm `v5.2` Stage-2 prompt mounting frozen `Q0` `evidence_block` with exact UTF-8 byte offsets."""
     if routed_evidence_arm not in ALLOWED_ROUTED_EVIDENCE_ARMS:
@@ -191,6 +222,8 @@ def render_v52_selective_prompt_with_offsets(
         task_markdown=task_markdown,
         canonical_p0=canonical_p0,
         include_prep_fixture_scope_hint=include_prep_fixture_scope_hint,
+        allow_remove=allow_remove,
+        default_delta_contract_block=default_delta_contract_block,
     )
     prefix_end = len(prefix.encode("utf-8"))
     sec = section_offsets or {}
@@ -571,6 +604,8 @@ def apply_v52_structured_delta(
     batch_threshold: int = 3,
     enable_t12c_v2_w6_contract: bool = False,
     legacy_t12c_v2_pre_audit: bool = False,
+    allow_remove: bool = True,
+    enable_extension_host_allowance: bool = False,
 ) -> dict[str, Any]:
     """Apply `v5.2` structured delta with AST/MRO canonicalization + `T12c` method-level static necessity guardrail.
 
@@ -621,11 +656,14 @@ def apply_v52_structured_delta(
     verified_add = list(valid_add_struct)
     verified_remove = list(valid_remove)
     t12c_rejected_remove: list[str] = []
+    if not allow_remove and valid_remove:
+        t12c_rejected_remove.extend(valid_remove)
+        verified_remove = []
     t12c_verdicts_out: list[dict[str, Any]] = []
     eff_batch_threshold = 1 if enable_t12c_v2_w6_contract else batch_threshold
     need_ast_features = enable_t12c_verifier and (
         len(valid_add_struct) >= eff_batch_threshold
-        or (enable_t12c_v2_w6_contract and bool(valid_remove))
+        or (enable_t12c_v2_w6_contract and bool(verified_remove))
     )
     if need_ast_features:
         s_idx = source_index_payload
@@ -680,6 +718,29 @@ def apply_v52_structured_delta(
                 kept_v2: list[str] = []
                 for vd in v_list:
                     rt_m = rt_by_cid.get(vd.test_id, "")
+                    df_m = (d_feats_eff or {}).get(vd.test_id) or {}
+                    has_top8_indirect_binding = bool(
+                        enable_extension_host_allowance
+                        and vd.in_top8_displayed
+                        and (
+                            int(df_m.get("fact_count_01") or 0) > 0
+                            or int(df_m.get("ch_call_rank") or 999) <= 35
+                            or (
+                                bool(df_m.get("has_mock_interception"))
+                                and int(df_m.get("eqrrf_channels_hit") or 0) >= 2
+                            )
+                        )
+                    )
+                    eff_target_binding = bool(vd.direct_target_binding or has_top8_indirect_binding)
+                    eff_nonempty_coupling = bool(
+                        (vd.specific_contract_coupling and (vd.in_top8_displayed or vd.in_d_pool))
+                        or (
+                            enable_extension_host_allowance
+                            and vd.in_top8_displayed
+                            and rt_m == "in_place_case_or_param_extension"
+                            and vd.true_param_or_shared_helper
+                        )
+                    )
                     if len(p0_set) == 0:
                         empty_p0_ok = True if legacy_t12c_v2_pre_audit else bool(
                             rt_m == "signature_mock_or_call_migration"
@@ -689,12 +750,12 @@ def apply_v52_structured_delta(
                     else:
                         empty_p0_ok = True
                     ok_v2 = (
-                        vd.direct_target_binding
+                        eff_target_binding
                         and rt_m != "test_or_env_maintenance"
                         and (
                             empty_p0_ok
                             if len(p0_set) == 0
-                            else (vd.specific_contract_coupling and (vd.in_top8_displayed or vd.in_d_pool))
+                            else eff_nonempty_coupling
                         )
                         and not (vd.redundant_same_file_sibling and not vd.in_top8_displayed)
                     )
@@ -707,7 +768,7 @@ def apply_v52_structured_delta(
             else:
                 t12c_verdicts_out = [v.to_dict() for v in v_list]
 
-        if enable_t12c_v2_w6_contract and valid_remove:
+        if enable_t12c_v2_w6_contract and verified_remove:
             disp_set = set(displayed_candidate_ids or [])
             ct_by_cid: dict[str, str] = {}
             for sr in delta.get("structured_remove") or []:
@@ -717,11 +778,11 @@ def apply_v52_structured_delta(
                 resolved_sr = id_res.resolve_test_identity_list(repo_root, [raw_id]).get("canonical_p0") or []
                 for c_id in resolved_sr:
                     ct_by_cid[str(c_id)] = ct_val
-            if len(valid_remove) == len(p0_set) and len(p0_set) >= 10:
-                verified_remove = list(valid_remove)
+            if len(verified_remove) == len(p0_set) and len(p0_set) >= 10:
+                verified_remove = list(verified_remove)
             else:
                 kept_rem: list[str] = []
-                for cid in valid_remove:
+                for cid in verified_remove:
                     if cid not in disp_set:
                         t12c_rejected_remove.append(cid)
                         continue
