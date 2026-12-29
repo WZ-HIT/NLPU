@@ -36,11 +36,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import csv
 import hashlib
 import json
 from pathlib import Path
+import random
 import re
 import sys
 from typing import Any, Sequence
@@ -55,7 +56,14 @@ from .v51_paired_stage2 import (
     TIMEOUT_SECONDS_S2,
     _get_git_head_sha,
 )
-from .v52_single_arm_runner import ALLOWED_DEV_OOS_DATASETS, preflight_v52_single_arm_run
+from .v51_ranker import L2LogisticModel
+from .v52_loro_eval import _set_prf
+from .v52_single_arm_runner import (
+    ALLOWED_DEV_OOS_DATASETS,
+    RATES_PER_1M,
+    execute_v52_single_arm,
+    preflight_v52_single_arm_run,
+)
 from .v52_state_features import DEFAULT_SOURCE_INDEX_CACHE, DEFAULT_STAGE1_ROOT
 from .v52_structured_contract import (
     ADDITION_VERIFIER_VERSION,
@@ -833,13 +841,11 @@ def _collect_split_stage1_metadata(
 def _serialize_unified_policy_state(state: dict[str, Any], trained_note: str) -> dict[str, Any]:
     def _ser_l2(mod: Any) -> dict[str, Any]:
         return {
-            "l2": getattr(mod, "l2", 50.0),
-            "means": list(getattr(mod, "means_", []) or []),
-            "stds": list(getattr(mod, "stds_", []) or []),
-            "coef": list(getattr(mod, "coef_", []) or []),
-            "intercept": float(getattr(mod, "intercept_", 0.0) or 0.0),
-            "fitted": bool(getattr(mod, "_fitted", False)),
-            "constant_prob": getattr(mod, "_constant_prob", None),
+            "l2": float(getattr(mod, "l2", 50.0)),
+            "means": list(getattr(mod, "means", []) or []),
+            "stds": list(getattr(mod, "stds", []) or []),
+            "weights": list(getattr(mod, "weights", []) or []),
+            "degenerate_prob": getattr(mod, "degenerate_prob", None),
         }
 
     return {
@@ -1435,16 +1441,446 @@ def build_all_offline_routed_info_materials(
     return summary_doc
 
 
+def _deserialize_unified_policy_state(freeze_doc: dict[str, Any]) -> dict[str, Any]:
+    def _deser_l2(d: dict[str, Any]) -> L2LogisticModel:
+        mod = L2LogisticModel(l2=float(d.get("l2", 50.0)))
+        mod.means = [float(x) for x in (d.get("means") or [])]
+        mod.stds = [float(x) for x in (d.get("stds") or [])]
+        mod.weights = [float(x) for x in (d.get("weights") or [])]
+        mod.degenerate_prob = d.get("degenerate_prob", None)
+        return mod
+
+    return {
+        "name": str(freeze_doc["policy_name"]),
+        "l2": float(freeze_doc.get("l2", 50.0)),
+        "add_model": _deser_l2(freeze_doc["add_model"]),
+        "rev_model": _deser_l2(freeze_doc["rev_model"]),
+        "tau_bands_by_n": {int(k): tuple(float(x) for x in v) for k, v in (freeze_doc.get("tau_bands_by_n") or {}).items()},
+    }
+
+
+def build_dev63_full63_materials(
+    *,
+    output_root: Path = DEFAULT_OUTPUT_ROOT,
+    workers: int = 16,
+) -> dict[str, Any]:
+    """Build & T9d-audit full `Dev-63` (`63 DS + 63 GLM = 126` prompts, Always-Wake, `0` Dev labels accessed)."""
+    freeze_json_p = output_root / "unified-w6-train197-freeze.json"
+    if not freeze_json_p.is_file() or not (read_json(freeze_json_p).get("add_model") or {}).get("weights"):
+        build_all_offline_routed_info_materials(output_root=output_root, workers=workers)
+    full_u_state = _deserialize_unified_policy_state(read_json(freeze_json_p))
+    contracts_map = load_cached_delta_contracts()
+
+    cache_sub = output_root / "cache"
+    cache_sub.mkdir(parents=True, exist_ok=True)
+    dev_cache_p = cache_sub / "dev63-unified-extracted.json"
+    if dev_cache_p.is_file():
+        dev_extracted = read_json(dev_cache_p)
+    else:
+        dev_tasks = _collect_split_stage1_metadata(
+            DEV_STAGE1_ROOT,
+            (("pos_dev33__A_stage1", "dev_pos33"), ("neg_dev30__A_stage1", "dev_neg30")),
+            seals_path_by_model={m: HIST_DEV63_ROOT / f"public-static/native-seals-{m}.jsonl" for m in MODELS},
+        )
+        dev_jobs = [
+            (tid, meta["task_dir"], meta["base_sha"], meta["dataset"], meta["p0_by_model"], str(DEV_SOURCE_INDEX_CACHE))
+            for tid, meta in dev_tasks.items()
+        ]
+        dev_extracted = {}
+        with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
+            for res in pool.map(_extract_unified_task_worker, dev_jobs):
+                dev_extracted[res["task_id"]] = res
+        write_json(dev_cache_p, dev_extracted)
+
+    dev_opt_a = {
+        m: set(load_sanitized_v52_gate_decisions(sanitized_gate_csv=DEV_GATE_CSV, model_profile=m).keys())
+        for m in MODELS
+    }
+    dev_decisions: dict[str, dict[str, dict[str, Any]]] = {m: {} for m in MODELS}
+    dev_feat_rows: dict[str, list[dict[str, Any]]] = {m: [] for m in MODELS}
+
+    for tid, res in sorted(dev_extracted.items()):
+        for m, minfo in sorted(res["models"].items()):
+            p0_l = minfo["canonical_p0"]
+            rows_m = minfo["rows_by_id"]
+            # Always-Wake (`option_a_triggered=True` passed to gate so all 63 tasks wake!)
+            dec = decide_routed_info_gate_and_slots(
+                option_a_triggered=True,
+                canonical_p0=p0_l,
+                rows_by_id=rows_m,
+                unified_state=full_u_state,
+                n_budget=8,
+            )
+            dev_decisions[m][tid] = {
+                **dec,
+                "option_a_triggered": (tid in dev_opt_a[m]),
+                "canonical_p0": p0_l,
+            }
+            for r in rows_m.values():
+                dev_feat_rows[m].append({**r, "task_id": tid, "model_profile": m, "tree_sha256": res["tree_sha256"]})
+
+    dev_render_jobs = [
+        (
+            tid,
+            res["stage1_task_dir"],
+            res["base_sha"],
+            res["dataset"],
+            {m: dev_decisions[m][tid] for m in MODELS if tid in dev_decisions[m]},
+            contracts_map.get(tid),
+            str(DEV_SOURCE_INDEX_CACHE),
+        )
+        for tid, res in sorted(dev_extracted.items())
+    ]
+    dev_rendered: dict[str, dict[str, dict[str, Any]]] = {}
+    with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
+        for rmap in pool.map(_render_woken_task_material_worker, dev_render_jobs):
+            if rmap:
+                first_tid = next(iter(rmap.values()))["task_id"]
+                dev_rendered[first_tid] = rmap
+
+    full_summary = _write_split_materials_and_preflight(
+        split_name="dev63_full63",
+        split_out_dir=output_root / "dev63_full63",
+        gate_csv=DEV_GATE_CSV,
+        decisions_by_model=dev_decisions,
+        rendered_by_tid=dev_rendered,
+        features_rows_by_model=dev_feat_rows,
+        allow_dev_oos=True,
+    )
+    full_summary["dev_labels_accessed"] = False
+    full_summary["test173_accessed"] = False
+    write_json(output_root / "dev63_full63/full63-readiness-summary.json", full_summary)
+    return full_summary
+
+
+def run_dev63_full63_online(
+    *,
+    output_root: Path = DEFAULT_OUTPUT_ROOT,
+    ds_parallel: int = 8,
+    glm_parallel: int = 2,
+    ds_slot_base: int = 20,
+    glm_slot_base: int = 50,
+    authorize_live: bool = False,
+) -> dict[str, Any]:
+    """Execute all `63 DS + 63 GLM = 126` `Dev-63` containers concurrently on disjoint 16-slot Docker rings."""
+    split_dir = output_root / "dev63_full63"
+    pub_feats = split_dir / "shared/dev63_full63-unified-public-features.jsonl"
+
+    def _run_m(m: str) -> tuple[str, dict[str, Any]]:
+        mat_m = split_dir / "materials" / m
+        par = ds_parallel if m == "deepseek-flash" else min(2, glm_parallel)
+        sb = ds_slot_base if m == "deepseek-flash" else glm_slot_base
+        res_m = execute_v52_single_arm(
+            plan_path=mat_m / "v52-plan.json",
+            pilot_ids_path=mat_m / "pilot-ids.json",
+            model_profile=m,
+            output_dir=split_dir / "runs" / m,
+            max_runs=63,
+            max_parallel=par,
+            slot_base=sb,
+            authorize_live=authorize_live,
+            public_features_jsonl=pub_feats,
+            source_index_cache_dir=DEV_SOURCE_INDEX_CACHE,
+            allow_dev_oos=True,
+            enable_t12c_v2_w6_contract=True,
+        )
+        return m, res_m
+
+    results: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for m_name, m_out in pool.map(_run_m, MODELS):
+            results[m_name] = m_out
+    return results
+
+
+def _paired_perm_p(deltas: Sequence[float], n_perm: int = 10_000, seed: int = 20261229) -> float:
+    nz = [float(d) for d in deltas if abs(d) > 1e-12]
+    if not nz:
+        return 1.0
+    obs = abs(sum(deltas) / len(deltas))
+    n = len(deltas)
+    rng = random.Random(seed)
+    ge = 0
+    for _ in range(n_perm):
+        s = sum(d if rng.getrandbits(1) else -d for d in nz)
+        if abs(s / n) >= obs - 1e-12:
+            ge += 1
+    return round((ge + 1) / (n_perm + 1), 4)
+
+
+def evaluate_dev63_full63(
+    *,
+    output_root: Path = DEFAULT_OUTPUT_ROOT,
+) -> dict[str, Any]:
+    """Score completed `126` (`63 DS + 63 GLM`) `Dev-63` runs (both Full-63 Always-Wake and Option-A slice)."""
+    split_dir = output_root / "dev63_full63"
+    labels_raw = read_json(HOST_TRAIN_LABELS_JSON)
+    labels_map = labels_raw.get("labels", labels_raw)
+    dev_cache = read_json(output_root / "cache/dev63-unified-extracted.json")
+
+    dev_opt_a = {
+        m: set(load_sanitized_v52_gate_decisions(sanitized_gate_csv=DEV_GATE_CSV, model_profile=m).keys())
+        for m in MODELS
+    }
+
+    # Load historical Dev-63 baselines (`E_v52_HostVerified_B0` & `W6_8_S_E4_ND_T12cV2`)
+    hist_by_task_csv = BENCH.parent.parent / "experiment-artifacts/analysis/v52-top-n-20261223/dev63-oos-eval/dev63-oos-by-task.csv"
+    hist_f1_by_sys: dict[str, dict[tuple[str, str], float]] = defaultdict(dict)
+    if hist_by_task_csv.is_file():
+        with hist_by_task_csv.open("r", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                mk = str(row.get("model") or "")
+                tk = str(row.get("task_id") or "")
+                sk = str(row.get("system") or "")
+                if mk and tk and sk and row.get("f1") is not None:
+                    hist_f1_by_sys[sk][(mk, tk)] = float(row["f1"]) * (100.0 if float(row["f1"]) <= 1.0001 else 1.0)
+
+    usd_to_cny = 7.25
+    eval_by_model: dict[str, Any] = {}
+
+    for m in MODELS:
+        seals_f = HIST_DEV63_ROOT / f"public-static/native-seals-{m}.jsonl"
+        p0_by_tid: dict[str, list[str]] = {}
+        dset_by_tid: dict[str, str] = {}
+        for ln in seals_f.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                r = json.loads(ln)
+                p0_by_tid[str(r["task_id"])] = list(r.get("canonical_p0") or [])
+        for tid, rmeta in dev_cache.items():
+            dset_by_tid[tid] = str(rmeta["dataset"])
+
+        runs_f = split_dir / "runs" / m / "v52-runs.jsonl"
+        if not runs_f.is_file():
+            raise FileNotFoundError(f"Missing completed v52-runs.jsonl for {m}: {runs_f}")
+        live_by_tid: dict[str, dict[str, Any]] = {}
+        for ln in runs_f.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                o = json.loads(ln)
+                live_by_tid[str(o["task_id"])] = o
+
+        pos_tids = sorted(t for t, d in dset_by_tid.items() if d == "dev_pos33")
+        neg_tids = sorted(t for t, d in dset_by_tid.items() if d == "dev_neg30")
+
+        # Usage & cost accounting across all 63 runs
+        r_in, r_cache, r_out = RATES_PER_1M[m]
+        tot_cny = 0.0
+        in_toks: list[int] = []
+        out_toks: list[int] = []
+        elapseds: list[float] = []
+        failures = 0
+        for tid, lrec in live_by_tid.items():
+            arm_r = lrec["arms"][V52_SINGLE_ARM]
+            if arm_r.get("failure_reason"):
+                failures += 1
+            if arm_r.get("elapsed_seconds") is not None:
+                elapseds.append(float(arm_r["elapsed_seconds"]))
+            us = arm_r.get("usage") or {}
+            if us.get("usage_status") == "COMPLETE":
+                itk = int(us["input_tokens"])
+                ctk = int(us["cached_input_tokens"])
+                otk = int(us["output_tokens"])
+                in_toks.append(itk)
+                out_toks.append(otk)
+                usd = ((itk - ctk) * r_in + ctk * r_cache + otk * r_out) / 1_000_000.0
+                tot_cny += usd * usd_to_cny
+            else:
+                tot_cny += WORST_CASE_RESERVE_CNY_PER_RUN[m]
+
+        def _score_variant(pred_fn: Any) -> dict[str, Any]:
+            tp_sum = fp_sum = fn_sum = 0
+            fn_rec = tp_lost = fp_add = fp_rem = 0
+            exact_p0_tot = exact_p0_dmg = 0
+            f1_all: dict[str, float] = {}
+            f1_iss: list[float] = []
+            f1_noiss: list[float] = []
+            per_pr_changes: list[dict[str, Any]] = []
+
+            for tid in pos_tids:
+                gold = set(labels_map[tid]["gold_testcases"])
+                p0_s = set(p0_by_tid[tid])
+                p1_s = set(pred_fn(tid, p0_by_tid[tid]))
+                p0_f1 = 100.0 * _set_prf(p0_s, gold)[2]
+                p1_p, p1_r, p1_f1_raw = _set_prf(p1_s, gold)
+                p1_f1 = 100.0 * p1_f1_raw
+                f1_all[tid] = p1_f1
+
+                if bool(dev_cache[tid]["has_inlined_issue"]):
+                    f1_iss.append(p1_f1)
+                else:
+                    f1_noiss.append(p1_f1)
+
+                if p0_s == gold:
+                    exact_p0_tot += 1
+                    if p1_s != gold:
+                        exact_p0_dmg += 1
+
+                tp_sum += len(p1_s & gold)
+                fp_sum += len(p1_s - gold)
+                fn_sum += len(gold - p1_s)
+
+                r_tp = len((p1_s - p0_s) & gold)
+                l_tp = len((p0_s - p1_s) & gold)
+                a_fp = len((p1_s - p0_s) - gold)
+                rm_fp = len((p0_s - p1_s) - gold)
+                fn_rec += r_tp
+                tp_lost += l_tp
+                fp_add += a_fp
+                fp_rem += rm_fp
+                if p1_s != p0_s:
+                    per_pr_changes.append(
+                        {
+                            "task_id": tid,
+                            "has_inlined_issue": bool(dev_cache[tid]["has_inlined_issue"]),
+                            "p0_f1": round(p0_f1, 2),
+                            "p1_f1": round(p1_f1, 2),
+                            "delta_f1_pp": round(p1_f1 - p0_f1, 2),
+                            "fn_rescued": sorted((p1_s - p0_s) & gold),
+                            "tp_lost": sorted((p0_s - p1_s) & gold),
+                            "fp_added": sorted((p1_s - p0_s) - gold),
+                            "fp_removed": sorted((p0_s - p1_s) - gold),
+                        }
+                    )
+
+            neg_clean = 0
+            neg_fp_methods = 0
+            neg_polluted_tids: list[str] = []
+            for tid in neg_tids:
+                p0_s = set(p0_by_tid[tid])
+                p1_s = set(pred_fn(tid, p0_by_tid[tid]))
+                if len(p1_s) == 0:
+                    neg_clean += 1
+                else:
+                    neg_fp_methods += len(p1_s)
+                    if len(p0_s) == 0:
+                        neg_polluted_tids.append(tid)
+
+            micro_f1 = round(100.0 * (2 * tp_sum) / max(1, 2 * tp_sum + fp_sum + fn_sum), 4)
+            return {
+                "pos_tasks": len(pos_tids),
+                "neg_tasks": len(neg_tids),
+                "macro_f1_pct": round(sum(f1_all.values()) / len(pos_tids), 4),
+                "micro_f1_pct": micro_f1,
+                "with_inlined_issue_18_macro_f1_pct": round(sum(f1_iss) / max(1, len(f1_iss)), 4),
+                "without_inlined_issue_15_macro_f1_pct": round(sum(f1_noiss) / max(1, len(f1_noiss)), 4),
+                "FN_rec": fn_rec,
+                "TP_lost": tp_lost,
+                "FP_add": fp_add,
+                "FP_rem": fp_rem,
+                "exact_p0_damaged": f"{exact_p0_dmg}/{exact_p0_tot}",
+                "neg_30_clean": f"{neg_clean}/{len(neg_tids)}",
+                "neg_30_fp_methods": neg_fp_methods,
+                "neg_30_newly_polluted": neg_polluted_tids,
+                "changed_positive_prs": per_pr_changes,
+                "_f1_by_tid": f1_all,
+            }
+
+        v_p0 = _score_variant(lambda tid, p0: p0)
+        v_opt_a = _score_variant(
+            lambda tid, p0: live_by_tid[tid]["arms"][V52_SINGLE_ARM]["p1"] if tid in dev_opt_a[m] else p0
+        )
+        v_full63 = _score_variant(
+            lambda tid, p0: live_by_tid[tid]["arms"][V52_SINGLE_ARM]["p1"]
+        )
+        v_full63_raw = _score_variant(
+            lambda tid, p0: live_by_tid[tid]["arms"][V52_SINGLE_ARM]["p1_structured_only"]
+        )
+
+        # Contrasts
+        contrasts = []
+        for lhs_name, lhs_f1, rhs_name, rhs_f1 in [
+            ("V53_RoutedInfo_Full63_AlwaysWake", v_full63["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V53_RoutedInfo_OptionA_Selective", v_opt_a["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V53_RoutedInfo_Full63_AlwaysWake", v_full63["_f1_by_tid"], "V53_RoutedInfo_OptionA_Selective", v_opt_a["_f1_by_tid"]),
+            ("V53_RoutedInfo_Full63_AlwaysWake", v_full63["_f1_by_tid"], "V53_RoutedInfo_Full63_RawUnfiltered", v_full63_raw["_f1_by_tid"]),
+        ]:
+            deltas = [lhs_f1[t] - rhs_f1[t] for t in pos_tids]
+            w = sum(1 for d in deltas if d > 1e-6)
+            l = sum(1 for d in deltas if d < -1e-6)
+            t_cnt = len(pos_tids) - w - l
+            contrasts.append(
+                {
+                    "lhs": lhs_name,
+                    "rhs": rhs_name,
+                    "delta_macro_f1_pp": round(sum(deltas) / len(pos_tids), 4),
+                    "perm_p_value": _paired_perm_p(deltas),
+                    "wins_ties_losses": f"{w}/{t_cnt}/{l}",
+                }
+            )
+
+        for v_d in (v_p0, v_opt_a, v_full63, v_full63_raw):
+            v_d.pop("_f1_by_tid", None)
+
+        eval_by_model[m] = {
+            "runs_completed": len(live_by_tid),
+            "failures": failures,
+            "mean_input_tokens": int(sum(in_toks) / max(1, len(in_toks))) if in_toks else None,
+            "mean_output_tokens": int(sum(out_toks) / max(1, len(out_toks))) if out_toks else None,
+            "mean_elapsed_sec": round(sum(elapseds) / max(1, len(elapseds)), 1) if elapseds else None,
+            "measured_cost_cny": round(tot_cny, 4),
+            "variants": {
+                "A_Native_P0": v_p0,
+                "V53_RoutedInfo_OptionA_Selective": v_opt_a,
+                "V53_RoutedInfo_Full63_AlwaysWake": v_full63,
+                "V53_RoutedInfo_Full63_RawUnfiltered": v_full63_raw,
+            },
+            "paired_contrasts": contrasts,
+        }
+
+    out_rep = {
+        "schema": "v53-routed-info-dev63-full63-eval-v1",
+        "evaluated_at": now_utc(),
+        "total_runs_completed": sum(eval_by_model[m]["runs_completed"] for m in MODELS),
+        "total_measured_cost_cny": round(sum(eval_by_model[m]["measured_cost_cny"] for m in MODELS), 4),
+        "models": eval_by_model,
+    }
+    write_json(split_dir / "dev63-full63-evaluation-report.json", out_rep)
+    return out_rep
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build & offline-verify Mainline Upgraded Stage-2 (`Unified Top-N + 3 Validated Rules`) materials."
+        description="Build, run & evaluate Mainline Upgraded Stage-2 (`Unified Top-N + 3 Validated Rules`)."
     )
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--prepare-all-offline", action="store_true")
+    parser.add_argument("--prepare-dev63-full63", action="store_true")
+    parser.add_argument("--run-dev63-full63", action="store_true")
+    parser.add_argument("--evaluate-dev63-full63", action="store_true")
+    parser.add_argument("--ds-parallel", type=int, default=8)
+    parser.add_argument("--glm-parallel", type=int, default=2)
+    parser.add_argument("--ds-slot-base", type=int, default=20)
+    parser.add_argument("--glm-slot-base", type=int, default=50)
+    parser.add_argument("--authorize-live-models", action="store_true")
     args = parser.parse_args(argv)
 
-    res = build_all_offline_routed_info_materials(output_root=args.output_root, workers=args.workers)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    ran_any = False
+    if args.prepare_all_offline:
+        ran_any = True
+        res = build_all_offline_routed_info_materials(output_root=args.output_root, workers=args.workers)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if args.prepare_dev63_full63:
+        ran_any = True
+        res = build_dev63_full63_materials(output_root=args.output_root, workers=args.workers)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if args.run_dev63_full63:
+        ran_any = True
+        res = run_dev63_full63_online(
+            output_root=args.output_root,
+            ds_parallel=args.ds_parallel,
+            glm_parallel=args.glm_parallel,
+            ds_slot_base=args.ds_slot_base,
+            glm_slot_base=args.glm_slot_base,
+            authorize_live=args.authorize_live_models,
+        )
+        print(json.dumps({"online_dispatch_results": res}, indent=2, ensure_ascii=False))
+    if args.evaluate_dev63_full63:
+        ran_any = True
+        res = evaluate_dev63_full63(output_root=args.output_root)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if not ran_any:
+        res = build_all_offline_routed_info_materials(output_root=args.output_root, workers=args.workers)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
 
 

@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import queue
 import threading
+import time
 from typing import Any
 
 from .model_profiles import resolve_model_profile, resolve_secret_file
@@ -301,7 +302,9 @@ def execute_v52_single_arm(
         run_fn = executor_fn or _default_container_arm_executor
 
         slots: queue.Queue[int] = queue.Queue()
-        live_slot_count = max(1, max_parallel)
+        want_ring = max(16, max_parallel * 2) if (executor_fn is None and slot_base + max(16, max_parallel * 2) <= 250) else max(1, max_parallel)
+        _validate_slot_range(slot_base, want_ring)
+        live_slot_count = want_ring
         for s in range(live_slot_count):
             slots.put(slot_base + s)
 
@@ -381,41 +384,49 @@ def execute_v52_single_arm(
             }
             _atomic_write_json(ledger_f, disp_rec)
 
-            try:
-                slot = _acquire_slot()
-            except Exception:
-                with contextlib.suppress(OSError):
-                    ledger_f.unlink()
-                raise
+            raw_res: dict[str, Any] = {}
+            max_pre_tries = 3 if executor_fn is None else 1
+            for pre_try in range(max_pre_tries):
+                try:
+                    slot = _acquire_slot()
+                except Exception:
+                    with contextlib.suppress(OSError):
+                        ledger_f.unlink()
+                    raise
 
-            slot_poisoned = False
-            try:
-                raw_res = run_fn({
-                    "task_id": tid,
-                    "arm": V52_SINGLE_ARM,
-                    "model_profile": model_profile,
-                    "prompt_path": str(item["_prompt_path"]),
-                    "prompt_sha256": item["prompt_sha256_by_arm"][V52_SINGLE_ARM],
-                    "base_workspace": str(ws),
-                    "stage1_task_dir": item["stage1_task_dir"],
-                    "arm_run_dir": str(output_dir / "runs" / tid / f"arm_{V52_SINGLE_ARM}"),
-                    "runtime_bundle": runtime_bundle,
-                    "slot": slot,
-                })
-                slot_poisoned = bool(raw_res.get("slot_poisoned", False))
-            except Exception as exc:
-                raw_res = {
-                    "returncode": -1,
-                    "raw_response": "",
-                    "failure_reason": f"executor_exception:{type(exc).__name__}:{exc}",
-                    "cleanup_error": None,
-                    "started_at": disp_rec["dispatched_at"],
-                    "finished_at": now_utc(),
-                    "elapsed_seconds": None,
-                    "usage": None,
-                }
-            finally:
-                _release_slot(slot, poisoned=slot_poisoned)
+                slot_poisoned = False
+                try:
+                    raw_res = run_fn({
+                        "task_id": tid,
+                        "arm": V52_SINGLE_ARM,
+                        "model_profile": model_profile,
+                        "prompt_path": str(item["_prompt_path"]),
+                        "prompt_sha256": item["prompt_sha256_by_arm"][V52_SINGLE_ARM],
+                        "base_workspace": str(ws),
+                        "stage1_task_dir": item["stage1_task_dir"],
+                        "arm_run_dir": str(output_dir / "runs" / tid / f"arm_{V52_SINGLE_ARM}"),
+                        "runtime_bundle": runtime_bundle,
+                        "slot": slot,
+                    })
+                    slot_poisoned = bool(raw_res.get("slot_poisoned", False))
+                except Exception as exc:
+                    raw_res = {
+                        "returncode": -1,
+                        "raw_response": "",
+                        "failure_reason": f"executor_exception:{type(exc).__name__}:{exc}",
+                        "cleanup_error": None,
+                        "started_at": disp_rec["dispatched_at"],
+                        "finished_at": now_utc(),
+                        "elapsed_seconds": None,
+                        "usage": None,
+                    }
+                finally:
+                    _release_slot(slot, poisoned=slot_poisoned)
+
+                if not raw_res.get("pre_dispatch_error"):
+                    break
+                if pre_try + 1 < max_pre_tries:
+                    time.sleep(4.0 * (pre_try + 1))
 
             if raw_res.get("pre_dispatch_error"):
                 fail_msg = str(raw_res.get("failure_reason") or "pre_dispatch_infra_error")
