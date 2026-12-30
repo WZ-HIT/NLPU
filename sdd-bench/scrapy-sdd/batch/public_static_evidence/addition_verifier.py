@@ -22,13 +22,16 @@ zero PR numbers, zero gold labels):
 """
 from __future__ import annotations
 
+import ast
 from collections import Counter
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
+import warnings
 
 from .task_clues import TaskClues
 
-ADDITION_VERIFIER_VERSION = "v52-method-addition-verifier-v1.1"
+ADDITION_VERIFIER_VERSION = "v52-method-addition-verifier-v1.2"
 
 
 @dataclass
@@ -77,7 +80,43 @@ def _called_leaves_with_1hop_helpers(
     return out
 
 
-def _has_parametrize_decorator(test_rec: dict[str, Any] | None, d_row: dict[str, Any] | None) -> bool:
+def _call_leaf_name(func_node: ast.AST) -> str:
+    if isinstance(func_node, ast.Name):
+        return func_node.id
+    if isinstance(func_node, ast.Attribute):
+        return func_node.attr
+    return ""
+
+
+def _fn_has_subtest_or_case_loop(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Detect framework-invariant (`unittest` `subTest` or `for`-loop call+assert) multi-case table hosts."""
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and _call_leaf_name(node.func) == "subTest":
+            return True
+        if isinstance(node, ast.For):
+            loop_has_call = False
+            loop_has_assert = False
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Assert):
+                    loop_has_assert = True
+                elif isinstance(sub, ast.Call):
+                    slf = _call_leaf_name(sub.func)
+                    if slf.startswith("assert") or slf in {"raises", "warns", "deprecated_call", "subTest"}:
+                        loop_has_assert = True
+                    elif slf:
+                        loop_has_call = True
+            if loop_has_call and loop_has_assert:
+                return True
+    return False
+
+
+def _has_parametrize_decorator(
+    test_rec: dict[str, Any] | None,
+    d_row: dict[str, Any] | None,
+    *,
+    repo_root: Path | None = None,
+    ast_cache: dict[str, ast.Module | None] | None = None,
+) -> bool:
     if d_row and str(d_row.get("a_case_table_owner") or "") in (
         "parametrize_table",
         "explicit_case_list",
@@ -88,6 +127,32 @@ def _has_parametrize_decorator(test_rec: dict[str, Any] | None, d_row: dict[str,
             dec_s = str(dec).lower()
             if "parametrize" in dec_s or "data_provider" in dec_s:
                 return True
+        if repo_root is not None:
+            rel_p = str(test_rec.get("rel_path") or "")
+            l_start = int(test_rec.get("lineno") or 0)
+            l_end = int(test_rec.get("end_lineno") or l_start)
+            leaf = str(test_rec.get("leaf") or "")
+            if rel_p and l_start > 0:
+                cache = ast_cache if ast_cache is not None else {}
+                if rel_p not in cache:
+                    fpath = repo_root / rel_p
+                    if fpath.is_file():
+                        try:
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore", SyntaxWarning)
+                                cache[rel_p] = ast.parse(fpath.read_text(encoding="utf-8", errors="replace"))
+                        except (OSError, SyntaxError):
+                            cache[rel_p] = None
+                    else:
+                        cache[rel_p] = None
+                mod = cache.get(rel_p)
+                if mod is not None:
+                    for node in ast.walk(mod):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            if node.lineno == l_start or (leaf and node.name == leaf and abs(node.lineno - l_start) <= 5 and (node.end_lineno or node.lineno) == l_end):
+                                if _fn_has_subtest_or_case_loop(node):
+                                    return True
+                                break
     return False
 
 
@@ -100,6 +165,7 @@ def verify_candidate_additions(
     displayed_candidate_ids: list[str],
     rendered_repo_facts: list[dict[str, Any]],
     source_index: dict[str, Any],
+    repo_root: Path | None = None,
     batch_threshold: int = 3,
     same_file_cluster_min: int = 3,
     min_batch_necessity_score: float = 1.0,
@@ -114,6 +180,8 @@ def verify_candidate_additions(
     tests_by_id = _extract_test_ast_Map(source_index)
     test_files = source_index.get("test_files") or {}
     disp_set = set(displayed_candidate_ids)
+    eff_repo_root = repo_root or (Path(str(source_index["repo_root"])) if source_index.get("repo_root") else None)
+    ast_file_cache: dict[str, ast.Module | None] = {}
 
     # Non-trivial F_* candidate indices (1-based into displayed_candidate_ids).
     # All F_* templates describe repository/test structure independent of task.md,
@@ -193,7 +261,7 @@ def verify_candidate_additions(
 
         t_kwargs = {str(k).lower() for k in ((t_rec or {}).get("kw_names") or [])}
         t_excs = {str(x).lower() for x in ((t_rec or {}).get("raises_warns") or [])}
-        ast_kw_or_exc_hit = bool((t_kwargs & explicit_kwargs) or (t_excs & explicit_excs))
+        ast_kw_or_exc_hit = bool((t_kwargs & explicit_kwargs) or (t_excs & (explicit_excs | explicit_all_leaves)))
 
         d_coupling = bool(d_row) and (
             bool(d_row.get("ep_kwarg"))
@@ -204,7 +272,7 @@ def verify_candidate_additions(
             or bool(d_row.get("has_flowing_boundary"))
         )
         true_param_or_helper = bool(
-            _has_parametrize_decorator(t_rec, d_row)
+            _has_parametrize_decorator(t_rec, d_row, repo_root=eff_repo_root, ast_cache=ast_file_cache)
             or (d_row and bool(d_row.get("a_shared_check_only")))
         )
         in_place_param_or_helper = bool(

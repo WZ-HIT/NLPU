@@ -702,6 +702,7 @@ def apply_v52_structured_delta(
                 displayed_candidate_ids=list(displayed_candidate_ids or []),
                 rendered_repo_facts=list(rendered_repo_facts or []),
                 source_index=s_idx or {},
+                repo_root=repo_root,
                 batch_threshold=eff_batch_threshold,
                 same_file_cluster_min=(2 if enable_t12c_v2_w6_contract else 3),
             )

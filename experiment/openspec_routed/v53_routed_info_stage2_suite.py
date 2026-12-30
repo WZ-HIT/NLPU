@@ -62,6 +62,7 @@ from .v52_single_arm_runner import (
     ALLOWED_DEV_OOS_DATASETS,
     RATES_PER_1M,
     execute_v52_single_arm,
+    load_cached_source_index_payload,
     preflight_v52_single_arm_run,
 )
 from .v52_state_features import DEFAULT_SOURCE_INDEX_CACHE, DEFAULT_STAGE1_ROOT
@@ -72,6 +73,7 @@ from .v52_structured_contract import (
     V52_EVIDENCE_MODE,
     V52_PLAN_SCHEMA,
     V52_SINGLE_ARM,
+    apply_v52_structured_delta,
     load_sanitized_v52_gate_decisions,
     render_v52_selective_prompt_with_offsets,
     verify_assembled_v52_single_arm_prompt,
@@ -1774,12 +1776,64 @@ def evaluate_dev63_full63(
                 "_f1_by_tid": f1_all,
             }
 
+        # Re-apply current `apply_v52_structured_delta` (`addition_verifier v1.2` with loop/subTest host alignment)
+        plan_m = read_json(split_dir / "materials" / m / "v52-plan.json")
+        plan_items_m = {str(it["task_id"]): it for it in (plan_m.get("items") or [])}
+        p1_v12_by_tid: dict[str, list[str]] = {}
+        for tid, lrec in live_by_tid.items():
+            arm_r = lrec["arms"][V52_SINGLE_ARM]
+            p0_l = p0_by_tid[tid]
+            if arm_r.get("failure_reason"):
+                p1_v12_by_tid[tid] = list(p0_l)
+                continue
+            s_add = list(arm_r.get("structured_add") or [])
+            s_rem = list(arm_r.get("structured_remove") or [])
+            if not s_add and not s_rem:
+                p1_v12_by_tid[tid] = list(p0_l)
+                continue
+            it_m = plan_items_m[tid]
+            tdir_p = Path(dev_cache[tid]["stage1_task_dir"])
+            ws_p = tdir_p / "workspace"
+            tmd_txt = (tdir_p / "experiment-inputs/task.md").read_text(encoding="utf-8")
+            sidx_p = load_cached_source_index_payload(
+                tree_sha256=str(dev_cache[tid]["tree_sha256"]),
+                workspace_dir=ws_p,
+                cache_dir=DEV_SOURCE_INDEX_CACHE,
+            )
+            re_m = apply_v52_structured_delta(
+                repo_root=ws_p,
+                canonical_p0=list(p0_l),
+                delta={
+                    "add": [str(x["test_id"]) for x in s_add],
+                    "remove": [str(x["test_id"]) for x in s_rem],
+                    "structured_add": s_add,
+                    "structured_remove": s_rem,
+                },
+                task_markdown=tmd_txt,
+                d_features_by_id=dev_cache[tid]["models"][m]["rows_by_id"],
+                displayed_candidate_ids=list(it_m.get("displayed_candidate_ids") or []),
+                rendered_repo_facts=list(it_m.get("rendered_repo_facts") or []),
+                source_index_payload=sidx_p,
+                source_index_cache_dir=DEV_SOURCE_INDEX_CACHE,
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                allow_remove=bool(it_m.get("allow_remove", True)),
+                enable_extension_host_allowance=bool(it_m.get("enable_extension_host_allowance", True)),
+            )
+            p1_v12_by_tid[tid] = list(re_m["p1"])
+
         v_p0 = _score_variant(lambda tid, p0: p0)
-        v_opt_a = _score_variant(
+        v_opt_a_v11 = _score_variant(
             lambda tid, p0: live_by_tid[tid]["arms"][V52_SINGLE_ARM]["p1"] if tid in dev_opt_a[m] else p0
         )
-        v_full63 = _score_variant(
+        v_full63_v11 = _score_variant(
             lambda tid, p0: live_by_tid[tid]["arms"][V52_SINGLE_ARM]["p1"]
+        )
+        v_opt_a_v12 = _score_variant(
+            lambda tid, p0: p1_v12_by_tid[tid] if tid in dev_opt_a[m] else p0
+        )
+        v_full63_v12 = _score_variant(
+            lambda tid, p0: p1_v12_by_tid[tid]
         )
         v_full63_raw = _score_variant(
             lambda tid, p0: live_by_tid[tid]["arms"][V52_SINGLE_ARM]["p1_structured_only"]
@@ -1788,10 +1842,11 @@ def evaluate_dev63_full63(
         # Contrasts
         contrasts = []
         for lhs_name, lhs_f1, rhs_name, rhs_f1 in [
-            ("V53_RoutedInfo_Full63_AlwaysWake", v_full63["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
-            ("V53_RoutedInfo_OptionA_Selective", v_opt_a["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
-            ("V53_RoutedInfo_Full63_AlwaysWake", v_full63["_f1_by_tid"], "V53_RoutedInfo_OptionA_Selective", v_opt_a["_f1_by_tid"]),
-            ("V53_RoutedInfo_Full63_AlwaysWake", v_full63["_f1_by_tid"], "V53_RoutedInfo_Full63_RawUnfiltered", v_full63_raw["_f1_by_tid"]),
+            ("V53_RoutedInfo_Full63_VerifierV12", v_full63_v12["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V53_RoutedInfo_OptionA_VerifierV12", v_opt_a_v12["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V53_RoutedInfo_Full63_VerifierV12", v_full63_v12["_f1_by_tid"], "V53_RoutedInfo_Full63_PreFixV11", v_full63_v11["_f1_by_tid"]),
+            ("V53_RoutedInfo_Full63_PreFixV11", v_full63_v11["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V53_RoutedInfo_Full63_VerifierV12", v_full63_v12["_f1_by_tid"], "V53_RoutedInfo_Full63_RawUnfiltered", v_full63_raw["_f1_by_tid"]),
         ]:
             deltas = [lhs_f1[t] - rhs_f1[t] for t in pos_tids]
             w = sum(1 for d in deltas if d > 1e-6)
@@ -1807,7 +1862,7 @@ def evaluate_dev63_full63(
                 }
             )
 
-        for v_d in (v_p0, v_opt_a, v_full63, v_full63_raw):
+        for v_d in (v_p0, v_opt_a_v11, v_full63_v11, v_opt_a_v12, v_full63_v12, v_full63_raw):
             v_d.pop("_f1_by_tid", None)
 
         eval_by_model[m] = {
@@ -1819,8 +1874,10 @@ def evaluate_dev63_full63(
             "measured_cost_cny": round(tot_cny, 4),
             "variants": {
                 "A_Native_P0": v_p0,
-                "V53_RoutedInfo_OptionA_Selective": v_opt_a,
-                "V53_RoutedInfo_Full63_AlwaysWake": v_full63,
+                "V53_RoutedInfo_OptionA_PreFixV11": v_opt_a_v11,
+                "V53_RoutedInfo_Full63_PreFixV11": v_full63_v11,
+                "V53_RoutedInfo_OptionA_VerifierV12": v_opt_a_v12,
+                "V53_RoutedInfo_Full63_VerifierV12": v_full63_v12,
                 "V53_RoutedInfo_Full63_RawUnfiltered": v_full63_raw,
             },
             "paired_contrasts": contrasts,

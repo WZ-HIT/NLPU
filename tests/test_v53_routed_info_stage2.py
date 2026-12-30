@@ -286,6 +286,98 @@ class TestV53RoutedInfoStage2Upgrade(unittest.TestCase):
             self.assertEqual(res["valid_add"], [host_cid])
             self.assertIn(unrel_cid, res["t12c_rejected_add"])
 
+    def test_for_loop_and_subtest_table_host_alignment_on_empty_p0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg/__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg/headers.py").write_text(
+                "class BadHeaderValue(ValueError):\n"
+                "    pass\n\n"
+                "def check_header(name: str, val: object) -> None:\n"
+                "    if not isinstance(val, str):\n"
+                "        raise BadHeaderValue('bad header')\n",
+                encoding="utf-8",
+            )
+            (root / "tests/test_headers.py").write_text(
+                "import pytest\n"
+                "import unittest\n"
+                "from pkg.headers import BadHeaderValue, check_header\n\n"
+                "def test_loop_table_bad_values():\n"
+                "    for bad in (123, ['a'], {'k': 1}):\n"
+                "        with pytest.raises(ValueError):\n"
+                "            check_header('X-Test', bad)\n\n"
+                "class HeaderSubTestSuite(unittest.TestCase):\n"
+                "    def test_subtest_table(self):\n"
+                "        for v in (1, 2):\n"
+                "            with self.subTest(v=v):\n"
+                "                with self.assertRaises(ValueError):\n"
+                "                    check_header('X', v)\n\n"
+                "def test_custom_exc_without_error_suffix():\n"
+                "    with pytest.raises(BadHeaderValue):\n"
+                "        check_header('X-Custom', 999)\n\n"
+                "def test_single_case_no_loop():\n"
+                "    check_header('X-Ok', 'ok')\n",
+                encoding="utf-8",
+            )
+            task_md = "# Include header key name in `BadHeaderValue` raised by `check_header`\n"
+            idx = build_or_load_source_index(root, use_disk_cache=False)
+            loop_cid = "tests/test_headers.py::test_loop_table_bad_values"
+            sub_cid = "tests/test_headers.py::HeaderSubTestSuite.test_subtest_table"
+            custom_exc_cid = "tests/test_headers.py::test_custom_exc_without_error_suffix"
+            single_cid = "tests/test_headers.py::test_single_case_no_loop"
+            _, rows_by_id, _ = extract_unified_task_evidence_and_features(
+                task_id="synth__loop_host",
+                task_markdown=task_md,
+                index=idx,
+                canonical_p0=[],
+            )
+            delta = {
+                "add": [loop_cid, sub_cid, custom_exc_cid, single_cid],
+                "remove": [],
+                "structured_add": [
+                    {
+                        "test_id": loop_cid,
+                        "reason_type": "in_place_case_or_param_extension",
+                        "source_ref": "tests/test_headers.py:L5-L8",
+                        "evidence": "Iterates bad header values in a for-loop table and checks ValueError.",
+                    },
+                    {
+                        "test_id": sub_cid,
+                        "reason_type": "in_place_case_or_param_extension",
+                        "source_ref": "tests/test_headers.py:L11-L15",
+                        "evidence": "Iterates bad header values in a unittest subTest table.",
+                    },
+                    {
+                        "test_id": custom_exc_cid,
+                        "reason_type": "direct_assertion_or_return_conflict",
+                        "source_ref": "tests/test_headers.py:L17-L19",
+                        "evidence": "Asserts custom exception BadHeaderValue whose message contract changes.",
+                    },
+                    {
+                        "test_id": single_cid,
+                        "reason_type": "in_place_case_or_param_extension",
+                        "source_ref": "tests/test_headers.py:L21-L22",
+                        "evidence": "Single valid call with no contract coupling or table loop.",
+                    },
+                ],
+                "structured_remove": [],
+            }
+            res = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=[],
+                delta=delta,
+                task_markdown=task_md,
+                d_features_by_id=rows_by_id,
+                displayed_candidate_ids=[loop_cid, sub_cid, custom_exc_cid, single_cid],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(res["valid_add"], [sub_cid, custom_exc_cid, loop_cid])
+            self.assertIn(single_cid, res["t12c_rejected_add"])
+
 
 if __name__ == "__main__":
     unittest.main()
