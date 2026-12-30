@@ -96,6 +96,19 @@ from .constraint_renderer import (
     audit_visible_spans_from_utf8_bytes,
     render_five_arm_evidence_blocks,
 )
+from .indirect_call_bridge import (
+    INDIRECT_BRIDGE_VERSION,
+    IndirectCallHit,
+    build_or_get_tree_test_indirect_index,
+    discover_indirect_call_candidates,
+    trace_upward_prod_entrypoints,
+)
+from .git_cochange_history import (
+    GIT_COCHANGE_VERSION,
+    PreTaskCoChangeLedger,
+    TemporalLeakageError,
+    extract_pre_task_cochange_signals,
+)
 
 __all__ = [
     "ANALYZER_VERSION",
@@ -168,4 +181,13 @@ __all__ = [
     "extract_task_eligibility_evidence",
     "audit_visible_spans_from_utf8_bytes",
     "render_five_arm_evidence_blocks",
+    "INDIRECT_BRIDGE_VERSION",
+    "IndirectCallHit",
+    "build_or_get_tree_test_indirect_index",
+    "discover_indirect_call_candidates",
+    "trace_upward_prod_entrypoints",
+    "GIT_COCHANGE_VERSION",
+    "PreTaskCoChangeLedger",
+    "TemporalLeakageError",
+    "extract_pre_task_cochange_signals",
 ]
