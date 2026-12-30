@@ -1700,7 +1700,7 @@ def evaluate_dev63_full63(
                 p0_s = set(p0_by_tid[tid])
                 p1_s = set(pred_fn(tid, p0_by_tid[tid]))
                 p0_f1 = 100.0 * _set_prf(p0_s, gold)[2]
-                p1_p, p1_r, p1_f1_raw = _set_prf(p1_s, gold)
+                p1_p, p1_r, p1_f1_raw = _set_prf(p1_s, gold)[:3]
                 p1_f1 = 100.0 * p1_f1_raw
                 f1_all[tid] = p1_f1
 
