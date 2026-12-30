@@ -397,9 +397,12 @@ def select_plan_a_two_level_candidates(
 
     rep_files = sorted(by_file_scored.keys(), key=lambda fp: (-_score_rep_file(fp), fp))[:max_rep_files]
 
+    kept_top8_set = set(kept_top8)
     menu_ids_by_file: dict[str, list[str]] = {}
     for fp in rep_files:
-        menu_ids_by_file[fp] = [cid for _, cid, _ in by_file_scored[fp][:max_methods_per_file]]
+        non_top8_siblings = [cid for _, cid, _ in by_file_scored[fp] if cid not in kept_top8_set]
+        if non_top8_siblings:
+            menu_ids_by_file[fp] = non_top8_siblings[:max_methods_per_file]
 
     menu_md, menu_b, rendered_menu_ids = render_plan_a_two_level_menu_card(
         index=index,
@@ -819,7 +822,7 @@ def evaluate_train197_offline_ac_ablation(
 # Online Controlled Stage-2 Build, Preflight, Execution & Evaluation (`Train-197`)
 # ============================================================================
 
-ONLINE_MENU_MAX_BYTES = 1150
+ONLINE_MENU_MAX_BYTES = 1280
 
 
 def _render_woken_ac_online_task_worker(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
