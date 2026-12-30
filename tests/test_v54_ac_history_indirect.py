@@ -252,6 +252,104 @@ class TestV54PlanAAndPlanCTier1(unittest.TestCase):
             # 3) Byte budget strictly honored!
             self.assertLessEqual(sel.menu_bytes, 900)
 
+    def test_t12c_v2_admits_surgical_ac_menu_rescue_and_blocks_sibling_flood(self) -> None:
+        """Verify T12c-v2 admits verified menu indirect/H0 rescues while still blocking same-file sibling floods."""
+        from experiment.openspec_routed.v52_structured_contract import apply_v52_structured_delta
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg/__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg/cmd.py").write_text("def run_check() -> bool:\n    return True\n", encoding="utf-8")
+            (root / "tests/test_cmd.py").write_text(
+                "def call_command(name: str) -> bool:\n    return bool(name)\n\n"
+                "def test_cmd_main():\n    assert call_command('check') is True\n\n"
+                "def test_cmd_decoy_1():\n    assert call_command('other') is True\n\n"
+                "def test_cmd_decoy_2():\n    assert call_command('other2') is True\n",
+                encoding="utf-8",
+            )
+            # 1) Surgical indirect menu rescue on empty P0 -> admitted!
+            dfeats = {
+                "tests/test_cmd.py::test_cmd_main": {
+                    "test_id": "tests/test_cmd.py::test_cmd_main",
+                    "ac_menu_displayed": True,
+                    "ac_indirect_hit": True,
+                    "ac_h0_method_cochange": False,
+                },
+                "tests/test_cmd.py::test_cmd_decoy_1": {
+                    "test_id": "tests/test_cmd.py::test_cmd_decoy_1",
+                    "ac_menu_displayed": True,
+                    "ac_indirect_hit": False,
+                    "ac_h0_method_cochange": False,
+                },
+                "tests/test_cmd.py::test_cmd_decoy_2": {
+                    "test_id": "tests/test_cmd.py::test_cmd_decoy_2",
+                    "ac_menu_displayed": True,
+                    "ac_indirect_hit": False,
+                    "ac_h0_method_cochange": False,
+                },
+            }
+            res_ok = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=[],
+                delta={
+                    "add": ["tests/test_cmd.py::test_cmd_main"],
+                    "remove": [],
+                    "structured_add": [{
+                        "test_id": "tests/test_cmd.py::test_cmd_main",
+                        "reason_type": "direct_behavior_or_contract_conflict",
+                        "source_ref": "tests/test_cmd.py:L4-L5",
+                        "evidence": "Invokes check subcommand whose behavior changes.",
+                    }],
+                    "structured_remove": [],
+                },
+                task_markdown="## Title\n\nFix `run_check` subcommand exit status\n",
+                d_features_by_id=dfeats,
+                displayed_candidate_ids=[],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                allow_remove=True,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(res_ok["p1"], ["tests/test_cmd.py::test_cmd_main"])
+
+            # 2) Same-file redundant sibling flood on non-empty P0 -> decoys rejected!
+            res_flood = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=["tests/test_cmd.py::test_cmd_main"],
+                delta={
+                    "add": [
+                        "tests/test_cmd.py::test_cmd_decoy_1",
+                        "tests/test_cmd.py::test_cmd_decoy_2",
+                    ],
+                    "remove": [],
+                    "structured_add": [
+                        {
+                            "test_id": "tests/test_cmd.py::test_cmd_decoy_1",
+                            "reason_type": "direct_behavior_or_contract_conflict",
+                            "source_ref": "tests/test_cmd.py:L7-L8",
+                            "evidence": "Same file sibling.",
+                        },
+                        {
+                            "test_id": "tests/test_cmd.py::test_cmd_decoy_2",
+                            "reason_type": "direct_behavior_or_contract_conflict",
+                            "source_ref": "tests/test_cmd.py:L10-L11",
+                            "evidence": "Same file sibling.",
+                        },
+                    ],
+                    "structured_remove": [],
+                },
+                task_markdown="## Title\n\nFix `run_check` subcommand exit status\n",
+                d_features_by_id=dfeats,
+                displayed_candidate_ids=[],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                allow_remove=False,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(res_flood["p1"], ["tests/test_cmd.py::test_cmd_main"])
+
 
 if __name__ == "__main__":
     unittest.main()

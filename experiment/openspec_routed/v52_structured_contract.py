@@ -720,26 +720,47 @@ def apply_v52_structured_delta(
                 for vd in v_list:
                     rt_m = rt_by_cid.get(vd.test_id, "")
                     df_m = (d_feats_eff or {}).get(vd.test_id) or {}
+                    is_menu_exposed = bool(df_m.get("ac_menu_displayed"))
+                    is_ac_indirect = bool(df_m.get("ac_indirect_hit"))
+                    is_ac_h0_method = bool(df_m.get("ac_h0_method_cochange"))
+                    is_exposed = bool(vd.in_top8_displayed or is_menu_exposed)
                     has_top8_indirect_binding = bool(
                         enable_extension_host_allowance
-                        and vd.in_top8_displayed
                         and (
-                            int(df_m.get("fact_count_01") or 0) > 0
-                            or int(df_m.get("ch_call_rank") or 999) <= 35
-                            or (
-                                bool(df_m.get("has_mock_interception"))
-                                and int(df_m.get("eqrrf_channels_hit") or 0) >= 2
+                            (
+                                vd.in_top8_displayed
+                                and (
+                                    int(df_m.get("fact_count_01") or 0) > 0
+                                    or int(df_m.get("ch_call_rank") or 999) <= 35
+                                    or (
+                                        bool(df_m.get("has_mock_interception"))
+                                        and int(df_m.get("eqrrf_channels_hit") or 0) >= 2
+                                    )
+                                )
                             )
+                            or (is_exposed and is_ac_indirect)
                         )
                     )
                     eff_target_binding = bool(vd.direct_target_binding or has_top8_indirect_binding)
                     eff_nonempty_coupling = bool(
-                        (vd.specific_contract_coupling and (vd.in_top8_displayed or vd.in_d_pool))
+                        (vd.specific_contract_coupling and (is_exposed or vd.in_d_pool))
                         or (
                             enable_extension_host_allowance
-                            and vd.in_top8_displayed
-                            and rt_m == "in_place_case_or_param_extension"
+                            and is_exposed
                             and vd.true_param_or_shared_helper
+                            and (rt_m == "in_place_case_or_param_extension" or vd.direct_target_binding)
+                        )
+                        or (
+                            enable_extension_host_allowance
+                            and is_exposed
+                            and vd.direct_target_binding
+                            and is_ac_h0_method
+                        )
+                        or (
+                            enable_extension_host_allowance
+                            and is_exposed
+                            and is_ac_indirect
+                            and vd.uncovered_vs_p0
                         )
                     )
                     if len(p0_set) == 0:
@@ -747,6 +768,7 @@ def apply_v52_structured_delta(
                             rt_m == "signature_mock_or_call_migration"
                             or vd.task_contract_coupling
                             or vd.true_param_or_shared_helper
+                            or (enable_extension_host_allowance and is_exposed and is_ac_indirect)
                         )
                     else:
                         empty_p0_ok = True
