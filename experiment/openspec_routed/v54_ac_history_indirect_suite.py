@@ -1460,9 +1460,13 @@ def should_attach_on_demand_ac_menu(
         return False, "empty_supplementary_menu"
 
     n_p0 = len(canonical_p0)
-    # Gate G1: Stage-1 draft is completely empty (`P0 == []`) on a non-net-new task
+    top8_files = {c.split("::", 1)[0] for c in top8_ids if "::" in c}
+    # Gate G1: Stage-1 draft is empty (`P0 == []`) AND primary Top-8 is scattered across >= 3 files
+    # (when Top-8 is already concentrated in <= 2 files, its 8 primary cards already expose in-file siblings)
     if n_p0 == 0:
-        return True, "G1_empty_p0"
+        if len(top8_files) >= 3:
+            return True, "G1_empty_p0_scattered_top8"
+        return False, "top8_already_concentrated"
 
     # Gate G2: Compact non-empty draft (`1 <= |P0| <= 3`) without inlined issue where pre-task Git history H0
     # (`<= base_sha`) reveals a high-confidence co-changing test module completely absent from `P0 U Top-8`
@@ -2266,6 +2270,262 @@ def evaluate_train197_ondemand_online(
     return out_rep
 
 
+def evaluate_train197_ondemand_routed_5x6(
+    *,
+    v53_root: Path = V53_OUTPUT_ROOT,
+    w6_root: Path = DEFAULT_W6_PURE_STATIC_ROOT,
+    output_root: Path = DEFAULT_V54_OUTPUT_ROOT,
+) -> dict[str, Any]:
+    """Evaluate Scatter-Aware On-Demand Router (`Delta S + Routed 5x6 Menu` on G1/G2 gap tasks; Pure-Static 8-card otherwise)."""
+    train_cache = read_json(v53_root / "cache/train197-unified-extracted.json")
+    labels_raw = read_json(HOST_TRAIN_LABELS_JSON)
+    labels_map = labels_raw.get("labels", labels_raw)
+    v54_full = output_root / "train197_online"
+    v54_od = output_root / "train197_ondemand"
+
+    seals_p0_mt: dict[tuple[str, str], list[str]] = {}
+    for m in MODELS:
+        sf = DEFAULT_STAGE1_ROOT / m / "native-train-seals.jsonl"
+        for ln in sf.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                r = json.loads(ln)
+                seals_p0_mt[(m, str(r["task_id"]))] = list(r.get("canonical_p0") or [])
+
+    pos_156 = sorted(
+        t for t, r in train_cache.items()
+        if r["dataset"] == "train_pos157" and t != "scrapy__scrapy__pr8067"
+    )
+    neg_40 = sorted(t for t, r in train_cache.items() if "neg" in str(r["dataset"]))
+
+    eval_by_model: dict[str, Any] = {}
+    for m in MODELS:
+        base_delta_ids = set(read_json(v54_od / f"materials/{m}/delta-pilot-ids.json"))
+        w6_items = {
+            str(it["task_id"]): it
+            for it in read_json(w6_root / f"materials/W6_8_S_E4_ND/{m}/v52-plan.json")["items"]
+        }
+        v54_items = {
+            str(it["task_id"]): it
+            for it in read_json(v54_full / f"materials/{m}/v52-plan.json")["items"]
+        }
+
+        # Apply scatter-aware G1 (`|P0| == 0 and len(top8_files) >= 3`) + G2 (`unseen H0 co-evolving module`)
+        routed_gap_ids: set[str] = set()
+        for tid in sorted(base_delta_ids):
+            p0_l = list(seals_p0_mt.get((m, tid)) or [])
+            t8_files = {c.split("::", 1)[0] for c in (w6_items[tid].get("displayed_candidate_ids") or [])}
+            if len(p0_l) == 0:
+                if len(t8_files) >= 3:
+                    routed_gap_ids.add(tid)
+            else:
+                routed_gap_ids.add(tid)
+
+        w6_feats: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        with (w6_root / "shared/w6-public-features.jsonl").open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.strip():
+                    o = json.loads(ln)
+                    if str(o.get("model_profile")) == m and str(o.get("task_id")) in w6_items:
+                        w6_feats[str(o["task_id"])][str(o["test_id"])] = o
+
+        v54_feats: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        with (v54_full / "shared/train197_online-unified-public-features.jsonl").open("r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.strip():
+                    o = json.loads(ln)
+                    if str(o.get("model_profile")) == m:
+                        v54_feats[str(o["task_id"])][str(o["test_id"])] = o
+
+        w6_runs: dict[str, dict[str, Any]] = {}
+        for p in (
+            w6_root / f"runs/W6_8_S/{m}/v52-runs.jsonl",
+            w6_root / f"runs-delta/W6_8_S_E4_ND/{m}/v52-runs.jsonl",
+        ):
+            if p.is_file():
+                for ln in p.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        o = json.loads(ln)
+                        w6_runs[str(o["task_id"])] = o
+
+        v54_runs: dict[str, dict[str, Any]] = {}
+        for ln in (v54_full / f"runs/{m}/v52-runs.jsonl").read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                o = json.loads(ln)
+                v54_runs[str(o["task_id"])] = o
+
+        def _resolve_preds(use_routed_gap: bool) -> dict[str, list[str]]:
+            preds: dict[str, list[str]] = {}
+            for tid in (*pos_156, *neg_40):
+                p0_l = list(seals_p0_mt.get((m, tid)) or [])
+                if tid not in w6_items:
+                    preds[tid] = p0_l
+                    continue
+                use_ac = use_routed_gap and (tid in routed_gap_ids)
+                src_rec = v54_runs[tid]["arms"][V52_SINGLE_ARM] if use_ac else w6_runs[tid]["arms"][V52_SINGLE_ARM]
+                it_use = v54_items[tid] if use_ac else w6_items[tid]
+                feats_use = v54_feats.get(tid, {}) if use_ac else w6_feats.get(tid, {})
+                if src_rec.get("failure_reason"):
+                    preds[tid] = p0_l
+                    continue
+                s_add = list(src_rec.get("structured_add") or [])
+                s_rem = list(src_rec.get("structured_remove") or [])
+                if not s_add and not s_rem:
+                    preds[tid] = p0_l
+                    continue
+                tdir_p = Path(train_cache[tid]["stage1_task_dir"])
+                ws_p = tdir_p / "workspace"
+                tmd_txt = (tdir_p / "experiment-inputs/task.md").read_text(encoding="utf-8")
+                sidx_p = load_cached_source_index_payload(
+                    tree_sha256=str(train_cache[tid]["tree_sha256"]),
+                    workspace_dir=ws_p,
+                    cache_dir=DEFAULT_SOURCE_INDEX_CACHE,
+                )
+                re_m = apply_v52_structured_delta(
+                    repo_root=ws_p,
+                    canonical_p0=p0_l,
+                    delta={
+                        "add": [str(x["test_id"]) for x in s_add],
+                        "remove": [str(x["test_id"]) for x in s_rem],
+                        "structured_add": s_add,
+                        "structured_remove": s_rem,
+                    },
+                    task_markdown=tmd_txt,
+                    d_features_by_id=feats_use,
+                    displayed_candidate_ids=list(it_use.get("displayed_candidate_ids") or []),
+                    rendered_repo_facts=list(it_use.get("rendered_repo_facts") or []),
+                    source_index_payload=sidx_p,
+                    source_index_cache_dir=DEFAULT_SOURCE_INDEX_CACHE,
+                    enable_t12c_verifier=True,
+                    enable_t12c_v2_w6_contract=True,
+                    allow_remove=bool(it_use.get("allow_remove", True)),
+                    enable_extension_host_allowance=True,
+                )
+                preds[tid] = list(re_m["p1"])
+            return preds
+
+        w6_preds = _resolve_preds(use_routed_gap=False)
+        routed_preds = _resolve_preds(use_routed_gap=True)
+
+        def _score_map(pred_fn: Any) -> dict[str, Any]:
+            tp_sum = fp_sum = fn_sum = 0
+            fn_rec = tp_lost = fp_add = fp_rem = 0
+            exact_p0_tot = exact_p0_dmg = 0
+            f1_all: dict[str, float] = {}
+            per_pr_changes: list[dict[str, Any]] = []
+            for tid in pos_156:
+                gold = set(labels_map[tid]["gold_testcases"])
+                p0_l = list(seals_p0_mt.get((m, tid)) or [])
+                p0_s = set(p0_l)
+                p1_s = set(pred_fn(tid, p0_l))
+                p0_f1 = 100.0 * _set_prf(p0_s, gold)[2]
+                p1_f1 = 100.0 * _set_prf(p1_s, gold)[2]
+                f1_all[tid] = p1_f1
+                if p0_s == gold:
+                    exact_p0_tot += 1
+                    if p1_s != gold:
+                        exact_p0_dmg += 1
+                tp_sum += len(p1_s & gold)
+                fp_sum += len(p1_s - gold)
+                fn_sum += len(gold - p1_s)
+                fn_rec += len((p1_s - p0_s) & gold)
+                tp_lost += len((p0_s - p1_s) & gold)
+                fp_add += len((p1_s - p0_s) - gold)
+                fp_rem += len((p0_s - p1_s) - gold)
+                if p1_s != p0_s:
+                    per_pr_changes.append(
+                        {
+                            "task_id": tid,
+                            "routed_to_ac_menu": (tid in routed_gap_ids),
+                            "p0_f1": round(p0_f1, 2),
+                            "p1_f1": round(p1_f1, 2),
+                            "delta_f1_pp": round(p1_f1 - p0_f1, 2),
+                            "fn_rescued": sorted((p1_s - p0_s) & gold),
+                            "tp_lost": sorted((p0_s - p1_s) & gold),
+                            "fp_added": sorted((p1_s - p0_s) - gold),
+                            "fp_removed": sorted((p0_s - p1_s) - gold),
+                        }
+                    )
+            neg_clean_p0 = 0
+            neg_clean = 0
+            neg_newly_polluted: list[str] = []
+            for tid in neg_40:
+                p0_l = list(seals_p0_mt.get((m, tid)) or [])
+                p0_s = set(p0_l)
+                p1_s = set(pred_fn(tid, p0_l))
+                if len(p0_s) == 0:
+                    neg_clean_p0 += 1
+                if len(p1_s) == 0:
+                    neg_clean += 1
+                elif len(p0_s) == 0:
+                    neg_newly_polluted.append(tid)
+            micro_f1 = round(100.0 * (2 * tp_sum) / max(1, 2 * tp_sum + fp_sum + fn_sum), 4)
+            return {
+                "pos_tasks": len(pos_156),
+                "neg_tasks": len(neg_40),
+                "macro_f1_pct": round(sum(f1_all.values()) / len(pos_156), 4),
+                "micro_f1_pct": micro_f1,
+                "FN_rec": fn_rec,
+                "TP_lost": tp_lost,
+                "FP_add": fp_add,
+                "FP_rem": fp_rem,
+                "exact_p0_damaged": f"{exact_p0_dmg}/{exact_p0_tot}",
+                "neg_40_clean": f"{neg_clean}/{len(neg_40)}",
+                "neg_40_net_loss_vs_p0": max(0, neg_clean_p0 - neg_clean),
+                "neg_40_newly_polluted": neg_newly_polluted,
+                "changed_positive_prs": per_pr_changes,
+                "_f1_by_tid": f1_all,
+            }
+
+        v_p0 = _score_map(lambda tid, p0: p0)
+        v_w6 = _score_map(lambda tid, p0: w6_preds[tid])
+        v_routed = _score_map(lambda tid, p0: routed_preds[tid])
+
+        contrasts = []
+        for lhs_name, lhs_f1, rhs_name, rhs_f1 in [
+            ("V54_2_OnDemand_Routed_AC", v_routed["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V54_2_OnDemand_Routed_AC", v_routed["_f1_by_tid"], "PureStatic_v53_Baseline", v_w6["_f1_by_tid"]),
+        ]:
+            deltas = [lhs_f1[t] - rhs_f1[t] for t in pos_156]
+            w = sum(1 for d in deltas if d > 1e-6)
+            l = sum(1 for d in deltas if d < -1e-6)
+            t_cnt = len(pos_156) - w - l
+            contrasts.append(
+                {
+                    "lhs": lhs_name,
+                    "rhs": rhs_name,
+                    "delta_macro_f1_pp": round(sum(deltas) / len(pos_156), 4),
+                    "perm_p_value": _paired_perm_p(deltas),
+                    "wins_ties_losses": f"{w}/{t_cnt}/{l}",
+                }
+            )
+        for vd in (v_p0, v_w6, v_routed):
+            vd.pop("_f1_by_tid", None)
+
+        eval_by_model[m] = {
+            "total_woken_tasks": len(w6_items),
+            "ondemand_menu_attached_tasks": len(routed_gap_ids),
+            "pure_static_8card_kept_tasks": len(w6_items) - len(routed_gap_ids),
+            "ondemand_menu_task_ids": sorted(routed_gap_ids),
+            "variants": {
+                "A_Native_P0": v_p0,
+                "PureStatic_v53_Baseline": v_w6,
+                "V54_2_OnDemand_Routed_AC": v_routed,
+            },
+            "paired_contrasts": contrasts,
+        }
+
+    out_rep = {
+        "schema": "v54.2-train197-ondemand-routed-evaluation-v1",
+        "evaluated_at": now_utc(),
+        "code_commit": _get_git_head_sha(),
+        "dev63_accessed": False,
+        "test173_accessed": False,
+        "models": eval_by_model,
+    }
+    write_json(output_root / "train197-ondemand-routed-final-report.json", out_rep)
+    return out_rep
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline & Controlled Online Train-197 Suite for New Plan A + Plan C Tier-1.")
     parser.add_argument("--v53-root", type=Path, default=V53_OUTPUT_ROOT)
@@ -2278,6 +2538,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prepare-ondemand", action="store_true")
     parser.add_argument("--run-ondemand", action="store_true")
     parser.add_argument("--evaluate-ondemand", action="store_true")
+    parser.add_argument("--evaluate-ondemand-routed", action="store_true")
     parser.add_argument("--ds-parallel", type=int, default=8)
     parser.add_argument("--glm-parallel", type=int, default=2)
     parser.add_argument("--ds-slot-base", type=int, default=20)
@@ -2336,6 +2597,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.evaluate_ondemand:
         ran_any = True
         res = evaluate_train197_ondemand_online(
+            v53_root=args.v53_root,
+            output_root=args.output_root,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if args.evaluate_ondemand_routed:
+        ran_any = True
+        res = evaluate_train197_ondemand_routed_5x6(
             v53_root=args.v53_root,
             output_root=args.output_root,
         )

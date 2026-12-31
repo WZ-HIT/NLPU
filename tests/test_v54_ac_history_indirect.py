@@ -424,18 +424,35 @@ class TestV54PlanAAndPlanCTier1(unittest.TestCase):
         self.assertFalse(ok_veto)
         self.assertEqual(rsn_veto, "net_new_api_veto")
 
-        # Empty P0 without veto -> True (`G1_empty_p0`)
-        ok_g1, rsn_g1 = should_attach_on_demand_ac_menu(
+        # Empty P0 with concentrated Top-8 (<= 2 files) -> False (`top8_already_concentrated`)
+        ok_conc, rsn_conc = should_attach_on_demand_ac_menu(
             canonical_p0=[],
-            top8_ids=["tests/test_a.py::test_1"],
+            top8_ids=["tests/test_a.py::test_1", "tests/test_a.py::test_2"],
             rep_files=["tests/test_b.py"],
             menu_bytes=420,
             net_new_api_veto=False,
             has_inlined_issue=True,
             cochange_ledger=None,
         )
+        self.assertFalse(ok_conc)
+        self.assertEqual(rsn_conc, "top8_already_concentrated")
+
+        # Empty P0 with scattered Top-8 (>= 3 distinct files) without veto -> True (`G1_empty_p0_scattered_top8`)
+        ok_g1, rsn_g1 = should_attach_on_demand_ac_menu(
+            canonical_p0=[],
+            top8_ids=[
+                "tests/test_a.py::test_1",
+                "tests/test_b.py::test_2",
+                "tests/test_c.py::test_3",
+            ],
+            rep_files=["tests/test_d.py"],
+            menu_bytes=420,
+            net_new_api_veto=False,
+            has_inlined_issue=True,
+            cochange_ledger=None,
+        )
         self.assertTrue(ok_g1)
-        self.assertEqual(rsn_g1, "G1_empty_p0")
+        self.assertEqual(rsn_g1, "G1_empty_p0_scattered_top8")
 
         # Covered non-empty P0 -> False (`main_top8_sufficient`)
         ok_suff, rsn_suff = should_attach_on_demand_ac_menu(
