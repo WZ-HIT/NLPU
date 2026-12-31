@@ -109,6 +109,17 @@ from .git_cochange_history import (
     TemporalLeakageError,
     extract_pre_task_cochange_signals,
 )
+from .dynamic_coverage_bridge import (
+    DYNAMIC_BRIDGE_VERSION,
+    UNIVERSAL_CONTAINER_TRACER_SCRIPT,
+    DynamicCoverageHit,
+    TaskDynamicTraceLedger,
+    build_tracer_symbol_interval_map,
+    discover_dynamic_coverage_candidates,
+    load_sealed_trace_bundle_ledger,
+    make_unavailable_dynamic_ledger,
+    select_pre_task_target_test_files_for_tracing,
+)
 
 __all__ = [
     "ANALYZER_VERSION",
@@ -190,4 +201,13 @@ __all__ = [
     "PreTaskCoChangeLedger",
     "TemporalLeakageError",
     "extract_pre_task_cochange_signals",
+    "DYNAMIC_BRIDGE_VERSION",
+    "UNIVERSAL_CONTAINER_TRACER_SCRIPT",
+    "DynamicCoverageHit",
+    "TaskDynamicTraceLedger",
+    "build_tracer_symbol_interval_map",
+    "discover_dynamic_coverage_candidates",
+    "load_sealed_trace_bundle_ledger",
+    "make_unavailable_dynamic_ledger",
+    "select_pre_task_target_test_files_for_tracing",
 ]

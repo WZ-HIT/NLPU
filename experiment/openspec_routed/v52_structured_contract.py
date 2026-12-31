@@ -752,6 +752,7 @@ def apply_v52_structured_delta(
                     is_menu_exposed = bool(df_m.get("ac_menu_displayed"))
                     is_ac_indirect = bool(df_m.get("ac_indirect_hit"))
                     is_ac_h0_method = bool(df_m.get("ac_h0_method_cochange"))
+                    is_rq4_dynamic = bool(df_m.get("rq4_dynamic_target_hit"))
                     is_exposed = bool(vd.in_top8_displayed or is_menu_exposed)
                     generic_meta_veto = bool(
                         enable_extension_host_allowance
@@ -772,7 +773,7 @@ def apply_v52_structured_delta(
                                     )
                                 )
                             )
-                            or (is_exposed and is_ac_indirect)
+                            or (is_exposed and (is_ac_indirect or is_rq4_dynamic))
                         )
                     )
                     eff_target_binding = bool(vd.direct_target_binding or has_top8_indirect_binding)
@@ -793,7 +794,7 @@ def apply_v52_structured_delta(
                         or (
                             enable_extension_host_allowance
                             and is_exposed
-                            and is_ac_indirect
+                            and (is_ac_indirect or is_rq4_dynamic)
                             and vd.uncovered_vs_p0
                         )
                     )
@@ -802,7 +803,7 @@ def apply_v52_structured_delta(
                             rt_m == "signature_mock_or_call_migration"
                             or vd.task_contract_coupling
                             or vd.true_param_or_shared_helper
-                            or (enable_extension_host_allowance and is_exposed and is_ac_indirect)
+                            or (enable_extension_host_allowance and is_exposed and (is_ac_indirect or is_rq4_dynamic))
                         )
                     else:
                         empty_p0_ok = True
