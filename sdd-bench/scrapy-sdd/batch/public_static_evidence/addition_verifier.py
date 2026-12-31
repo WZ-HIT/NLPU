@@ -303,11 +303,10 @@ def verify_candidate_additions(
 
         same_file_p0 = fp in p0_files
         sf_count = int(add_file_counts[fp])
-        mean_adds_per_file = len(dedup_adds) / max(1, len(add_file_counts))
+        non_p0_file_cluster_min = max(4, same_file_cluster_min + 2)
         is_same_file_flood = bool(
             (same_file_p0 and sf_count >= same_file_cluster_min)
-            or (sf_count >= 2 * same_file_cluster_min)
-            or (sf_count >= same_file_cluster_min and mean_adds_per_file >= float(same_file_cluster_min))
+            or ((not same_file_p0) and sf_count >= non_p0_file_cluster_min)
         )
 
         # Redundant combinatorial sibling cluster check:

@@ -226,6 +226,148 @@ class TestV55RQ4DynamicCoverage(unittest.TestCase):
             )
             self.assertEqual(res["p1"], [cid])
 
+    def test_t12c_v3_mirror_host_empty_p0_cluster_and_unshown_nonexec_veto(self) -> None:
+        """Verify T12c-v3 rescues canonical mirror table hosts & 3-item empty-P0 clusters while blocking unshown non-exec FPs."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg/__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg/serve_static.py").write_text(
+                "def serve_resource(path: str, strict: bool = False) -> str:\n    return path\n",
+                encoding="utf-8",
+            )
+            (root / "tests/test_serve_static.py").write_text(
+                "import pytest\n\n"
+                "@pytest.mark.parametrize('p', ['/a', '/b'])\n"
+                "def test_serve_resource(p):\n"
+                "    # HTTP client indirect dispatch without direct AST Call to serve_resource\n"
+                "    assert p.startswith('/')\n\n"
+                "@pytest.mark.parametrize('v', [1, 2])\n"
+                "def test_cohesive_table_a(v):\n"
+                "    from pkg.serve_static import serve_resource\n"
+                "    assert serve_resource(str(v), strict=True)\n\n"
+                "@pytest.mark.parametrize('v', [3, 4])\n"
+                "def test_cohesive_table_b(v):\n"
+                "    from pkg.serve_static import serve_resource\n"
+                "    assert serve_resource(str(v), strict=False)\n\n"
+                "@pytest.mark.parametrize('v', [5, 6])\n"
+                "def test_cohesive_table_c(v):\n"
+                "    from pkg.serve_static import serve_resource\n"
+                "    assert serve_resource(str(v))\n\n"
+                "def test_unshown_lowrank_decoy():\n"
+                "    from pkg.serve_static import serve_resource\n"
+                "    assert serve_resource('x') == 'x'\n",
+                encoding="utf-8",
+            )
+
+            # 1) Fix 3A + 3B: Empty P0 (`|P0| == 0`) with 1 indirect mirror table host in Top-8 + 3 cohesive @parametrize methods
+            c_mirror = "tests/test_serve_static.py::test_serve_resource"
+            c_a = "tests/test_serve_static.py::test_cohesive_table_a"
+            c_b = "tests/test_serve_static.py::test_cohesive_table_b"
+            c_c = "tests/test_serve_static.py::test_cohesive_table_c"
+            task_md = "## Title\n\nSupport `strict` header handling in `serve_resource`\n"
+
+            res_empty = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=[],
+                delta={
+                    "add": [c_mirror],
+                    "remove": [],
+                    "structured_add": [
+                        {
+                            "test_id": c_mirror,
+                            "reason_type": "in_place_case_or_param_extension",
+                            "source_ref": "tests/test_serve_static.py:L3-L7",
+                            "evidence": "Parameterized table host testing serve_resource via HTTP client.",
+                        }
+                    ],
+                    "structured_remove": [],
+                },
+                task_markdown=task_md,
+                d_features_by_id={
+                    c_mirror: {
+                        "test_id": c_mirror,
+                        "unified_pool_rank": 3,
+                        "eqrrf_channels_hit": 2,
+                        "a2_prod_to_test_module_match": 1.0,
+                    }
+                },
+                displayed_candidate_ids=[c_mirror],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(res_empty["p1"], [c_mirror])
+
+            # 3-method cohesive @parametrize cluster on empty P0 (`same_file_as_p0 == False`) MUST all 3 survive!
+            res_cluster3 = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=[],
+                delta={
+                    "add": [c_a, c_b, c_c],
+                    "remove": [],
+                    "structured_add": [
+                        {
+                            "test_id": cid_i,
+                            "reason_type": "in_place_case_or_param_extension",
+                            "source_ref": "tests/test_serve_static.py:L9-L25",
+                            "evidence": "Cohesive parameterized table group calling serve_resource.",
+                        }
+                        for cid_i in (c_a, c_b, c_c)
+                    ],
+                    "structured_remove": [],
+                },
+                task_markdown=task_md,
+                d_features_by_id={
+                    c_a: {"test_id": c_a, "ac_menu_displayed": True},
+                    c_b: {"test_id": c_b, "ac_menu_displayed": True},
+                },
+                displayed_candidate_ids=[],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(sorted(res_cluster3["p1"]), sorted([c_a, c_b, c_c]))
+
+            # 2) Fix 3C: Non-empty P0 (`|P0| >= 1`) unshown low-rank (`rank=68, channels=1`) decoy MUST be blocked!
+            c_decoy = "tests/test_serve_static.py::test_unshown_lowrank_decoy"
+            res_nonempty = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=[c_a],
+                delta={
+                    "add": [c_decoy],
+                    "remove": [],
+                    "structured_add": [
+                        {
+                            "test_id": c_decoy,
+                            "reason_type": "direct_behavior_or_contract_conflict",
+                            "source_ref": "tests/test_serve_static.py:L27-L29",
+                            "evidence": "Calls serve_resource('x') without strict.",
+                        }
+                    ],
+                    "structured_remove": [],
+                },
+                task_markdown=task_md,
+                d_features_by_id={
+                    c_decoy: {
+                        "test_id": c_decoy,
+                        "ep_kwarg": True,
+                        "unified_pool_rank": 68,
+                        "eqrrf_channels_hit": 1,
+                        "a_target_call_match": "callee_leaf_match",
+                        "rq4_complete_traced": True,
+                        "rq4_task_has_d1_hits": True,
+                        "rq4_executed_any_focal_prod": False,
+                    }
+                },
+                displayed_candidate_ids=[c_b],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(res_nonempty["p1"], [c_a])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -176,6 +176,12 @@ def _v52_prompt_prefix_and_suffix(
             "    }\n"
             "  ],\n"
         )
+    elif not canonical_p0:
+        rule5_text = (
+            "5. **Empty Initial Draft (`P0 == []`)**: There are no `P0` methods to remove; always output "
+            "`\"remove\": []` and focus strictly on verifying whether any candidate test requires editing under Rule 3.\n"
+        )
+        rem_schema_block = '  "remove": [],\n'
     else:
         rule5_text = (
             "5. **Draft Deletion Lock (`allow_remove = false`)**: Every method in `P0` has pre-verified direct target "
@@ -744,11 +750,34 @@ def apply_v52_structured_delta(
                         rt_by_cid[str(c_id)] = rt_val
                 p0_files_low = {c.split("::", 1)[0].lower() for c in p0_set if "::" in c}
                 tmd_low = (task_markdown or "").lower()
+                focal_mirror_leaves: set[str] = set()
+                for s_it in getattr(clues, "explicit_symbols", None) or []:
+                    s_lf = str(s_it.get("symbol") or "").rsplit(".", 1)[-1].lower().strip("_")
+                    if len(s_lf) >= 4 and not s_lf.startswith("test_"):
+                        focal_mirror_leaves.add(s_lf)
+                for st_it in getattr(clues, "inferred_symbol_stems", None) or []:
+                    st_lf = str(st_it.get("stem") or st_it.get("symbol") or "").lower().strip("_")
+                    if len(st_lf) >= 4:
+                        focal_mirror_leaves.add(st_lf)
+                for bt_tok in re.findall(r"`([A-Za-z_][A-Za-z0-9_.]*)`", task_markdown or ""):
+                    bt_lf = bt_tok.rsplit(".", 1)[-1].lower().strip("_")
+                    if len(bt_lf) >= 4 and not bt_lf.startswith("test_"):
+                        focal_mirror_leaves.add(bt_lf)
+
+                coupled_files_in_batch = {
+                    v_it.test_id.split("::", 1)[0]
+                    for v_it in v_list
+                    if v_it.task_contract_coupling
+                }
+
                 kept_v2: list[str] = []
                 for vd in v_list:
                     rt_m = rt_by_cid.get(vd.test_id, "")
                     df_m = (d_feats_eff or {}).get(vd.test_id) or {}
                     fp_vd = vd.test_id.split("::", 1)[0]
+                    has_coupled_same_file_sibling = fp_vd in coupled_files_in_batch
+                    raw_m_leaf = vd.test_id.rsplit("::", 1)[-1].rsplit(".", 1)[-1].lower()
+                    core_m_leaf = re.sub(r"^test_|_test$", "", raw_m_leaf).strip("_")
                     is_menu_exposed = bool(df_m.get("ac_menu_displayed"))
                     is_ac_indirect = bool(df_m.get("ac_indirect_hit"))
                     is_ac_h0_method = bool(df_m.get("ac_h0_method_cochange"))
@@ -758,6 +787,32 @@ def apply_v52_structured_delta(
                         enable_extension_host_allowance
                         and fp_vd.lower() not in p0_files_low
                         and is_generic_meta_test_file(fp_vd, tmd_low)
+                    )
+                    tf_raw_stem = Path(fp_vd.lower()).stem
+                    if tf_raw_stem in {"tests", "test"} and len(Path(fp_vd).parts) >= 2:
+                        tf_stem = re.sub(r"_tests$|^test_", "", Path(fp_vd.lower()).parent.name).strip("_")
+                    else:
+                        tf_stem = re.sub(r"^test_|_test$", "", tf_raw_stem).strip("_")
+                    prod_leaf_map_s = (s_idx or {}).get("prod_by_leaf_lower") or {}
+                    ast_prod_mod_leaf_mirror = False
+                    if len(core_m_leaf) >= 4 and tf_stem and len(tf_stem) >= 3 and core_m_leaf in prod_leaf_map_s:
+                        if tf_stem in tmd_low and core_m_leaf[:4] in tmd_low:
+                            for p_ent in (prod_leaf_map_s.get(core_m_leaf) or [])[:8]:
+                                p_rp = str((p_ent.get("rel_path") if isinstance(p_ent, dict) else getattr(p_ent, "rel_path", "")) or "")
+                                if Path(p_rp.lower()).stem.strip("_") == tf_stem:
+                                    ast_prod_mod_leaf_mirror = True
+                                    break
+                    has_top8_mirror_table_host = bool(
+                        enable_extension_host_allowance
+                        and vd.in_top8_displayed
+                        and vd.true_param_or_shared_helper
+                        and int(df_m.get("unified_pool_rank") or 999) <= 5
+                        and int(df_m.get("eqrrf_channels_hit") or 0) >= 2
+                        and (
+                            float(df_m.get("a2_prod_to_test_module_match") or 0.0) >= 0.85
+                            or (len(core_m_leaf) >= 4 and core_m_leaf in focal_mirror_leaves)
+                            or ast_prod_mod_leaf_mirror
+                        )
                     )
                     has_top8_indirect_binding = bool(
                         enable_extension_host_allowance
@@ -773,12 +828,57 @@ def apply_v52_structured_delta(
                                     )
                                 )
                             )
+                            or has_top8_mirror_table_host
                             or (is_exposed and (is_ac_indirect or is_rq4_dynamic))
+                        )
+                    )
+                    in_qualified_d_pool = bool(
+                        vd.in_d_pool
+                        and (
+                            "eqrrf_channels_hit" not in df_m
+                            or (
+                                int(df_m.get("eqrrf_channels_hit") or 0) >= 2
+                                and (
+                                    int(df_m.get("unified_pool_rank") or 999) <= 40
+                                    or str(df_m.get("a_target_call_match") or "") == "exact_prod_binding"
+                                )
+                            )
+                        )
+                    )
+                    rq4_non_exec_veto = bool(
+                        enable_extension_host_allowance
+                        and len(p0_set) >= 1
+                        and (not is_exposed)
+                        and bool(df_m.get("rq4_complete_traced"))
+                        and bool(df_m.get("rq4_task_has_d1_hits"))
+                        and (not bool(df_m.get("rq4_executed_any_focal_prod", True)))
+                        and (not vd.true_param_or_shared_helper)
+                    )
+                    menu_same_file_non_table_veto = bool(
+                        enable_extension_host_allowance
+                        and len(p0_set) >= 1
+                        and (not vd.in_top8_displayed)
+                        and is_menu_exposed
+                        and vd.same_file_as_p0
+                        and (not vd.true_param_or_shared_helper)
+                        and str(df_m.get("a_target_call_match") or "") != "exact_prod_binding"
+                    )
+                    large_newfile_flood_veto = bool(
+                        enable_extension_host_allowance
+                        and (not vd.same_file_as_p0)
+                        and vd.same_file_add_count >= 5
+                        and not (
+                            vd.true_param_or_shared_helper
+                            or (
+                                vd.in_top8_displayed
+                                and vd.task_contract_coupling
+                                and int(df_m.get("unified_pool_rank") or 999) <= 3
+                            )
                         )
                     )
                     eff_target_binding = bool(vd.direct_target_binding or has_top8_indirect_binding)
                     eff_nonempty_coupling = bool(
-                        (vd.specific_contract_coupling and (is_exposed or vd.in_d_pool))
+                        (vd.specific_contract_coupling and (is_exposed or in_qualified_d_pool))
                         or (
                             enable_extension_host_allowance
                             and is_exposed
@@ -802,13 +902,30 @@ def apply_v52_structured_delta(
                         empty_p0_ok = True if legacy_t12c_v2_pre_audit else bool(
                             rt_m == "signature_mock_or_call_migration"
                             or vd.task_contract_coupling
-                            or vd.true_param_or_shared_helper
-                            or (enable_extension_host_allowance and is_exposed and (is_ac_indirect or is_rq4_dynamic))
+                            or (
+                                vd.true_param_or_shared_helper
+                                and (
+                                    "unified_pool_rank" not in df_m
+                                    or bool(df_m.get("ep_symbol_call"))
+                                    or str(df_m.get("a_target_call_match") or "") == "exact_prod_binding"
+                                    or int(df_m.get("unified_pool_rank") or 999) <= 5
+                                    or has_coupled_same_file_sibling
+                                )
+                            )
+                            or (
+                                enable_extension_host_allowance
+                                and is_exposed
+                                and (vd.direct_target_binding or rt_m != "in_place_case_or_param_extension")
+                                and (is_ac_indirect or is_rq4_dynamic or is_ac_h0_method)
+                            )
                         )
                     else:
                         empty_p0_ok = True
                     ok_v2 = (
                         (not generic_meta_veto)
+                        and (not rq4_non_exec_veto)
+                        and (not menu_same_file_non_table_veto)
+                        and (not large_newfile_flood_veto)
                         and eff_target_binding
                         and rt_m != "test_or_env_maintenance"
                         and (
@@ -846,7 +963,11 @@ def apply_v52_structured_delta(
                         t12c_rejected_remove.append(cid)
                         continue
                     df_c = (d_feats_eff or {}).get(cid) or {}
-                    has_ep_call = bool(df_c.get("ep_symbol_call"))
+                    has_ep_call = bool(
+                        df_c["base_p0_ep_symbol_call"]
+                        if "base_p0_ep_symbol_call" in df_c
+                        else df_c.get("ep_symbol_call")
+                    )
                     blocked_by_ast_call = (
                         (ct_by_cid.get(cid) == "scope_or_target_mismatch" and has_ep_call)
                         if legacy_t12c_v2_pre_audit
