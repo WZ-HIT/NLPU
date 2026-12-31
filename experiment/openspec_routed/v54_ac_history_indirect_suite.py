@@ -48,12 +48,16 @@ from .v52_structured_contract import (
     V52_SINGLE_ARM,
     apply_v52_structured_delta,
     is_generic_meta_test_file,
+    load_sanitized_v52_gate_decisions,
     render_v52_selective_prompt_with_offsets,
     verify_assembled_v52_single_arm_prompt,
 )
 from .v53_routed_info_stage2_suite import (
     DEFAULT_OUTPUT_ROOT as V53_OUTPUT_ROOT,
+    DEV_GATE_CSV,
+    DEV_SOURCE_INDEX_CACHE,
     FORBIDDEN_ORACLE_SUBSTRINGS,
+    HIST_DEV63_ROOT,
     HOST_TRAIN_LABELS_JSON,
     MODELS,
     TRAIN_GATE_CSV,
@@ -2526,6 +2530,799 @@ def evaluate_train197_ondemand_routed_5x6(
     return out_rep
 
 
+# ============================================================================
+# Zero-Label Out-of-Sample `Dev-63` (`33` Pos + `30` Neg) On-Demand Validation
+# ============================================================================
+
+
+def _prepare_dev63_ondemand_task_worker(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
+    warnings.filterwarnings("ignore", category=SyntaxWarning)
+    (
+        tid,
+        cmeta,
+        v53_items_by_model,
+        v53_prompt_paths_by_model,
+        contract_doc,
+        git_cache_dir_str,
+        cache_dir_str,
+    ) = args_tuple
+
+    tdir = Path(cmeta["stage1_task_dir"])
+    ws = tdir / "workspace"
+    tmd_path = tdir / "experiment-inputs/task.md"
+    task_md = tmd_path.read_text(encoding="utf-8")
+    cdir = Path(cache_dir_str) if cache_dir_str else None
+    idx = build_or_load_source_index(ws, cache_dir=cdir, use_disk_cache=(cdir is not None))
+
+    raw_clues = extract_task_clues(task_md)
+    spec = extract_base_prod_implicit_spec(task_md, idx, clues=raw_clues)
+    use_implicit = (not spec.has_inlined_issue) and (not raw_clues.explicit_paths)
+    eff_clues = enrich_task_clues_with_implicit_spec(raw_clues, spec, index=idx) if use_implicit else raw_clues
+    conv_ctx = extract_task_convention_context(task_md, idx, clues=raw_clues, spec=spec)
+    default_contract_blk = render_default_delta_contract_block(contract_doc=contract_doc, spec=spec)
+
+    # 1. Plan C Tier-1 indirect call bridge
+    indirect_hits, _ = discover_indirect_call_candidates(
+        idx, task_md, clues=raw_clues, spec=spec, max_hops=4, max_candidates=45
+    )
+
+    # 2. Pre-task Git History `H_0 <= base_sha` across all 10 repos (strictly temporal-ancestry checked!)
+    grounded_pf = set(spec.grounded_prod_files[:6]) | {
+        str(p.get("path")).strip("/")
+        for p in raw_clues.explicit_paths
+        if p.get("path") and "test" not in str(p.get("path")).lower()
+    }
+    test_file_sizes = dict(Counter(t_id.split("::", 1)[0] for t_id in idx.tests_by_id))
+    repo_slug = str(cmeta["repo"]).replace("/", "__")
+    git_dir = Path(git_cache_dir_str) / f"{repo_slug}.git"
+    cochange = extract_pre_task_cochange_signals(
+        git_dir=git_dir if git_dir.is_dir() else None,
+        base_sha=str(cmeta["base_sha"]),
+        grounded_prod_files=sorted(grounded_pf),
+        test_file_method_counts=test_file_sizes,
+    )
+    if cochange.git_available and not cochange.temporal_ancestry_verified:
+        raise RuntimeError(f"Temporal ancestry verification failed on Dev-63 task {tid}")
+
+    # 3. Convention profiles for top candidates
+    cand_union: set[str] = set(indirect_hits.keys())
+    top_h0_files = set(sorted(cochange.file_cochange_scores, key=lambda k: -cochange.file_cochange_scores[k])[:6])
+    for m, base_it in v53_items_by_model.items():
+        rows_m = (cmeta["models"].get(m) or {}).get("rows_by_id") or {}
+        top_m = [
+            c for c, _ in sorted(rows_m.items(), key=lambda kv: int(kv[1].get("unified_pool_rank", 999)))[:35]
+        ]
+        cand_union.update(top_m)
+        cand_union.update(base_it.get("displayed_candidate_ids") or [])
+        for cid in rows_m:
+            if cid.split("::", 1)[0] in top_h0_files:
+                cand_union.add(cid)
+    if top_h0_files or cochange.method_cochange_counts:
+        m_co_keys = set(cochange.method_cochange_counts.keys())
+        for cid in idx.tests_by_id:
+            fp_c = cid.split("::", 1)[0]
+            if fp_c in top_h0_files and test_file_sizes.get(fp_c, 999) <= 35:
+                cand_union.add(cid)
+            elif m_co_keys:
+                lf_c = cid.rsplit("::", 1)[-1].rsplit(".", 1)[-1].lower()
+                if f"{fp_c}::{lf_c}" in m_co_keys and test_file_sizes.get(fp_c, 999) < 45:
+                    cand_union.add(cid)
+
+    prof_map: dict[str, dict[str, float]] = {}
+    for cid in cand_union:
+        if cid in idx.tests_by_id:
+            p = score_candidate_convention_profile(cid, idx, conv_ctx)
+            prof_map[cid] = {**p.axis_a, **p.axis_b}
+
+    out_by_model: dict[str, dict[str, Any]] = {}
+    for m, base_it in v53_items_by_model.items():
+        p0_l = list(base_it.get("canonical_p0") or [])
+        base_top8 = list(base_it.get("displayed_candidate_ids") or [])
+        allow_rem = bool(base_it.get("allow_remove", True))
+        rows_m = dict(((cmeta["models"].get(m) or {}).get("rows_by_id")) or {})
+
+        sel_ac = select_plan_a_two_level_candidates(
+            index=idx,
+            task_markdown=task_md,
+            canonical_p0=p0_l,
+            base_top8_ids=base_top8,
+            pool_rows_by_id=rows_m,
+            cochange_ledger=cochange,
+            indirect_hits_by_id=indirect_hits,
+            conv_profiles_by_id=prof_map,
+            max_rep_files=5,
+            max_methods_per_file=6,
+            menu_max_bytes=ONLINE_MENU_MAX_BYTES,
+            preserve_p0_in_top8=True,
+            hard_exclude_generic_meta_suites=True,
+        )
+        attach_menu, gate_reason = should_attach_on_demand_ac_menu(
+            canonical_p0=p0_l,
+            top8_ids=base_top8,
+            rep_files=sel_ac.representative_files,
+            menu_bytes=sel_ac.menu_bytes,
+            net_new_api_veto=bool(spec.net_new_api_veto),
+            has_inlined_issue=bool(spec.has_inlined_issue),
+            cochange_ledger=cochange,
+        )
+
+        orig_pb = Path(v53_prompt_paths_by_model[m]).read_bytes()
+        orig_off = dict((base_it.get("prompt_offsets_by_arm") or {})[V52_SINGLE_ARM])
+        orig_ev_len = int(orig_off["evidence_end_byte"]) - int(orig_off["prefix_end_byte"]) - 1
+
+        if not attach_menu:
+            out_by_model[m] = {
+                "attached": False,
+                "gate_reason": gate_reason,
+                "item": json.loads(json.dumps(base_it)),
+                "prompt_bytes": orig_pb,
+                "ev_bytes_len": orig_ev_len,
+                "menu_bytes": 0,
+                "extra_feat_rows": [],
+            }
+            continue
+
+        disp_ids = list(sel_ac.primary_top8_ids)
+        menu_md = sel_ac.menu_markdown
+        menu_b = sel_ac.menu_bytes
+
+        base_bundle = extract_task_evidence(
+            task_id=tid,
+            task_markdown=task_md,
+            index=idx,
+            canonical_p0=p0_l,
+            max_deep_candidates=16,
+            clues_override=eff_clues,
+        )
+        all_cov_ids = list(dict.fromkeys([*disp_ids, *sel_ac.all_exposed_ids]))
+        bundle = ensure_bundle_covers_candidates(
+            bundle=base_bundle,
+            task_markdown=task_md,
+            index=idx,
+            candidate_ids=all_cov_ids,
+            canonical_p0=p0_l,
+        )
+        routed_arm = classify_routed_info_profile(
+            contract_doc=contract_doc,
+            clues=eff_clues,
+            spec=spec,
+            displayed_candidate_ids=disp_ids,
+            index=idx,
+        )
+        inner_max_bytes = DEFAULT_TOTAL_MAX_BYTES - (menu_b + 4 if menu_b > 0 else 0)
+        ev_base_block, ev_meta = render_routed_info_evidence_block(
+            routed_arm=routed_arm,
+            ws=ws,
+            index=idx,
+            bundle=bundle,
+            clues=eff_clues,
+            spec=spec,
+            conv_ctx=conv_ctx,
+            canonical_p0=p0_l,
+            displayed_ids=disp_ids,
+            max_total_bytes=inner_max_bytes,
+        )
+        ev_block = f"{ev_base_block}\n\n{menu_md}".strip() if menu_md else ev_base_block
+        ev_bytes_len = len(ev_block.encode("utf-8"))
+        if ev_bytes_len > DEFAULT_TOTAL_MAX_BYTES:
+            raise RuntimeError(f"Dev-63 T9d overflow on ({tid}, {m}): {ev_bytes_len} > {DEFAULT_TOTAL_MAX_BYTES}")
+
+        prompt_txt, poff = render_v52_selective_prompt_with_offsets(
+            routed_evidence_arm=routed_arm,
+            task_markdown=task_md,
+            canonical_p0=p0_l,
+            evidence_block=ev_block,
+            section_offsets=ev_meta["section_offsets"],
+            include_prep_fixture_scope_hint=bool(ev_meta["has_e4_relations"]),
+            allow_remove=allow_rem,
+            default_delta_contract_block=default_contract_blk,
+        )
+        new_pb = prompt_txt.encode("utf-8")
+        for bad_tok in FORBIDDEN_ORACLE_SUBSTRINGS:
+            if bad_tok.lower() in prompt_txt.lower():
+                raise RuntimeError(f"Forbidden oracle marker {bad_tok!r} in Dev-63 prompt for {tid}")
+
+        new_item = {
+            **json.loads(json.dumps(base_it)),
+            "routed_evidence_arm": routed_arm,
+            "displayed_candidate_ids": list(ev_meta["displayed_candidate_ids"]),
+            "locations_sha256": ev_meta["locations_sha256"],
+            "enable_extension_host_allowance": True,
+            "prompt_sha256_by_arm": {V52_SINGLE_ARM: poff["full_prompt_sha256"]},
+            "prompt_bytes_by_arm": {V52_SINGLE_ARM: int(poff["total_bytes"])},
+            "prompt_offsets_by_arm": {V52_SINGLE_ARM: poff},
+        }
+
+        extra_f, _ = extract_d_layer_structural_features(
+            index=idx,
+            bundle=bundle,
+            task_markdown=task_md,
+            canonical_p0=p0_l,
+            model_profile=m,
+        )
+        f_by_cid = {str(fr["test_id"]): dict(fr) for fr in extra_f}
+        for cid_k, row_k in rows_m.items():
+            f_by_cid.setdefault(cid_k, {}).update(row_k)
+
+        exposed_set = set(sel_ac.all_exposed_ids)
+        extra_rows: list[dict[str, Any]] = []
+        for cid_r in exposed_set:
+            fp_r = cid_r.split("::", 1)[0]
+            lf_r = cid_r.rsplit("::", 1)[-1].rsplit(".", 1)[-1].lower()
+            ind_obj = indirect_hits.get(cid_r)
+            extra_rows.append(
+                {
+                    **(f_by_cid.get(cid_r) or {}),
+                    "test_id": cid_r,
+                    "task_id": tid,
+                    "model_profile": m,
+                    "tree_sha256": idx.tree_sha256,
+                    "ac_menu_displayed": True,
+                    "ac_indirect_hit": bool(ind_obj is not None and float(ind_obj.indirect_score) >= 4.0),
+                    "ac_h0_method_cochange": bool(
+                        int(cochange.method_cochange_counts.get(f"{fp_r}::{lf_r}", 0)) >= 1
+                    ),
+                }
+            )
+
+        out_by_model[m] = {
+            "attached": True,
+            "gate_reason": gate_reason,
+            "item": new_item,
+            "prompt_bytes": new_pb,
+            "ev_bytes_len": ev_bytes_len,
+            "menu_bytes": menu_b,
+            "rep_files": sel_ac.representative_files,
+            "extra_feat_rows": extra_rows,
+        }
+
+    return {"task_id": tid, "models": out_by_model}
+
+
+def build_dev63_ondemand_materials(
+    *,
+    v53_root: Path = V53_OUTPUT_ROOT,
+    output_root: Path = DEFAULT_V54_OUTPUT_ROOT,
+    git_cache_dir: Path = DEFAULT_GIT_CACHE_DIR,
+    workers: int = 16,
+) -> dict[str, Any]:
+    """Build & preflight zero-label `Dev-63` On-Demand materials (`dev_labels_accessed = False`!)."""
+    split_dir = output_root / "dev63_ondemand"
+    shared_dir = split_dir / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+
+    dev_cache = read_json(v53_root / "cache/dev63-unified-extracted.json")
+    contracts_map = load_cached_delta_contracts()
+
+    v53_plans: dict[str, dict[str, Any]] = {}
+    v53_items_mt: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    v53_pfiles_mt: dict[str, dict[str, str]] = defaultdict(dict)
+    for m in MODELS:
+        p_doc = read_json(v53_root / f"dev63_full63/materials/{m}/v52-plan.json")
+        v53_plans[m] = p_doc
+        for it in p_doc.get("items") or []:
+            tk = str(it["task_id"])
+            v53_items_mt[tk][m] = it
+            v53_pfiles_mt[tk][m] = str(
+                v53_root / f"dev63_full63/materials/{m}/arm_{V52_SINGLE_ARM}/tasks/{tk}/prompt.txt"
+            )
+
+    jobs = [
+        (
+            tid,
+            dev_cache[tid],
+            v53_items_mt[tid],
+            v53_pfiles_mt[tid],
+            contracts_map.get(tid),
+            str(git_cache_dir),
+            str(DEV_SOURCE_INDEX_CACHE),
+        )
+        for tid in sorted(v53_items_mt.keys())
+    ]
+
+    worker_res: dict[str, dict[str, Any]] = {}
+    with ProcessPoolExecutor(max_workers=max(1, workers)) as pool:
+        for r in pool.map(_prepare_dev63_ondemand_task_worker, jobs):
+            worker_res[str(r["task_id"])] = r["models"]
+
+    # Merge base Dev-63 public features + new `ac_*` rows for delta tasks
+    base_dev_feats_p = v53_root / "dev63_full63/shared/dev63_full63-unified-public-features.jsonl"
+    merged_feats: dict[tuple[str, str, str], dict[str, Any]] = {}
+    with base_dev_feats_p.open("r", encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip():
+                o = json.loads(ln)
+                merged_feats[(str(o["model_profile"]), str(o["task_id"]), str(o["test_id"]))] = o
+
+    for tid, mm in worker_res.items():
+        for m, info in mm.items():
+            for er in info["extra_feat_rows"]:
+                k3 = (m, tid, str(er["test_id"]))
+                merged_feats[k3] = {**(merged_feats.get(k3) or {}), **er}
+
+    out_feats_p = shared_dir / "dev63_ondemand-public-features.jsonl"
+    with out_feats_p.open("w", encoding="utf-8") as fh:
+        for k3 in sorted(merged_feats.keys()):
+            fh.write(json.dumps(merged_feats[k3], ensure_ascii=False) + "\n")
+
+    arms_p = shared_dir / "arms-text.jsonl"
+    t9d_p = shared_dir / "t9d-delivery-audit.json"
+    ev_lens: list[int] = []
+    failed_t9d = 0
+    with arms_p.open("w", encoding="utf-8") as fa:
+        for tid in sorted(worker_res.keys()):
+            for m in sorted(worker_res[tid].keys()):
+                info = worker_res[tid][m]
+                eb = int(info["ev_bytes_len"])
+                ev_lens.append(eb)
+                if eb > DEFAULT_TOTAL_MAX_BYTES:
+                    failed_t9d += 1
+                it_m = info["item"]
+                off_m = it_m["prompt_offsets_by_arm"][V52_SINGLE_ARM]
+                pb_m: bytes = info["prompt_bytes"]
+                ev_txt = pb_m[int(off_m["prefix_end_byte"]) + 1 : int(off_m["evidence_end_byte"])].decode("utf-8")
+                fa.write(
+                    json.dumps(
+                        {
+                            "model": m,
+                            "task_id": tid,
+                            "ranker": "v54_2_OnDemand_RoutedInfo_AC",
+                            "k": 8,
+                            "arm_texts": {it_m["routed_evidence_arm"]: ev_txt},
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+    arms_sha = sha256_file(arms_p)
+    t9d_doc = {
+        "schema": "v54.2-dev63-ondemand-t9d-audit-v1",
+        "created_at": now_utc(),
+        "passed": failed_t9d == 0,
+        "failed_configs": failed_t9d,
+        "audited_woken_configs": len(ev_lens),
+        "max_evidence_bytes": max(ev_lens, default=0),
+        "mean_evidence_bytes": round(sum(ev_lens) / max(1, len(ev_lens)), 1),
+        "byte_ceiling": DEFAULT_TOTAL_MAX_BYTES,
+        "arms_text_sha256": arms_sha,
+    }
+    write_json(t9d_p, t9d_doc)
+    if failed_t9d != 0:
+        raise RuntimeError(f"Dev-63 On-Demand T9d audit failed: {failed_t9d}")
+    t9d_sha = sha256_file(t9d_p)
+
+    summary_by_model: dict[str, Any] = {}
+    for m in MODELS:
+        m_dir = split_dir / "materials" / m
+        m_dir.mkdir(parents=True, exist_ok=True)
+        orig_plan = v53_plans[m]
+        new_items: list[dict[str, Any]] = []
+        delta_ids: list[str] = []
+        all_ids: list[str] = []
+        gate_counts: Counter[str] = Counter()
+        hash_rows: list[dict[str, Any]] = []
+
+        for orig_it in orig_plan["items"]:
+            tid = str(orig_it["task_id"])
+            all_ids.append(tid)
+            info = worker_res[tid][m]
+            gate_counts[str(info["gate_reason"])] += 1
+            it_new = info["item"]
+            pb_new: bytes = info["prompt_bytes"]
+
+            pf = m_dir / f"arm_{V52_SINGLE_ARM}" / "tasks" / tid / "prompt.txt"
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            pf.write_bytes(pb_new)
+
+            if info["attached"]:
+                delta_ids.append(tid)
+            else:
+                if it_new["prompt_sha256_by_arm"][V52_SINGLE_ARM] != orig_it["prompt_sha256_by_arm"][V52_SINGLE_ARM]:
+                    raise RuntimeError(f"Untouched Dev-63 task {tid} SHA mismatch on {m}!")
+
+            vres = verify_assembled_v52_single_arm_prompt(item=it_new, materials_dir=m_dir)
+            if not vres["ok"]:
+                raise RuntimeError(f"Dev-63 prompt verification failed for ({m}, {tid}): {vres['errors']}")
+
+            new_items.append(it_new)
+            hash_rows.append(
+                {
+                    "model_profile": m,
+                    "task_id": tid,
+                    "dataset": it_new["dataset"],
+                    "attached_menu": bool(info["attached"]),
+                    "gate_reason": info["gate_reason"],
+                    "menu_bytes": int(info["menu_bytes"]),
+                    "prompt_bytes": int(it_new["prompt_bytes_by_arm"][V52_SINGLE_ARM]),
+                    "prompt_sha256": it_new["prompt_sha256_by_arm"][V52_SINGLE_ARM],
+                }
+            )
+
+        hashes_csv = m_dir / "canonical-prompt-hashes.csv"
+        with hashes_csv.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(hash_rows[0].keys()))
+            w.writeheader()
+            w.writerows(hash_rows)
+
+        pilot_all_p = m_dir / "pilot-ids.json"
+        delta_p = m_dir / "delta-pilot-ids.json"
+        write_json(pilot_all_p, all_ids)
+        write_json(delta_p, delta_ids)
+
+        plan_doc = {
+            **{k: v for k, v in orig_plan.items() if k != "items"},
+            "created_at": now_utc(),
+            "router_policy_name": "Rule2_DeltaContractRouted_Plus_v54_2_ScatterAware_OnDemandAC",
+            "code_commit": _get_git_head_sha(),
+            "t9d_audit_path": str(t9d_p),
+            "t9d_audit_sha256": t9d_sha,
+            "arms_text_sha256": arms_sha,
+            "canonical_prompt_hashes_sha256": sha256_file(hashes_csv),
+            "items": new_items,
+        }
+        plan_p = m_dir / "v52-plan.json"
+        write_json(plan_p, plan_doc)
+
+        pre_status = "PREFLIGHT_EMPTY_DELTA"
+        if delta_ids:
+            pre_delta = preflight_v52_single_arm_run(
+                plan_path=plan_p,
+                pilot_ids_path=delta_p,
+                model_profile=m,
+                max_runs=len(delta_ids),
+                max_parallel=2,
+                slot_base=20,
+                require_credentials=False,
+                allow_dev_oos=True,
+            )
+            pre_status = pre_delta["status"]
+        cny_rate = 0.065 if m == "deepseek-flash" else 0.130
+        summary_by_model[m] = {
+            "preflight_status": pre_status,
+            "total_dev63_tasks": len(all_ids),
+            "unchanged_reused_v53_tasks": len(all_ids) - len(delta_ids),
+            "ondemand_delta_tasks_to_run": len(delta_ids),
+            "gate_reason_breakdown": dict(gate_counts),
+            "estimated_delta_cny": round(len(delta_ids) * cny_rate, 2),
+            "delta_pilot_ids": delta_ids,
+        }
+
+    out = {
+        "schema": "v54.2-dev63-ondemand-readiness-v1",
+        "created_at": now_utc(),
+        "code_commit": _get_git_head_sha(),
+        "t9d_audit": t9d_doc,
+        "public_features_jsonl": str(out_feats_p),
+        "dev_labels_accessed": False,
+        "test173_accessed": False,
+        "models": summary_by_model,
+    }
+    write_json(split_dir / "dev63-ondemand-readiness-summary.json", out)
+    return out
+
+
+def run_dev63_ondemand_online(
+    *,
+    output_root: Path = DEFAULT_V54_OUTPUT_ROOT,
+    ds_parallel: int = 8,
+    glm_parallel: int = 2,
+    ds_slot_base: int = 20,
+    glm_slot_base: int = 50,
+    authorize_live: bool = False,
+) -> dict[str, Any]:
+    """Execute ONLY the `Dev-63` `delta-pilot-ids.json` containers concurrently on disjoint Docker rings."""
+    split_dir = output_root / "dev63_ondemand"
+    pub_feats = split_dir / "shared/dev63_ondemand-public-features.jsonl"
+
+    def _run_m(m: str) -> tuple[str, dict[str, Any]]:
+        mat_m = split_dir / "materials" / m
+        delta_p = mat_m / "delta-pilot-ids.json"
+        delta_ids = read_json(delta_p)
+        if not delta_ids:
+            return m, {"dispatched_unique_physical_runs": 0, "note": "Zero delta tasks triggered."}
+        par = ds_parallel if m == "deepseek-flash" else min(2, glm_parallel)
+        sb = ds_slot_base if m == "deepseek-flash" else glm_slot_base
+        res_m = execute_v52_single_arm(
+            plan_path=mat_m / "v52-plan.json",
+            pilot_ids_path=delta_p,
+            model_profile=m,
+            output_dir=split_dir / "runs-delta" / m,
+            max_runs=len(delta_ids),
+            max_parallel=par,
+            slot_base=sb,
+            authorize_live=authorize_live,
+            public_features_jsonl=pub_feats,
+            source_index_cache_dir=DEV_SOURCE_INDEX_CACHE,
+            allow_dev_oos=True,
+            enable_t12c_v2_w6_contract=True,
+        )
+        return m, res_m
+
+    results: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for m_name, m_out in pool.map(_run_m, MODELS):
+            results[m_name] = m_out
+    return results
+
+
+def evaluate_dev63_ondemand_online(
+    *,
+    v53_root: Path = V53_OUTPUT_ROOT,
+    output_root: Path = DEFAULT_V54_OUTPUT_ROOT,
+) -> dict[str, Any]:
+    """Score completed `Dev-63` (`33` Pos + `30` Neg) On-Demand OOS runs vs `A_Native_P0` & Pure-Static `v5.3`."""
+    split_dir = output_root / "dev63_ondemand"
+    labels_raw = read_json(HOST_TRAIN_LABELS_JSON)
+    labels_map = labels_raw.get("labels", labels_raw)
+    dev_cache = read_json(v53_root / "cache/dev63-unified-extracted.json")
+
+    dev_opt_a = {
+        m: set(load_sanitized_v52_gate_decisions(sanitized_gate_csv=DEV_GATE_CSV, model_profile=m).keys())
+        for m in MODELS
+    }
+
+    pub_feats_mt: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
+    with (split_dir / "shared/dev63_ondemand-public-features.jsonl").open("r", encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip():
+                o = json.loads(ln)
+                pub_feats_mt[(str(o["model_profile"]), str(o["task_id"]))][str(o["test_id"])] = o
+
+    usd_to_cny = 7.25
+    eval_by_model: dict[str, Any] = {}
+
+    for m in MODELS:
+        seals_f = HIST_DEV63_ROOT / f"public-static/native-seals-{m}.jsonl"
+        p0_by_tid: dict[str, list[str]] = {}
+        for ln in seals_f.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                r = json.loads(ln)
+                p0_by_tid[str(r["task_id"])] = list(r.get("canonical_p0") or [])
+
+        pos_tids = sorted(t for t, r in dev_cache.items() if r["dataset"] == "dev_pos33")
+        neg_tids = sorted(t for t, r in dev_cache.items() if r["dataset"] == "dev_neg30")
+
+        mat_m = split_dir / "materials" / m
+        plan_items = {str(it["task_id"]): it for it in read_json(mat_m / "v52-plan.json")["items"]}
+        delta_set = set(read_json(mat_m / "delta-pilot-ids.json"))
+        v53_plan_items = {
+            str(it["task_id"]): it
+            for it in read_json(v53_root / f"dev63_full63/materials/{m}/v52-plan.json")["items"]
+        }
+
+        v53_runs: dict[str, dict[str, Any]] = {}
+        for ln in (v53_root / f"dev63_full63/runs/{m}/v52-runs.jsonl").read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                o = json.loads(ln)
+                v53_runs[str(o["task_id"])] = o
+
+        delta_runs: dict[str, dict[str, Any]] = {}
+        delta_runs_f = split_dir / "runs-delta" / m / "v52-runs.jsonl"
+        if delta_set:
+            if not delta_runs_f.is_file():
+                raise FileNotFoundError(f"Missing Dev-63 delta runs for {m}: {delta_runs_f}")
+            for ln in delta_runs_f.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    o = json.loads(ln)
+                    delta_runs[str(o["task_id"])] = o
+
+        r_in, r_cache, r_out = RATES_PER_1M[m]
+        delta_cny = 0.0
+        delta_failures = 0
+        in_toks: list[int] = []
+        out_toks: list[int] = []
+        for tid, lrec in delta_runs.items():
+            arm_r = lrec["arms"][V52_SINGLE_ARM]
+            if arm_r.get("failure_reason"):
+                delta_failures += 1
+            us = arm_r.get("usage") or {}
+            if us.get("usage_status") == "COMPLETE":
+                itk = int(us["input_tokens"])
+                ctk = int(us["cached_input_tokens"])
+                otk = int(us["output_tokens"])
+                in_toks.append(itk)
+                out_toks.append(otk)
+                usd = ((itk - ctk) * r_in + ctk * r_cache + otk * r_out) / 1_000_000.0
+                delta_cny += usd * usd_to_cny
+            else:
+                delta_cny += WORST_CASE_RESERVE_CNY_PER_RUN[m]
+
+        def _resolve_preds(use_ondemand: bool) -> dict[str, list[str]]:
+            preds: dict[str, list[str]] = {}
+            for tid in (*pos_tids, *neg_tids):
+                p0_l = list(p0_by_tid.get(tid) or [])
+                use_ac = use_ondemand and (tid in delta_set)
+                src_rec = delta_runs[tid]["arms"][V52_SINGLE_ARM] if use_ac else v53_runs[tid]["arms"][V52_SINGLE_ARM]
+                it_use = plan_items[tid] if use_ac else v53_plan_items[tid]
+                feats_use = (
+                    pub_feats_mt.get((m, tid), {})
+                    if use_ac
+                    else dev_cache[tid]["models"][m]["rows_by_id"]
+                )
+                if src_rec.get("failure_reason"):
+                    preds[tid] = p0_l
+                    continue
+                s_add = list(src_rec.get("structured_add") or [])
+                s_rem = list(src_rec.get("structured_remove") or [])
+                if not s_add and not s_rem:
+                    preds[tid] = p0_l
+                    continue
+                tdir_p = Path(dev_cache[tid]["stage1_task_dir"])
+                ws_p = tdir_p / "workspace"
+                tmd_txt = (tdir_p / "experiment-inputs/task.md").read_text(encoding="utf-8")
+                sidx_p = load_cached_source_index_payload(
+                    tree_sha256=str(dev_cache[tid]["tree_sha256"]),
+                    workspace_dir=ws_p,
+                    cache_dir=DEV_SOURCE_INDEX_CACHE,
+                )
+                re_m = apply_v52_structured_delta(
+                    repo_root=ws_p,
+                    canonical_p0=p0_l,
+                    delta={
+                        "add": [str(x["test_id"]) for x in s_add],
+                        "remove": [str(x["test_id"]) for x in s_rem],
+                        "structured_add": s_add,
+                        "structured_remove": s_rem,
+                    },
+                    task_markdown=tmd_txt,
+                    d_features_by_id=feats_use,
+                    displayed_candidate_ids=list(it_use.get("displayed_candidate_ids") or []),
+                    rendered_repo_facts=list(it_use.get("rendered_repo_facts") or []),
+                    source_index_payload=sidx_p,
+                    source_index_cache_dir=DEV_SOURCE_INDEX_CACHE,
+                    enable_t12c_verifier=True,
+                    enable_t12c_v2_w6_contract=True,
+                    allow_remove=bool(it_use.get("allow_remove", True)),
+                    enable_extension_host_allowance=bool(it_use.get("enable_extension_host_allowance", True)),
+                )
+                preds[tid] = list(re_m["p1"])
+            return preds
+
+        v53_preds = _resolve_preds(use_ondemand=False)
+        od_preds = _resolve_preds(use_ondemand=True)
+
+        def _score_variant(pred_fn: Any) -> dict[str, Any]:
+            tp_sum = fp_sum = fn_sum = 0
+            fn_rec = tp_lost = fp_add = fp_rem = 0
+            exact_p0_tot = exact_p0_dmg = 0
+            f1_all: dict[str, float] = {}
+            f1_iss: list[float] = []
+            f1_noiss: list[float] = []
+            per_pr_changes: list[dict[str, Any]] = []
+
+            for tid in pos_tids:
+                gold = set(labels_map[tid]["gold_testcases"])
+                p0_l = list(p0_by_tid.get(tid) or [])
+                p0_s = set(p0_l)
+                p1_s = set(pred_fn(tid, p0_l))
+                p0_f1 = 100.0 * _set_prf(p0_s, gold)[2]
+                p1_f1 = 100.0 * _set_prf(p1_s, gold)[2]
+                f1_all[tid] = p1_f1
+                if bool(dev_cache[tid]["has_inlined_issue"]):
+                    f1_iss.append(p1_f1)
+                else:
+                    f1_noiss.append(p1_f1)
+                if p0_s == gold:
+                    exact_p0_tot += 1
+                    if p1_s != gold:
+                        exact_p0_dmg += 1
+                tp_sum += len(p1_s & gold)
+                fp_sum += len(p1_s - gold)
+                fn_sum += len(gold - p1_s)
+                fn_rec += len((p1_s - p0_s) & gold)
+                tp_lost += len((p0_s - p1_s) & gold)
+                fp_add += len((p1_s - p0_s) - gold)
+                fp_rem += len((p0_s - p1_s) - gold)
+                if p1_s != p0_s:
+                    per_pr_changes.append(
+                        {
+                            "task_id": tid,
+                            "in_ondemand_delta": (tid in delta_set),
+                            "has_inlined_issue": bool(dev_cache[tid]["has_inlined_issue"]),
+                            "p0_f1": round(p0_f1, 2),
+                            "p1_f1": round(p1_f1, 2),
+                            "delta_f1_pp": round(p1_f1 - p0_f1, 2),
+                            "fn_rescued": sorted((p1_s - p0_s) & gold),
+                            "tp_lost": sorted((p0_s - p1_s) & gold),
+                            "fp_added": sorted((p1_s - p0_s) - gold),
+                            "fp_removed": sorted((p0_s - p1_s) - gold),
+                        }
+                    )
+
+            neg_clean_p0 = 0
+            neg_clean = 0
+            neg_newly_polluted: list[str] = []
+            for tid in neg_tids:
+                p0_l = list(p0_by_tid.get(tid) or [])
+                p0_s = set(p0_l)
+                p1_s = set(pred_fn(tid, p0_l))
+                if len(p0_s) == 0:
+                    neg_clean_p0 += 1
+                if len(p1_s) == 0:
+                    neg_clean += 1
+                elif len(p0_s) == 0:
+                    neg_newly_polluted.append(tid)
+
+            micro_f1 = round(100.0 * (2 * tp_sum) / max(1, 2 * tp_sum + fp_sum + fn_sum), 4)
+            return {
+                "pos_tasks": len(pos_tids),
+                "neg_tasks": len(neg_tids),
+                "macro_f1_pct": round(sum(f1_all.values()) / len(pos_tids), 4),
+                "micro_f1_pct": micro_f1,
+                "with_inlined_issue_18_macro_f1_pct": round(sum(f1_iss) / max(1, len(f1_iss)), 4),
+                "without_inlined_issue_15_macro_f1_pct": round(sum(f1_noiss) / max(1, len(f1_noiss)), 4),
+                "FN_rec": fn_rec,
+                "TP_lost": tp_lost,
+                "FP_add": fp_add,
+                "FP_rem": fp_rem,
+                "exact_p0_damaged": f"{exact_p0_dmg}/{exact_p0_tot}",
+                "neg_30_clean": f"{neg_clean}/{len(neg_tids)}",
+                "neg_30_net_loss_vs_p0": max(0, neg_clean_p0 - neg_clean),
+                "neg_30_newly_polluted": neg_newly_polluted,
+                "changed_positive_prs": per_pr_changes,
+                "_f1_by_tid": f1_all,
+            }
+
+        v_p0 = _score_variant(lambda tid, p0: p0)
+        v_v53_full = _score_variant(lambda tid, p0: v53_preds[tid])
+        v_od_full = _score_variant(lambda tid, p0: od_preds[tid])
+        v_v53_opta = _score_variant(lambda tid, p0: v53_preds[tid] if tid in dev_opt_a[m] else p0)
+        v_od_opta = _score_variant(lambda tid, p0: od_preds[tid] if tid in dev_opt_a[m] else p0)
+
+        contrasts = []
+        for lhs_name, lhs_f1, rhs_name, rhs_f1 in [
+            ("V54_2_OnDemand_Full63", v_od_full["_f1_by_tid"], "A_Native_P0", v_p0["_f1_by_tid"]),
+            ("V54_2_OnDemand_Full63", v_od_full["_f1_by_tid"], "PureStatic_V53_Full63", v_v53_full["_f1_by_tid"]),
+            ("V54_2_OnDemand_OptionA", v_od_opta["_f1_by_tid"], "PureStatic_V53_OptionA", v_v53_opta["_f1_by_tid"]),
+        ]:
+            deltas = [lhs_f1[t] - rhs_f1[t] for t in pos_tids]
+            w = sum(1 for d in deltas if d > 1e-6)
+            l = sum(1 for d in deltas if d < -1e-6)
+            t_cnt = len(pos_tids) - w - l
+            contrasts.append(
+                {
+                    "lhs": lhs_name,
+                    "rhs": rhs_name,
+                    "delta_macro_f1_pp": round(sum(deltas) / len(pos_tids), 4),
+                    "perm_p_value": _paired_perm_p(deltas),
+                    "wins_ties_losses": f"{w}/{t_cnt}/{l}",
+                }
+            )
+
+        for vd in (v_p0, v_v53_full, v_od_full, v_v53_opta, v_od_opta):
+            vd.pop("_f1_by_tid", None)
+
+        eval_by_model[m] = {
+            "delta_runs_dispatched": len(delta_runs),
+            "reused_unchanged_v53_runs": len(plan_items) - len(delta_runs),
+            "delta_failures": delta_failures,
+            "delta_mean_input_tokens": int(sum(in_toks) / max(1, len(in_toks))) if in_toks else None,
+            "delta_mean_output_tokens": int(sum(out_toks) / max(1, len(out_toks))) if out_toks else None,
+            "delta_measured_cost_cny": round(delta_cny, 4),
+            "variants": {
+                "A_Native_P0": v_p0,
+                "PureStatic_V53_Full63": v_v53_full,
+                "V54_2_OnDemand_Full63": v_od_full,
+                "PureStatic_V53_OptionA": v_v53_opta,
+                "V54_2_OnDemand_OptionA": v_od_opta,
+            },
+            "paired_contrasts": contrasts,
+        }
+
+    out_rep = {
+        "schema": "v54.2-dev63-ondemand-oos-evaluation-v1",
+        "evaluated_at": now_utc(),
+        "code_commit": _get_git_head_sha(),
+        "total_delta_runs_completed": sum(eval_by_model[m]["delta_runs_dispatched"] for m in MODELS),
+        "total_delta_measured_cost_cny": round(sum(eval_by_model[m]["delta_measured_cost_cny"] for m in MODELS), 4),
+        "test173_accessed": False,
+        "models": eval_by_model,
+    }
+    write_json(split_dir / "dev63-ondemand-oos-evaluation-report.json", out_rep)
+    return out_rep
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline & Controlled Online Train-197 Suite for New Plan A + Plan C Tier-1.")
     parser.add_argument("--v53-root", type=Path, default=V53_OUTPUT_ROOT)
@@ -2539,6 +3336,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-ondemand", action="store_true")
     parser.add_argument("--evaluate-ondemand", action="store_true")
     parser.add_argument("--evaluate-ondemand-routed", action="store_true")
+    parser.add_argument("--prepare-dev63-ondemand", action="store_true")
+    parser.add_argument("--run-dev63-ondemand", action="store_true")
+    parser.add_argument("--evaluate-dev63-ondemand", action="store_true")
     parser.add_argument("--ds-parallel", type=int, default=8)
     parser.add_argument("--glm-parallel", type=int, default=2)
     parser.add_argument("--ds-slot-base", type=int, default=20)
@@ -2604,6 +3404,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.evaluate_ondemand_routed:
         ran_any = True
         res = evaluate_train197_ondemand_routed_5x6(
+            v53_root=args.v53_root,
+            output_root=args.output_root,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if args.prepare_dev63_ondemand:
+        ran_any = True
+        res = build_dev63_ondemand_materials(
+            v53_root=args.v53_root,
+            output_root=args.output_root,
+            git_cache_dir=args.git_cache_dir,
+            workers=args.workers,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if args.run_dev63_ondemand:
+        ran_any = True
+        res = run_dev63_ondemand_online(
+            output_root=args.output_root,
+            ds_parallel=args.ds_parallel,
+            glm_parallel=args.glm_parallel,
+            ds_slot_base=args.ds_slot_base,
+            glm_slot_base=args.glm_slot_base,
+            authorize_live=args.authorize_live_models,
+        )
+        print(json.dumps({"dev63_ondemand_dispatch_results": res}, indent=2, ensure_ascii=False))
+    if args.evaluate_dev63_ondemand:
+        ran_any = True
+        res = evaluate_dev63_ondemand_online(
             v53_root=args.v53_root,
             output_root=args.output_root,
         )
