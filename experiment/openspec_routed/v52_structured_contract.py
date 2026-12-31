@@ -102,6 +102,32 @@ _PLACEHOLDER_REFS: frozenset[str] = frozenset({
 _VALID_SOURCE_REF_RE = re.compile(r"(?:\.py\b|(?::|#|\bline\s*|\bL)\d+)", re.IGNORECASE)
 _INVALID_JSON_BACKSLASH_RE = re.compile(r'\\(?!(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))')
 
+GENERIC_META_SUITE_STEMS: frozenset[str] = frozenset({
+    "common",
+    "sanity",
+    "show_versions",
+    "typing",
+    "packaging",
+    "conftest",
+    "all_estimators",
+    "docstring_parameters",
+    "public_api",
+})
+
+
+def is_generic_meta_test_file(rel_path: str, task_markdown_lower: str = "") -> bool:
+    """Return True if `rel_path` is a repository-wide generic meta/benchmark runner not explicitly named in task.md."""
+    rp_low = str(rel_path or "").strip("/").lower()
+    if not rp_low:
+        return False
+    if rp_low in task_markdown_lower or Path(rp_low).name in task_markdown_lower:
+        return False
+    if "/benchmarks/" in f"/{rp_low}/" or rp_low.startswith("benchmarks/"):
+        return True
+    raw_stem = Path(rp_low).stem
+    norm_stem = re.sub(r"^test_|_test$", "", raw_stem)
+    return norm_stem in GENERIC_META_SUITE_STEMS
+
 
 def _v52_prompt_prefix_and_suffix(
     *,
@@ -716,14 +742,22 @@ def apply_v52_structured_delta(
                     resolved_sa = id_res.resolve_test_identity_list(repo_root, [raw_id]).get("canonical_p0") or []
                     for c_id in resolved_sa:
                         rt_by_cid[str(c_id)] = rt_val
+                p0_files_low = {c.split("::", 1)[0].lower() for c in p0_set if "::" in c}
+                tmd_low = (task_markdown or "").lower()
                 kept_v2: list[str] = []
                 for vd in v_list:
                     rt_m = rt_by_cid.get(vd.test_id, "")
                     df_m = (d_feats_eff or {}).get(vd.test_id) or {}
+                    fp_vd = vd.test_id.split("::", 1)[0]
                     is_menu_exposed = bool(df_m.get("ac_menu_displayed"))
                     is_ac_indirect = bool(df_m.get("ac_indirect_hit"))
                     is_ac_h0_method = bool(df_m.get("ac_h0_method_cochange"))
                     is_exposed = bool(vd.in_top8_displayed or is_menu_exposed)
+                    generic_meta_veto = bool(
+                        enable_extension_host_allowance
+                        and fp_vd.lower() not in p0_files_low
+                        and is_generic_meta_test_file(fp_vd, tmd_low)
+                    )
                     has_top8_indirect_binding = bool(
                         enable_extension_host_allowance
                         and (
@@ -773,7 +807,8 @@ def apply_v52_structured_delta(
                     else:
                         empty_p0_ok = True
                     ok_v2 = (
-                        eff_target_binding
+                        (not generic_meta_veto)
+                        and eff_target_binding
                         and rt_m != "test_or_env_maintenance"
                         and (
                             empty_p0_ok

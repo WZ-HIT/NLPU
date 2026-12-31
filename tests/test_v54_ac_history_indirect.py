@@ -350,6 +350,106 @@ class TestV54PlanAAndPlanCTier1(unittest.TestCase):
             )
             self.assertEqual(res_flood["p1"], ["tests/test_cmd.py::test_cmd_main"])
 
+    def test_generic_meta_suite_shield_and_on_demand_menu_gate(self) -> None:
+        """Verify `test_common.py` generic meta-suite shield and pre-task on-demand menu trigger rules."""
+        from experiment.openspec_routed.v52_structured_contract import (
+            apply_v52_structured_delta,
+            is_generic_meta_test_file,
+        )
+        from experiment.openspec_routed.v54_ac_history_indirect_suite import (
+            should_attach_on_demand_ac_menu,
+        )
+
+        # 1) Generic meta-suite detection
+        self.assertTrue(is_generic_meta_test_file("sklearn/tests/test_common.py", "validate params in LinearSVC"))
+        self.assertTrue(is_generic_meta_test_file("tests/benchmarks/test_urls.py", "fix url parsing"))
+        # Explicitly named in task.md -> NOT vetoed!
+        self.assertFalse(is_generic_meta_test_file("sklearn/tests/test_common.py", "update test_common.py checks"))
+
+        # 2) Post-verifier blocks unmentioned `test_common.py` additions on non-empty P0
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pkg/tests").mkdir(parents=True)
+            (root / "pkg/svm.py").write_text("def fit_svm(c=1.0):\n    return c\n", encoding="utf-8")
+            (root / "pkg/tests/test_svm.py").write_text(
+                "from pkg.svm import fit_svm\ndef test_svm_c():\n    assert fit_svm(1.0) == 1.0\n",
+                encoding="utf-8",
+            )
+            (root / "pkg/tests/test_common.py").write_text(
+                "from pkg.svm import fit_svm\ndef test_check_param_validation():\n    assert fit_svm(1.0) == 1.0\n",
+                encoding="utf-8",
+            )
+            res = apply_v52_structured_delta(
+                repo_root=root,
+                canonical_p0=["pkg/tests/test_svm.py::test_svm_c"],
+                delta={
+                    "add": ["pkg/tests/test_common.py::test_check_param_validation"],
+                    "remove": [],
+                    "structured_add": [{
+                        "test_id": "pkg/tests/test_common.py::test_check_param_validation",
+                        "reason_type": "direct_behavior_or_contract_conflict",
+                        "source_ref": "pkg/tests/test_common.py:L2-L3",
+                        "evidence": "Calls fit_svm in generic check.",
+                    }],
+                    "structured_remove": [],
+                },
+                task_markdown="## Title\n\nValidate `c` parameter in `fit_svm`\n",
+                d_features_by_id={
+                    "pkg/tests/test_common.py::test_check_param_validation": {
+                        "test_id": "pkg/tests/test_common.py::test_check_param_validation",
+                        "ep_symbol_call": True,
+                        "ep_kwarg": True,
+                        "ac_menu_displayed": True,
+                    }
+                },
+                displayed_candidate_ids=["pkg/tests/test_common.py::test_check_param_validation"],
+                enable_t12c_verifier=True,
+                enable_t12c_v2_w6_contract=True,
+                allow_remove=False,
+                enable_extension_host_allowance=True,
+            )
+            self.assertEqual(res["p1"], ["pkg/tests/test_svm.py::test_svm_c"])
+
+        # 3) On-demand menu trigger logic
+        # Net-new API veto -> False even when P0 is empty
+        ok_veto, rsn_veto = should_attach_on_demand_ac_menu(
+            canonical_p0=[],
+            top8_ids=["tests/test_a.py::test_1"],
+            rep_files=["tests/test_b.py"],
+            menu_bytes=420,
+            net_new_api_veto=True,
+            has_inlined_issue=False,
+            cochange_ledger=None,
+        )
+        self.assertFalse(ok_veto)
+        self.assertEqual(rsn_veto, "net_new_api_veto")
+
+        # Empty P0 without veto -> True (`G1_empty_p0`)
+        ok_g1, rsn_g1 = should_attach_on_demand_ac_menu(
+            canonical_p0=[],
+            top8_ids=["tests/test_a.py::test_1"],
+            rep_files=["tests/test_b.py"],
+            menu_bytes=420,
+            net_new_api_veto=False,
+            has_inlined_issue=True,
+            cochange_ledger=None,
+        )
+        self.assertTrue(ok_g1)
+        self.assertEqual(rsn_g1, "G1_empty_p0")
+
+        # Covered non-empty P0 -> False (`main_top8_sufficient`)
+        ok_suff, rsn_suff = should_attach_on_demand_ac_menu(
+            canonical_p0=["tests/test_a.py::test_0"],
+            top8_ids=["tests/test_a.py::test_1"],
+            rep_files=["tests/test_b.py"],
+            menu_bytes=420,
+            net_new_api_veto=False,
+            has_inlined_issue=True,
+            cochange_ledger=None,
+        )
+        self.assertFalse(ok_suff)
+        self.assertEqual(rsn_suff, "main_top8_sufficient")
+
 
 if __name__ == "__main__":
     unittest.main()
